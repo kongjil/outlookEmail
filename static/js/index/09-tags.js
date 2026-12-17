@@ -24,7 +24,7 @@
                     <input type="checkbox" class="tag-filter-checkbox" value="${tag.id}"
                         ${selectedSet.has(tag.id) ? 'checked' : ''}
                         ${onchangeFn ? `onchange="${onchangeFn}()"` : ''}>
-                    <span class="tag-filter-dot" style="background-color: ${tag.color};"></span>
+                    <span class="tag-filter-dot" style="background-color: ${sanitizeCssColor(tag.color, '#666666')};"></span>
                     <span class="tag-filter-name">${escapeHtml(tag.name)}</span>
                 </label>
             `).join('');
@@ -230,7 +230,7 @@
                 return `
                     <div class="tag-filter-option account-tag-filter-option ${included || excluded ? 'is-checked' : ''}"
                          data-tag-id="${tagId}" data-tag-name="${escapeHtml(tag.name)}">
-                        <span class="tag-filter-dot" style="background-color: ${tag.color};"></span>
+                        <span class="tag-filter-dot" style="background-color: ${sanitizeCssColor(tag.color, '#666666')};"></span>
                         <span class="tag-filter-name">${escapeHtml(tag.name)}</span>
                         <div class="tag-filter-state-actions">
                             <button class="tag-filter-state-btn ${included ? 'is-active' : ''}"
@@ -318,7 +318,7 @@
                 html += `
                     <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px; border-bottom: 1px solid #f0f0f0;">
                         <div style="display: flex; align-items: center; gap: 8px;">
-                            <span class="tag-badge" style="background-color: ${tag.color};">${escapeHtml(tag.name)}</span>
+                            <span class="tag-badge" style="background-color: ${sanitizeCssColor(tag.color, '#666666')};">${escapeHtml(tag.name)}</span>
                         </div>
                         <button class="btn btn-sm btn-danger" onclick="deleteTag(${tag.id})">删除</button>
                     </div>

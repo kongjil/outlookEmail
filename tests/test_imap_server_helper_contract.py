@@ -27,6 +27,7 @@ EXPECTED_PARAMETERS = [
     'server',
     'proxy_url',
     'fallback_proxy_urls',
+    'account_record',
 ]
 
 

@@ -51,9 +51,7 @@ def resource_path(*parts: str) -> Path:
 
 
 def default_database_path() -> Path:
-    if is_frozen():
-        return runtime_root() / "data" / DATABASE_FILE
-    return bundle_root() / "data" / DATABASE_FILE
+    return runtime_root() / "data" / DATABASE_FILE
 
 
 def startup_log_path() -> Path:
@@ -86,14 +84,14 @@ def record_startup_error(exc: BaseException) -> Path:
     return log_path
 
 
-def notify_startup_error(log_path: Path) -> None:
+def notify_startup_error(log_path: Path, *, suppress_dialog: bool = False) -> None:
     message = (
         "OutlookEmail 启动失败。\n\n"
         f"错误日志已写入:\n{log_path}\n\n"
         "请把这个日志发给开发者。"
     )
 
-    if os.name == "nt":
+    if os.name == "nt" and not suppress_dialog:
         try:
             import ctypes
 

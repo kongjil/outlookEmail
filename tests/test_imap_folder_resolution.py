@@ -1222,7 +1222,7 @@ class ExternalAccountsApiTests(unittest.TestCase):
             db.execute(
                 '''
                 INSERT INTO account_refresh_logs (account_id, account_email, refresh_type, status, error_message, created_at)
-                VALUES (?, ?, 'manual', 'success', NULL, '2026-05-28 10:00:00')
+                VALUES (?, ?, 'manual', 'success', NULL, datetime('now', '-1 minute'))
                 ''',
                 (self.account_id, log_email),
             )
@@ -1259,7 +1259,7 @@ class ExternalAccountsApiTests(unittest.TestCase):
             db.execute(
                 '''
                 INSERT INTO account_refresh_logs (account_id, account_email, refresh_type, status, error_message, created_at)
-                VALUES (?, ?, 'manual', 'failed', 'gone', '2026-05-28 10:00:00')
+                VALUES (?, ?, 'manual', 'failed', 'gone', datetime('now', '-1 minute'))
                 ''',
                 (missing_account_id, log_email),
             )
@@ -2850,32 +2850,35 @@ class RefreshTokenProxyFallbackTests(unittest.TestCase):
                     self.assertEqual(result['message'], expected)
 
     def test_refresh_rotation_migration_preserves_unknown_legacy_results(self):
+        import contextlib
+
         with tempfile.TemporaryDirectory() as root:
             database_path = os.path.join(root, 'legacy.db')
-            with web_outlook_app.sqlite3.connect(web_outlook_app.DATABASE) as source, \
-                 web_outlook_app.sqlite3.connect(database_path) as legacy:
-                source.backup(legacy)
-                for table, column in [('accounts', 'last_refresh_token_rotated'),
-                                      ('accounts', 'last_refresh_success_at'),
-                                      ('account_refresh_logs', 'token_rotated')]:
-                    columns = [row[1] for row in legacy.execute(f'PRAGMA table_info({table})')]
-                    if column in columns:
-                        legacy.execute(f'ALTER TABLE {table} DROP COLUMN {column}')
-                legacy.executemany('INSERT INTO account_refresh_logs '
-                                   '(account_id, account_email, status, created_at) VALUES (?, ?, ?, ?)', [
-                    (self.account_id, 'legacy@example.com', 'success', '2026-01-01 09:00:00'),
-                    (self.account_id, 'legacy@example.com', 'success', '2026-02-01 09:00:00'),
-                    (self.account_id, 'legacy@example.com', 'failed', '2026-03-01 09:00:00'),
-                ])
-                legacy.execute("UPDATE accounts SET last_refresh_status = 'failed', "
-                               "last_refresh_at = '2026-03-01 09:00:00' WHERE id = ?", (self.account_id,))
-                legacy.execute('INSERT INTO accounts (email, last_refresh_status, last_refresh_at) '
-                               "VALUES ('legacy-success@example.com', 'success', '2026-04-01 09:00:00')")
-                legacy.execute("INSERT INTO accounts (email) VALUES ('never-refreshed@example.com')")
+            with contextlib.closing(web_outlook_app.sqlite3.connect(web_outlook_app.DATABASE)) as source, \
+                 contextlib.closing(web_outlook_app.sqlite3.connect(database_path)) as legacy:
+                with source, legacy:
+                    source.backup(legacy)
+                    for table, column in [('accounts', 'last_refresh_token_rotated'),
+                                          ('accounts', 'last_refresh_success_at'),
+                                          ('account_refresh_logs', 'token_rotated')]:
+                        columns = [row[1] for row in legacy.execute(f'PRAGMA table_info({table})')]
+                        if column in columns:
+                            legacy.execute(f'ALTER TABLE {table} DROP COLUMN {column}')
+                    legacy.executemany('INSERT INTO account_refresh_logs '
+                                       '(account_id, account_email, status, created_at) VALUES (?, ?, ?, ?)', [
+                        (self.account_id, 'legacy@example.com', 'success', '2026-01-01 09:00:00'),
+                        (self.account_id, 'legacy@example.com', 'success', '2026-02-01 09:00:00'),
+                        (self.account_id, 'legacy@example.com', 'failed', '2026-03-01 09:00:00'),
+                    ])
+                    legacy.execute("UPDATE accounts SET last_refresh_status = 'failed', "
+                                   "last_refresh_at = '2026-03-01 09:00:00' WHERE id = ?", (self.account_id,))
+                    legacy.execute('INSERT INTO accounts (email, last_refresh_status, last_refresh_at) '
+                                   "VALUES ('legacy-success@example.com', 'success', '2026-04-01 09:00:00')")
+                    legacy.execute("INSERT INTO accounts (email) VALUES ('never-refreshed@example.com')")
             with patch.object(web_outlook_app, 'DATABASE', database_path):
                 web_outlook_app.init_db()
                 web_outlook_app.init_db()
-                with web_outlook_app.sqlite3.connect(database_path) as migrated:
+                with contextlib.closing(web_outlook_app.sqlite3.connect(database_path)) as migrated:
                     self.assertEqual(migrated.execute('SELECT token_rotated FROM account_refresh_logs').fetchall(),
                                      [(None,), (None,), (None,)])
                     self.assertIsNone(migrated.execute('SELECT last_refresh_token_rotated FROM accounts '

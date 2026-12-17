@@ -11,9 +11,12 @@ def refresh_strategy_management_page():
 @login_required
 def api_refresh_strategy_settings():
     if request.method == 'GET':
-        enforce_legacy_refresh_retirement()
+        stored_mode = str(get_setting('refresh_strategy_mode', '') or '').strip().lower()
         legacy_enabled = get_setting('enable_scheduled_refresh', 'true').lower() == 'true'
-        legacy_retired = get_setting(REFRESH_LEGACY_RETIRED_SETTING, 'false').lower() == 'true'
+        legacy_retired = (
+            get_setting(REFRESH_LEGACY_RETIRED_SETTING, 'false').lower() == 'true'
+            or stored_mode in ('expiry', 'disabled')
+        )
         return jsonify({
             'success': True,
             'strategy': {
@@ -21,7 +24,7 @@ def api_refresh_strategy_settings():
                 'expiry_window_days': get_refresh_token_expiry_window_days(),
                 'default_lifetime_days': get_refresh_token_default_lifetime_days(),
                 'include_missing_anchor': get_refresh_token_include_missing_anchor(),
-                'legacy_enabled': legacy_enabled,
+                'legacy_enabled': legacy_enabled and not legacy_retired,
                 'legacy_retired': legacy_retired,
                 'legacy_available': legacy_enabled and not legacy_retired,
                 'legacy_use_cron': get_setting('use_cron_schedule', 'false').lower() == 'true',
@@ -37,13 +40,14 @@ def api_refresh_strategy_settings():
     mode = str(data.get('mode', '')).strip().lower()
     if mode not in REFRESH_STRATEGY_MODES:
         return jsonify({'success': False, 'error': '刷新模式必须是 expiry、legacy 或 disabled'}), 400
-    enforce_legacy_refresh_retirement()
-    if mode == 'legacy' and not is_legacy_refresh_strategy_available():
-        return jsonify({'success': False, 'error': '旧刷新策略已关闭，不能重新选择或启用'}), 400
 
+    raw_expiry_window = data.get('expiry_window_days')
+    raw_default_lifetime = data.get('default_lifetime_days')
+    if isinstance(raw_expiry_window, bool) or isinstance(raw_default_lifetime, bool):
+        return jsonify({'success': False, 'error': 'RT 天数配置必须是数字'}), 400
     try:
-        expiry_window_days = int(data.get('expiry_window_days'))
-        default_lifetime_days = int(data.get('default_lifetime_days'))
+        expiry_window_days = int(raw_expiry_window)
+        default_lifetime_days = int(raw_default_lifetime)
     except (TypeError, ValueError):
         return jsonify({'success': False, 'error': 'RT 天数配置必须是数字'}), 400
     if not 1 <= expiry_window_days <= 3650:
@@ -58,6 +62,15 @@ def api_refresh_strategy_settings():
     db = get_db()
     try:
         db.execute('BEGIN IMMEDIATE')
+        current_mode = str(get_setting('refresh_strategy_mode', '') or '').strip().lower()
+        legacy_retired = (
+            get_setting(REFRESH_LEGACY_RETIRED_SETTING, 'false').lower() == 'true'
+            or current_mode in ('expiry', 'disabled')
+            or get_setting('enable_scheduled_refresh', 'true').lower() != 'true'
+        )
+        if mode == 'legacy' and legacy_retired:
+            db.rollback()
+            return jsonify({'success': False, 'error': '旧刷新策略已关闭，不能重新选择或启用'}), 400
         settings_to_save = [
             ('refresh_strategy_mode', mode),
             ('refresh_token_expires_within_days', str(expiry_window_days)),

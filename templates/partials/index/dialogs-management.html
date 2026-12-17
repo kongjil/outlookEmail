@@ -193,7 +193,7 @@
                     <div class="settings-section-head">
                         <span class="settings-section-kicker">Scheduler</span>
                         <h4>旧版 Token 刷新配置</h4>
-                        <p>旧周期参数仅在独立刷新策略页选择“旧周期全量刷新”时生效；邮箱间隔适用于各类刷新操作。</p>
+                        <p>旧周期参数仅在独立刷新策略页选择“旧周期全量刷新”时生效；邮箱间隔与刷新并发数适用于各类刷新操作。</p>
                     </div>
                         <div class="settings-panel settings-panel-stack">
                         <div class="settings-note" role="note">
@@ -215,7 +215,15 @@
                                     <input type="number" class="form-input" id="refreshDelaySeconds" min="0" max="60" value="5" placeholder="5">
                                     <span>秒</span>
                                 </div>
-                                <div class="form-hint">建议设置为 5-10 秒，避免频繁请求触发 API 限流。</div>
+                                <div class="form-hint">仅并发数为 1 时生效；建议设置为 5-10 秒，避免频繁请求触发 API 限流。</div>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="refreshParallelWorkers">Token 刷新并发数</label>
+                                <div class="input-inline">
+                                    <input type="number" class="form-input" id="refreshParallelWorkers" min="1" max="50" value="1" placeholder="1">
+                                    <span>线程</span>
+                                </div>
+                                <div class="form-hint">默认 1（串行）；设为 2-50 时使用线程池并发刷新并跳过串行间隔，建议控制并发避免微软限流。</div>
                             </div>
                         </div>
 
@@ -585,6 +593,11 @@
                             </button>
                         </div>
                         <div class="refresh-toolbar__actions">
+                            <label class="refresh-concurrency-control" for="refreshParallelWorkersInput" title="批量与全量刷新并发线程数 (1-50)">
+                                <span>并发</span>
+                                <input type="number" class="form-input refresh-concurrency-input" id="refreshParallelWorkersInput"
+                                    min="1" max="50" value="1" onchange="handleRefreshParallelWorkersChange(this.value)">
+                            </label>
                             <button class="btn btn-primary" onclick="refreshAllAccounts()" id="refreshAllBtn">全量刷新</button>
                             <button class="btn btn-danger" onclick="stopFullRefresh()" id="stopRefreshBtn" hidden>停止任务</button>
                             <button class="btn btn-warning" onclick="retryFailedAccounts()" id="retryFailedBtn">重试失败</button>

@@ -728,7 +728,7 @@
                     resultEl.style.display = 'block';
                     resultEl.innerHTML = `
                         <div style="color: #dc3545;">
-                            ✗ ${data.error && data.error.message ? data.error.message : (data.error || '表达式无效')}
+                            ✗ ${escapeHtml(data.error && data.error.message ? data.error.message : (data.error || '表达式无效'))}
                         </div>
                     `;
                 }
@@ -736,7 +736,7 @@
                 resultEl.style.display = 'block';
                 resultEl.innerHTML = `
                     <div style="color: #dc3545;">
-                        ✗ 验证失败: ${error.message}
+                        ✗ 验证失败: ${escapeHtml(error.message || '')}
                     </div>
                 `;
             }
@@ -858,7 +858,7 @@
                     resultEl.style.display = 'block';
                     resultEl.innerHTML = `
                         <div style="color: #dc3545;">
-                            ✗ ${data.error && data.error.message ? data.error.message : (data.error || '表达式无效')}
+                            ✗ ${escapeHtml(data.error && data.error.message ? data.error.message : (data.error || '表达式无效'))}
                         </div>
                     `;
                 }
@@ -866,7 +866,7 @@
                 resultEl.style.display = 'block';
                 resultEl.innerHTML = `
                     <div style="color: #dc3545;">
-                        ✗ 验证失败: ${error.message}
+                        ✗ 验证失败: ${escapeHtml(error.message || '')}
                     </div>
                 `;
             }
@@ -1818,6 +1818,15 @@
 
                     document.getElementById('refreshIntervalDays').value = data.settings.refresh_interval_days || '30';
                     document.getElementById('refreshDelaySeconds').value = data.settings.refresh_delay_seconds || '5';
+                    const refreshParallelWorkersEl = document.getElementById('refreshParallelWorkers');
+                    if (refreshParallelWorkersEl) {
+                        refreshParallelWorkersEl.value = data.settings.refresh_parallel_workers || '1';
+                    }
+                    const refreshModalWorkersEl = document.getElementById('refreshParallelWorkersInput');
+                    const isRefreshModalRunning = typeof refreshModalState === 'object' && refreshModalState !== null && !!refreshModalState.isRunning;
+                    if (refreshModalWorkersEl && !isRefreshModalRunning) {
+                        refreshModalWorkersEl.value = data.settings.refresh_parallel_workers || '1';
+                    }
                     document.getElementById('refreshCron').value = data.settings.refresh_cron || '0 2 * * *';
                     document.getElementById('enableScheduledRefresh').checked = data.settings.enable_scheduled_refresh !== 'false';
                     const mailFetchTimeoutSeconds = data.settings.mail_fetch_timeout_seconds || '120';
@@ -1857,10 +1866,19 @@
                     document.getElementById('webdavBackupEnabled').checked = String(data.settings.webdav_backup_enabled) === 'true';
                     document.getElementById('webdavBackupUrl').value = data.settings.webdav_backup_url || '';
                     document.getElementById('webdavBackupUsername').value = data.settings.webdav_backup_username || '';
-                    document.getElementById('webdavBackupPassword').value = data.settings.webdav_backup_password || '';
+                    const webdavPwdInput = document.getElementById('webdavBackupPassword');
+                    if (webdavPwdInput) {
+                        const webdavPwdConfigured = !!data.settings.webdav_backup_password_configured;
+                        webdavPwdInput.value = '';
+                        webdavPwdInput.dataset.configured = String(webdavPwdConfigured);
+                        webdavPwdInput.placeholder = webdavPwdConfigured ? '已保存，留空不修改' : '输入 WebDAV 应用密码';
+                    }
                     document.getElementById('webdavBackupCron').value = data.settings.webdav_backup_cron || '0 3 * * *';
                     document.getElementById('webdavBackupVerifyPassword').value = '';
-                    lastLoadedWebdavBackupSettings = normalizeWebdavBackupSettings(data.settings);
+                    lastLoadedWebdavBackupSettings = normalizeWebdavBackupSettings({
+                        ...data.settings,
+                        webdav_backup_password: ''
+                    });
                     renderWebdavBackupStatus(data.settings);
                     setSelectedForwardChannels(data.settings.forward_channels || []);
 
@@ -1888,6 +1906,10 @@
             const externalApiKey = document.getElementById('settingsExternalApiKey').value.trim();
             const refreshDays = document.getElementById('refreshIntervalDays').value;
             const refreshDelay = document.getElementById('refreshDelaySeconds').value;
+            const rawRefreshParallelWorkers = document.getElementById('refreshParallelWorkers')?.value;
+            const refreshParallelWorkersValue = (rawRefreshParallelWorkers === undefined || rawRefreshParallelWorkers === null || rawRefreshParallelWorkers === '')
+                ? '1'
+                : String(rawRefreshParallelWorkers).trim();
             const refreshCron = document.getElementById('refreshCron').value.trim();
             const appTimeZone = document.getElementById('settingsAppTimezone').value.trim();
             const rawSharePublicBaseUrl = document.getElementById('settingsEmailSharePublicBaseUrl')?.value.trim() || '';
@@ -1935,6 +1957,7 @@
 
             const days = parseInt(refreshDays, 10);
             const delay = parseInt(refreshDelay, 10);
+            const refreshParallelWorkers = parseInt(refreshParallelWorkersValue, 10);
             const forwardSeconds = parseInt(document.getElementById('forwardCheckIntervalSeconds').value || '300', 10);
             const forwardExecutionMode = document.getElementById('forwardExecutionMode')?.value === 'parallel' ? 'parallel' : 'serial';
             const forwardParallelWorkers = parseInt(document.getElementById('forwardParallelWorkers').value || '4', 10);
@@ -1966,6 +1989,10 @@
             }
             if (Number.isNaN(delay) || delay < 0 || delay > 60) {
                 showToast('刷新间隔必须在 0-60 秒之间', 'error');
+                return;
+            }
+            if (Number.isNaN(refreshParallelWorkers) || refreshParallelWorkers < 1 || refreshParallelWorkers > 50) {
+                showToast('刷新并发数必须在 1-50 之间', 'error');
                 return;
             }
             if (!isValidAppTimeZone(appTimeZone)) {
@@ -2082,6 +2109,7 @@
 
             settings.refresh_interval_days = days;
             settings.refresh_delay_seconds = delay;
+            settings.refresh_parallel_workers = refreshParallelWorkers;
             settings.use_cron_schedule = strategy === 'cron';
             settings.enable_scheduled_refresh = enableScheduled;
             settings.app_timezone = appTimeZone;
@@ -2174,6 +2202,14 @@
             setShowProjectManagement(showProjectManagement);
             setMailFetchTimeoutSeconds(mailFetchTimeoutSeconds);
             setNormalMailLocalRetentionEnabled(normalMailLocalRetentionEnabled);
+            const refreshModalWorkersEl = document.getElementById('refreshParallelWorkersInput');
+            const isRefreshModalRunning = typeof refreshModalState === 'object' && refreshModalState !== null && !!refreshModalState.isRunning;
+            if (refreshModalWorkersEl && !isRefreshModalRunning) {
+                refreshModalWorkersEl.value = String(refreshParallelWorkers);
+            }
+            if (typeof refreshModalState === 'object' && refreshModalState !== null) {
+                refreshModalState.parallelWorkers = refreshParallelWorkers;
+            }
             if (wasRetentionEnabled && !normalMailLocalRetentionEnabled
                 && typeof invalidateNormalMailRetentionCaches === 'function') {
                 invalidateNormalMailRetentionCaches({ resetCurrentView: true });

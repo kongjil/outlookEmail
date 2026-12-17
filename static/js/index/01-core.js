@@ -24,6 +24,40 @@
             loading: false
         };
         let accountListRequestSeq = 0;
+        let emailListRequestSeq = 0;
+        let emailDetailRequestSeq = 0;
+
+        function safeStorageGet(key, fallback = null) {
+            try {
+                const value = localStorage.getItem(key);
+                return value === null ? fallback : value;
+            } catch (error) {
+                return fallback;
+            }
+        }
+
+        function safeStorageSet(key, value) {
+            try {
+                localStorage.setItem(key, String(value));
+                return true;
+            } catch (error) {
+                return false;
+            }
+        }
+
+        function safeStorageRemove(key) {
+            try {
+                localStorage.removeItem(key);
+                return true;
+            } catch (error) {
+                return false;
+            }
+        }
+
+        function sanitizeCssColor(color, fallback = '#666666') {
+            const candidate = String(color || '').trim();
+            return /^#[0-9a-fA-F]{3,8}$/.test(candidate) ? candidate : fallback;
+        }
         let currentForwardingLogAccountId = null;
         let currentForwardingLogAccountEmail = '';
         let editingGroupId = null;
@@ -1598,8 +1632,6 @@
 
             document.getElementById('importImapHost')?.addEventListener('input', updateImportHint);
             document.getElementById('importImapPort')?.addEventListener('input', updateImportHint);
-            document.getElementById('oauthEmailInput')?.addEventListener('input', invalidateRefreshTokenPreview);
-            document.getElementById('oauthPasswordInput')?.addEventListener('input', invalidateRefreshTokenPreview);
             document.getElementById('redirectUrlInput')?.addEventListener('input', invalidateRefreshTokenPreview);
             document.getElementById('navbarActionsMenu')?.addEventListener('click', function (event) {
                 if (event.target.closest('.navbar-btn')) {
@@ -1677,7 +1709,8 @@
                 });
             }
 
-            // 初始化折叠状态和极简模式状态
+            // 初始化折叠状态、极简模式状态与明暗主题
+            initTheme();
             initGroupPanelCollapseState();
             initAccountMinimalModeState();
 
@@ -1812,6 +1845,10 @@
             }
 
             if (getSeenReleaseNoticeVersion() === latestVersion) {
+                return;
+            }
+
+            if (document.querySelector('.modal.show:not(#releaseNoticeModal), .fullscreen-email-modal.show')) {
                 return;
             }
 
@@ -1985,6 +2022,9 @@
             }
 
             isLoadingMore = true;
+            const requestAccount = currentAccount;
+            const requestFolder = currentFolder;
+            const requestSeq = emailListRequestSeq;
             const nextSkip = Math.max(Number(currentSkip) || 0, Array.isArray(currentEmails) ? currentEmails.length : 0);
             currentSkip = nextSkip;
 
@@ -2013,6 +2053,15 @@
                     }
                 );
                 const data = await response.json();
+                if (
+                    currentAccount !== requestAccount
+                    || currentFolder !== requestFolder
+                    || requestSeq !== emailListRequestSeq
+                ) {
+                    const staleLoadingEl = document.getElementById('loadingMore');
+                    if (staleLoadingEl) staleLoadingEl.remove();
+                    return;
+                }
 
                 if (data.success && data.emails.length > 0) {
                     // 追加新邮件到列表
@@ -2821,7 +2870,15 @@ ${details}
 
         function escapeJs(str) {
             if (!str) return '';
-            return str.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+            return String(str)
+                .replace(/\\/g, '\\\\')
+                .replace(/'/g, "\\'")
+                .replace(/"/g, '\\x22')
+                .replace(/&/g, '\\x26')
+                .replace(/</g, '\\x3c')
+                .replace(/>/g, '\\x3e')
+                .replace(/\n/g, '\\n')
+                .replace(/\r/g, '\\r');
         }
 
         function updateCurrentGroupHeader(group = null, titleOverride = '') {
@@ -2852,7 +2909,7 @@ ${details}
 
         // ------------------ 折叠分组栏 & 极简模式 ------------------
         function initGroupPanelCollapseState() {
-            const isCollapsed = localStorage.getItem('outlook_group_panel_collapsed') === 'true';
+            const isCollapsed = safeStorageGet('outlook_group_panel_collapsed') === 'true';
             document.body.classList.toggle('group-panel-collapsed', isCollapsed);
 
             const collapseBtn = document.getElementById('collapseGroupPanelBtn');
@@ -2864,7 +2921,7 @@ ${details}
         function toggleGroupPanelCollapse() {
             const isCollapsed = !document.body.classList.contains('group-panel-collapsed');
             document.body.classList.toggle('group-panel-collapsed', isCollapsed);
-            localStorage.setItem('outlook_group_panel_collapsed', String(isCollapsed));
+            safeStorageSet('outlook_group_panel_collapsed', String(isCollapsed));
 
             const collapseBtn = document.getElementById('collapseGroupPanelBtn');
             const expandBtn = document.getElementById('expandGroupPanelBtn');
@@ -2899,7 +2956,7 @@ ${details}
         }
 
         function initAccountMinimalModeState() {
-            const isMinimal = localStorage.getItem('outlook_account_list_minimal') === 'true';
+            const isMinimal = safeStorageGet('outlook_account_list_minimal') === 'true';
             const panel = document.getElementById('accountPanel');
             if (panel) {
                 panel.classList.toggle('minimal-mode', isMinimal);
@@ -2914,7 +2971,7 @@ ${details}
 
             const isMinimal = !panel.classList.contains('minimal-mode');
             panel.classList.toggle('minimal-mode', isMinimal);
-            localStorage.setItem('outlook_account_list_minimal', String(isMinimal));
+            safeStorageSet('outlook_account_list_minimal', String(isMinimal));
 
             syncAccountMinimalMenuItem(isMinimal);
             syncAccountMoreActiveDot();
@@ -2922,8 +2979,8 @@ ${details}
 
         // ==================== 主题与列表刷新相关 ====================
         function initTheme() {
-            const savedTheme = localStorage.getItem('theme');
-            const currentTheme = savedTheme || 'light';
+            const savedTheme = safeStorageGet('theme');
+            const currentTheme = savedTheme === 'dark' ? 'dark' : 'light';
             document.documentElement.setAttribute('data-theme', currentTheme);
             updateThemeToggleIcons(currentTheme);
         }
@@ -2932,7 +2989,7 @@ ${details}
             const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
             const newTheme = isDark ? 'light' : 'dark';
             document.documentElement.setAttribute('data-theme', newTheme);
-            localStorage.setItem('theme', newTheme);
+            safeStorageSet('theme', newTheme);
             updateThemeToggleIcons(newTheme);
         }
 

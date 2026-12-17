@@ -100,9 +100,23 @@ def normalize_feishu_url(value):
     return 'https://open.feishu.cn' + parsed.path
 
 
+def _safe_decrypt(decrypt, value):
+    if not value:
+        return ''
+    try:
+        return decrypt(value)
+    except Exception:
+        return ''
+
+
 def decode_config(row, decrypt):
-    config = json.loads(row['config_json'])
-    return {key: decrypt(value) if key in SECRET_FIELDS and value else value for key, value in config.items()}
+    try:
+        config = json.loads(row['config_json'])
+        if not isinstance(config, dict):
+            config = {}
+    except Exception:
+        config = {}
+    return {key: _safe_decrypt(decrypt, value) if key in SECRET_FIELDS and value else value for key, value in config.items()}
 
 
 def encode_config(config, encrypt):
@@ -200,6 +214,11 @@ def init_schema(db, encrypt, decrypt):
             account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, changed_at REAL NOT NULL)''',
         '''CREATE TABLE IF NOT EXISTS forwarding_replay_requests (
             account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, requested_at REAL NOT NULL)''',
+        '''CREATE TABLE IF NOT EXISTS forwarding_cursor_state (
+            account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+            cursor_text TEXT NOT NULL DEFAULT '',
+            cursor_epoch REAL NOT NULL DEFAULT 0,
+            seen_ids_json TEXT NOT NULL DEFAULT '[]')''',
         'CREATE INDEX IF NOT EXISTS idx_forwarding_delivery_due ON forwarding_deliveries(status, next_attempt_at)',
         'CREATE INDEX IF NOT EXISTS idx_forwarding_event_source ON forwarding_events(source_type, source_id)',
         '''CREATE TRIGGER IF NOT EXISTS forwarding_account_deleted AFTER DELETE ON accounts BEGIN
@@ -316,7 +335,7 @@ def sync_legacy(db, encrypt, decrypt, initial=False, update_associations=True):
     configured = []
     by_type = {}
     for kind, mapping in LEGACY_FIELDS.items():
-        raw = {field: decrypt(settings.get(key, '')) if field in SECRET_FIELDS and settings.get(key) else settings.get(key, '')
+        raw = {field: _safe_decrypt(decrypt, settings.get(key, '')) if field in SECRET_FIELDS and settings.get(key) else settings.get(key, '')
                for field, key in mapping.items()}
         if kind == 'smtp':
             raw['use_ssl'] = str(raw.get('use_ssl', 'true')).lower() == 'true'

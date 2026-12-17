@@ -305,6 +305,9 @@ def add_group(name: str, description: str = '', color: str = '#1a1a1a',
               parent_id: Optional[int] = None) -> Optional[int]:
     """添加分组"""
     db = get_db()
+    normalized_color = normalize_hex_color(color, '#1a1a1a')
+    if normalized_color is None:
+        return None
     try:
         normalized_parent_id = normalize_group_parent_id(parent_id)
         valid_parent, _, level = validate_group_parent_for_create(normalized_parent_id, db)
@@ -319,7 +322,7 @@ def add_group(name: str, description: str = '', color: str = '#1a1a1a',
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''',
             (
-                name, description, color, proxy_url or '', fallback_proxy_url_1 or '',
+                name, description, normalized_color, proxy_url or '', fallback_proxy_url_1 or '',
                 fallback_proxy_url_2 or '', 999999, normalized_parent_id, level
             )
         )
@@ -328,8 +331,10 @@ def add_group(name: str, description: str = '', color: str = '#1a1a1a',
         db.commit()
         return group_id
     except sqlite3.IntegrityError:
+        db.rollback()
         return None
     except Exception:
+        db.rollback()
         return None
 
 
@@ -344,6 +349,13 @@ def update_group(group_id: int, name: str, description: str, color: str,
         if not current:
             return False
         current_dict = dict(current)
+        normalized_color = normalize_hex_color(color, current_dict.get('color') or '#1a1a1a')
+        if normalized_color is None:
+            return False
+        if is_temp_group_row(current_dict) and name != current_dict.get('name'):
+            return False
+        if is_default_group_row(current_dict) and name != current_dict.get('name'):
+            return False
         target_parent_id = current_dict.get('parent_id') if parent_id is _UNSET_PARENT else normalize_group_parent_id(parent_id)
         target_level = int(current_dict.get('level') or 1)
         if parent_id is not _UNSET_PARENT and target_parent_id != current_dict.get('parent_id'):
@@ -358,15 +370,17 @@ def update_group(group_id: int, name: str, description: str, color: str,
                 fallback_proxy_url_2 = ?, parent_id = ?, level = ?
             WHERE id = ?
         ''', (
-            name, description, color, proxy_url or '', fallback_proxy_url_1 or '',
+            name, description, normalized_color, proxy_url or '', fallback_proxy_url_1 or '',
             fallback_proxy_url_2 or '', target_parent_id, target_level, group_id
         ))
         rebuild_group_levels(group_id, db)
         if not set_group_position(group_id, sort_position, db, target_parent_id):
+            db.rollback()
             return False
         db.commit()
         return True
     except Exception:
+        db.rollback()
         return False
 
 
@@ -396,6 +410,14 @@ def delete_group_tree(group_id: int) -> Dict[str, Any]:
 
         placeholders = ','.join('?' * len(descendant_ids))
         db.execute(f'UPDATE accounts SET group_id = ? WHERE group_id IN ({placeholders})', [DEFAULT_GROUP_ID] + descendant_ids)
+        db.execute(
+            f'UPDATE outlook_upload_accounts SET group_id = ? WHERE group_id IN ({placeholders})',
+            [DEFAULT_GROUP_ID] + descendant_ids,
+        )
+        db.execute(
+            f'DELETE FROM project_group_scopes WHERE group_id IN ({placeholders})',
+            descendant_ids,
+        )
         delete_rows = db.execute(
             f'SELECT id FROM groups WHERE id IN ({placeholders}) ORDER BY level DESC, id DESC',
             descendant_ids
@@ -406,6 +428,7 @@ def delete_group_tree(group_id: int) -> Dict[str, Any]:
         db.commit()
         return {'success': True, 'deleted_child_count': max(0, len(descendant_ids) - 1)}
     except Exception as exc:
+        db.rollback()
         return {'success': False, 'error': str(exc), 'deleted_child_count': 0}
 
 
@@ -435,6 +458,7 @@ def reorder_groups(group_ids: List[int], parent_id: Optional[int] = None) -> boo
         db.commit()
         return True
     except Exception:
+        db.rollback()
         return False
 
 
@@ -553,11 +577,10 @@ def build_account_tag_filter_clause(tag_ids: Any = None, include_untagged: bool 
     if normalized_tag_ids:
         placeholders = ','.join('?' * len(normalized_tag_ids))
         include_clauses.append(f'''
-            EXISTS (
-                SELECT 1
+            a.id IN (
+                SELECT at_filter.account_id
                 FROM account_tags at_filter
-                WHERE at_filter.account_id = a.id
-                  AND at_filter.tag_id IN ({placeholders})
+                WHERE at_filter.tag_id IN ({placeholders})
             )
         ''')
         params.extend(normalized_tag_ids)
@@ -899,14 +922,21 @@ def normalize_tag_ids_input(tag_ids: Any) -> List[int]:
 def add_tag(name: str, color: str) -> Optional[int]:
     """添加标签"""
     db = get_db()
+    normalized_color = normalize_hex_color(color, '#1a1a1a')
+    if normalized_color is None:
+        return None
     try:
         cursor = db.execute(
             'INSERT INTO tags (name, color) VALUES (?, ?)',
-            (name, color)
+            (name, normalized_color)
         )
         db.commit()
         return cursor.lastrowid
     except sqlite3.IntegrityError:
+        db.rollback()
+        return None
+    except Exception:
+        db.rollback()
         return None
 
 
@@ -942,6 +972,7 @@ def add_account_tag(account_id: int, tag_id: int) -> bool:
         db.commit()
         return True
     except Exception:
+        db.rollback()
         return False
 
 
@@ -1395,6 +1426,46 @@ def get_account_by_email(email_addr: str) -> Optional[Dict]:
     return resolve_account_by_address(email_addr)
 
 
+def get_primary_account_by_email(email_addr: str) -> Optional[Dict]:
+    """仅匹配主邮箱地址（不通过别名或 iCloud HME 解析），避免删除别名时误删主邮箱"""
+    normalized = normalize_email_address(email_addr)
+    if not normalized:
+        return None
+    db = get_db()
+    row = db.execute('''
+        SELECT a.*, g.name as group_name, g.color as group_color
+        FROM accounts a
+        LEFT JOIN groups g ON a.group_id = g.id
+        WHERE LOWER(a.email) = ?
+        LIMIT 1
+    ''', (normalized,)).fetchone()
+    if not row:
+        return None
+    return resolve_account_record(row)
+
+
+def is_alias_or_managed_address(email_addr: str) -> bool:
+    """判断地址是否为手动别名或 iCloud HME 管理别名（纯查询不触发可用性异常）"""
+    normalized = normalize_email_address(email_addr)
+    if not normalized:
+        return False
+    db = get_db()
+    if db.execute(
+        'SELECT 1 FROM account_aliases WHERE LOWER(alias_email) = ? LIMIT 1',
+        (normalized,),
+    ).fetchone():
+        return True
+    try:
+        if db.execute(
+            'SELECT 1 FROM icloud_hme_aliases WHERE LOWER(address) = ? LIMIT 1',
+            (normalized,),
+        ).fetchone():
+            return True
+    except sqlite3.OperationalError:
+        pass
+    return False
+
+
 def get_account_by_id(account_id: int) -> Optional[Dict]:
     """根据 ID 获取账号"""
     db = get_db()
@@ -1583,11 +1654,16 @@ def add_account(email_addr: str, password: str, client_id: str = '', refresh_tok
                 proxy_url: str = '', fallback_proxy_url_1: str = '',
                 fallback_proxy_url_2: str = '', graph_token_scope: str = '') -> bool:
     """添加邮箱账号"""
+    cleaned_email = str(email_addr or '').strip()
+    if not cleaned_email:
+        return False
+    if email_exists_as_primary(cleaned_email) or email_exists_as_alias(cleaned_email) or email_exists_as_temp(cleaned_email):
+        return False
     db = get_db()
     try:
         before_changes = db.total_changes
         db.execute(ACCOUNT_INSERT_SQL, build_account_insert_values(
-            email_addr, password, client_id, refresh_token, group_id, remark,
+            cleaned_email, password, client_id, refresh_token, group_id, remark,
             account_type, provider, imap_host, imap_port, imap_password,
             forward_enabled, sort_order, status,
             proxy_url, fallback_proxy_url_1, fallback_proxy_url_2, graph_token_scope
@@ -1595,6 +1671,10 @@ def add_account(email_addr: str, password: str, client_id: str = '', refresh_tok
         db.commit()
         return db.total_changes > before_changes
     except sqlite3.IntegrityError:
+        db.rollback()
+        return False
+    except Exception:
+        db.rollback()
         return False
 
 
@@ -1619,6 +1699,33 @@ def add_accounts_bulk(parsed_accounts: List[Dict[str, Any]], group_id: int = 1,
         ).fetchall()
         normalized_tag_ids = [int(row['id']) for row in rows]
 
+    existing_lower_emails = {
+        str(row[0] or '').strip().lower()
+        for row in db.execute(
+            '''
+            SELECT LOWER(email) FROM accounts
+            UNION
+            SELECT LOWER(alias_email) FROM account_aliases
+            UNION
+            SELECT LOWER(email) FROM temp_emails
+            '''
+        ).fetchall()
+        if row[0]
+    }
+    seen_lower_emails = set(existing_lower_emails)
+    deduped_parsed: List[Dict[str, Any]] = []
+    pre_skipped = 0
+    for parsed in parsed_accounts:
+        raw_email = str(parsed.get('email') or '').strip()
+        lower_email = raw_email.lower()
+        if not lower_email or lower_email in seen_lower_emails:
+            pre_skipped += 1
+            continue
+        seen_lower_emails.add(lower_email)
+        item_copy = dict(parsed)
+        item_copy['email'] = raw_email
+        deduped_parsed.append(item_copy)
+
     rows = [
         build_account_insert_values(
             parsed['email'],
@@ -1640,29 +1747,33 @@ def add_accounts_bulk(parsed_accounts: List[Dict[str, Any]], group_id: int = 1,
             fallback_proxy_url_2,
             graph_token_scope
         )
-        for parsed in parsed_accounts
+        for parsed in deduped_parsed
     ]
 
     added_account_ids: List[int] = []
-    for row in rows:
-        before_row_changes = db.total_changes
-        cursor = db.execute(ACCOUNT_INSERT_SQL, row)
-        if db.total_changes > before_row_changes:
-            added_account_ids.append(int(cursor.lastrowid))
+    try:
+        for row in rows:
+            before_row_changes = db.total_changes
+            cursor = db.execute(ACCOUNT_INSERT_SQL, row)
+            if db.total_changes > before_row_changes:
+                added_account_ids.append(int(cursor.lastrowid))
 
-    if normalized_tag_ids and added_account_ids:
-        db.executemany(
-            'INSERT OR IGNORE INTO account_tags (account_id, tag_id) VALUES (?, ?)',
-            [
-                (account_id, tag_id)
-                for account_id in added_account_ids
-                for tag_id in normalized_tag_ids
-            ]
-        )
-    db.commit()
+        if normalized_tag_ids and added_account_ids:
+            db.executemany(
+                'INSERT OR IGNORE INTO account_tags (account_id, tag_id) VALUES (?, ?)',
+                [
+                    (account_id, tag_id)
+                    for account_id in added_account_ids
+                    for tag_id in normalized_tag_ids
+                ]
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {
         'added_count': len(added_account_ids),
-        'skipped_count': max(0, len(rows) - len(added_account_ids)),
+        'skipped_count': pre_skipped + max(0, len(rows) - len(added_account_ids)),
         'tagged_count': len(added_account_ids) if normalized_tag_ids else 0,
     }
 
@@ -2165,10 +2276,19 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
                    forward_enabled: bool = False, proxy_url: str = '',
                    fallback_proxy_url_1: str = '', fallback_proxy_url_2: str = '',
                    authorization_type: Optional[str] = None,
-                   graph_token_scope: Optional[str] = None) -> bool:
+                   graph_token_scope: Optional[str] = None,
+                   *, commit: bool = True) -> bool:
     """更新邮箱账号"""
     db = get_db()
     try:
+        current_account = db.execute(
+            'SELECT forward_enabled, forward_last_checked_at, account_type, authorization_type, refresh_token, sort_order '
+            'FROM accounts WHERE id = ?',
+            (account_id,)
+        ).fetchone()
+        if not current_account:
+            return False
+
         # 加密敏感字段
         encrypted_password = encrypt_data(password) if password else password
         encrypted_refresh_token = encrypt_data(refresh_token) if refresh_token else refresh_token
@@ -2180,12 +2300,8 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
         normalized_graph_token_scope = (
             None if graph_token_scope is None else normalize_graph_token_scope(graph_token_scope)
         )
+        normalized_status = normalize_account_status(status)
 
-        current_account = db.execute(
-            'SELECT forward_enabled, forward_last_checked_at, account_type, authorization_type, refresh_token '
-            'FROM accounts WHERE id = ?',
-            (account_id,)
-        ).fetchone()
         try:
             existing_refresh_token = decrypt_data(current_account['refresh_token']) if current_account and current_account['refresh_token'] else ''
         except Exception:
@@ -2215,7 +2331,7 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
                 WHERE id = ?
             ''', (
                 email_addr, encrypted_password, client_id, encrypted_refresh_token, group_id, normalized_sort_order,
-                remark, status,
+                remark, normalized_status,
                 account_type, provider, effective_authorization_type, normalized_graph_token_scope,
                 imap_host, imap_port, encrypted_imap_password, 1,
                 datetime.now(timezone.utc).isoformat(), normalized_proxy_url,
@@ -2234,7 +2350,7 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
                 WHERE id = ?
             ''', (
                 email_addr, encrypted_password, client_id, encrypted_refresh_token, group_id, normalized_sort_order,
-                remark, status,
+                remark, normalized_status,
                 account_type, provider, effective_authorization_type, normalized_graph_token_scope,
                 imap_host, imap_port, encrypted_imap_password, 1 if forward_enabled else 0,
                 normalized_proxy_url, normalized_fallback_proxy_url_1, normalized_fallback_proxy_url_2, account_id
@@ -2258,11 +2374,14 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
                 ''',
                 (anchor_updated_at, anchor_expires_at, account_id),
             )
-        db.commit()
+        if commit:
+            db.commit()
         if normalized_graph_token_scope is not None:
             register_graph_token_scope_preference(client_id, refresh_token, normalized_graph_token_scope)
         return True
     except Exception:
+        if commit:
+            db.rollback()
         return False
 
 
@@ -2480,6 +2599,7 @@ def delete_project(project_key: str) -> Optional[Dict[str, Any]]:
     db = get_db()
     try:
         db.execute('BEGIN IMMEDIATE')
+        recycle_expired_project_claims(db=db)
         row = db.execute(
             'SELECT id FROM projects WHERE project_key = ? LIMIT 1',
             (normalized_key,)
@@ -2645,15 +2765,17 @@ def sync_project_scope(project_id: int, db=None) -> int:
         ''',
         (project_id,)
     ).fetchall()
-    existing_by_email = {str(row['normalized_email'] or ''): row for row in existing_rows}
+    existing_by_email: Dict[str, Any] = {str(row['normalized_email'] or ''): row for row in existing_rows}
 
     now_str = project_now_iso()
     added_count = 0
+    seen_normalized_emails = set()
 
     for account_row in get_project_scope_accounts(project_id, db=database):
         normalized_email = normalize_email_address(account_row['email'])
-        if not normalized_email:
+        if not normalized_email or normalized_email in seen_normalized_emails:
             continue
+        seen_normalized_emails.add(normalized_email)
 
         existing = existing_by_email.get(normalized_email)
         if existing is None:
@@ -2675,12 +2797,18 @@ def sync_project_scope(project_id: int, db=None) -> int:
                     now_str,
                 )
             )
+            inserted_id = cursor.lastrowid
+            existing_by_email[normalized_email] = {
+                'id': inserted_id,
+                'status': 'toClaim',
+                'deleted_from_status': '',
+            }
             add_project_event(
                 project_id,
                 normalized_email,
                 'sync_add',
                 account_id=account_row['id'],
-                project_account_id=cursor.lastrowid,
+                project_account_id=inserted_id,
                 to_status='toClaim',
                 detail={'source_group_id': account_row['group_id']},
                 db=database,
@@ -2689,7 +2817,7 @@ def sync_project_scope(project_id: int, db=None) -> int:
             continue
 
         new_status = existing['status']
-        if existing['status'] == 'deleted':
+        if existing['status'] in ('deleted', 'removed') and existing['status'] == 'deleted':
             previous_status = str(existing['deleted_from_status'] or '').strip()
             new_status = previous_status if previous_status in PROJECT_RESTORABLE_STATUSES else 'toClaim'
             add_project_event(
@@ -2724,6 +2852,33 @@ def sync_project_scope(project_id: int, db=None) -> int:
                 existing['id'],
             )
         )
+
+    # 范围缩小时，将不再属于当前分组/别名范围的待领取记录收敛为 removed，防止旧范围账号继续被领取
+    for existing in existing_rows:
+        norm_email = str(existing['normalized_email'] or '')
+        if norm_email in seen_normalized_emails:
+            continue
+        if existing['status'] == 'toClaim':
+            database.execute(
+                '''
+                UPDATE project_accounts
+                SET status = 'removed',
+                    updated_at = ?
+                WHERE id = ?
+                ''',
+                (now_str, existing['id']),
+            )
+            add_project_event(
+                project_id,
+                norm_email,
+                'scope_narrow_remove',
+                account_id=existing['account_id'],
+                project_account_id=existing['id'],
+                from_status='toClaim',
+                to_status='removed',
+                detail='out_of_project_scope',
+                db=database,
+            )
 
     return added_count
 
@@ -2930,12 +3085,11 @@ def claim_project_account(project_key: str, caller_id: str, task_id: str, lease_
             WHERE pa.project_id = ?
               AND pa.status = 'toClaim'
               AND a.status = 'active'
-              AND (NOT EXISTS (SELECT 1 FROM icloud_hme_aliases h WHERE h.address=pa.normalized_email)
-                   OR LOWER(a.email)=pa.normalized_email
+              AND (LOWER(a.email)=pa.normalized_email
                    OR EXISTS (SELECT 1 FROM account_aliases aa WHERE aa.account_id=pa.account_id
                         AND LOWER(aa.alias_email)=pa.normalized_email AND aa.icloud_alias_id IS NULL)
                    OR EXISTS (SELECT 1 FROM icloud_hme_aliases h JOIN account_aliases aa ON aa.icloud_alias_id=h.id
-                        JOIN icloud_accounts ia ON ia.id=h.account_id WHERE h.address=pa.normalized_email
+                        JOIN icloud_accounts ia ON ia.id=h.account_id WHERE LOWER(h.address)=pa.normalized_email
                           AND aa.account_id=pa.account_id AND h.state='active' AND h.conflict=''
                           AND ia.enabled=1 AND ia.binding_lost=0))
               AND NOT EXISTS (
@@ -3173,24 +3327,45 @@ def release_project_account(project_key: str, account_id: int, claim_token: str,
         raise
 
 
-def update_project_account_status(project_key: str, account_id: int, from_status: str, to_status: str,
-                                  action: str, detail: str = '') -> bool:
+def update_project_account_status(project_key: str, account_id: Optional[int], from_status: str, to_status: str,
+                                  action: str, detail: str = '', *,
+                                  project_account_id: Optional[int] = None,
+                                  email: str = '') -> bool:
     if to_status not in PROJECT_ACCOUNT_STATUSES:
+        return False
+    normalized_email = normalize_email_address(email)
+    if project_account_id is None and not normalized_email and account_id is None:
         return False
     db = get_db()
     now_str = project_now_iso()
     normalized_key = normalize_project_key(project_key)
     try:
         db.execute('BEGIN IMMEDIATE')
+        if project_account_id is not None:
+            clauses = ['p.project_key = ?', 'pa.id = ?']
+            params: List[Any] = [normalized_key, int(project_account_id)]
+            if account_id is not None:
+                clauses.append('pa.account_id = ?')
+                params.append(int(account_id))
+        elif normalized_email:
+            clauses = ['p.project_key = ?', 'pa.normalized_email = ?']
+            params = [normalized_key, normalized_email]
+            if account_id is not None:
+                clauses.append('pa.account_id = ?')
+                params.append(int(account_id))
+        else:
+            clauses = ['p.project_key = ?', 'pa.account_id = ?', 'pa.status = ?']
+            params = [normalized_key, int(account_id), from_status]
         row = db.execute(
-            '''
+            f'''
             SELECT pa.*
             FROM project_accounts pa
             JOIN projects p ON p.id = pa.project_id
-            WHERE p.project_key = ? AND pa.account_id = ?
+            WHERE {' AND '.join(clauses)}
+            ORDER BY pa.updated_at DESC, pa.id DESC
             LIMIT 1
             ''',
-            (normalized_key, account_id)
+            tuple(params)
         ).fetchone()
         if not row or row['status'] != from_status:
             db.rollback()
@@ -3209,7 +3384,7 @@ def update_project_account_status(project_key: str, account_id: int, from_status
             row['project_id'],
             row['normalized_email'],
             action,
-            account_id=account_id,
+            account_id=row['account_id'] if row['account_id'] is not None else account_id,
             project_account_id=row['id'],
             from_status=from_status,
             to_status=to_status,
@@ -3223,27 +3398,64 @@ def update_project_account_status(project_key: str, account_id: int, from_status
         raise
 
 
-def reset_project_account_failed(project_key: str, account_id: int, detail: str = '') -> bool:
-    return update_project_account_status(project_key, account_id, 'failed', 'toClaim', 'reset_failed', detail)
+def reset_project_account_failed(project_key: str, account_id: Optional[int], detail: str = '', *,
+                                 project_account_id: Optional[int] = None,
+                                 email: str = '') -> bool:
+    return update_project_account_status(
+        project_key,
+        account_id,
+        'failed',
+        'toClaim',
+        'reset_failed',
+        detail,
+        project_account_id=project_account_id,
+        email=email,
+    )
 
 
-def remove_project_account(project_key: str, account_id: int, detail: str = '') -> bool:
+def remove_project_account(project_key: str, account_id: Optional[int], detail: str = '', *,
+                           project_account_id: Optional[int] = None,
+                           email: str = '') -> bool:
     normalized_key = normalize_project_key(project_key)
+    normalized_email = normalize_email_address(email)
+    if project_account_id is None and not normalized_email and account_id is None:
+        return False
     db = get_db()
     now_str = project_now_iso()
     try:
         db.execute('BEGIN IMMEDIATE')
+        recycle_expired_project_claims(db=db)
+        if project_account_id is not None:
+            clauses = ['p.project_key = ?', 'pa.id = ?']
+            params: List[Any] = [normalized_key, int(project_account_id)]
+            if account_id is not None:
+                clauses.append('pa.account_id = ?')
+                params.append(int(account_id))
+        elif normalized_email:
+            clauses = ['p.project_key = ?', 'pa.normalized_email = ?']
+            params = [normalized_key, normalized_email]
+            if account_id is not None:
+                clauses.append('pa.account_id = ?')
+                params.append(int(account_id))
+        else:
+            clauses = [
+                'p.project_key = ?',
+                'pa.account_id = ?',
+                "pa.status NOT IN ('claiming', 'removed', 'deleted')",
+            ]
+            params = [normalized_key, int(account_id)]
         row = db.execute(
-            '''
+            f'''
             SELECT pa.*
             FROM project_accounts pa
             JOIN projects p ON p.id = pa.project_id
-            WHERE p.project_key = ? AND pa.account_id = ?
+            WHERE {' AND '.join(clauses)}
+            ORDER BY pa.updated_at DESC, pa.id DESC
             LIMIT 1
             ''',
-            (normalized_key, account_id)
+            tuple(params)
         ).fetchone()
-        if not row or row['status'] == 'claiming':
+        if not row or row['status'] in ('claiming', 'removed', 'deleted'):
             db.rollback()
             return False
         db.execute(
@@ -3264,7 +3476,7 @@ def remove_project_account(project_key: str, account_id: int, detail: str = '') 
             row['project_id'],
             row['normalized_email'],
             'remove',
-            account_id=account_id,
+            account_id=row['account_id'] if row['account_id'] is not None else account_id,
             project_account_id=row['id'],
             from_status=row['status'],
             to_status='removed',
@@ -3278,8 +3490,19 @@ def remove_project_account(project_key: str, account_id: int, detail: str = '') 
         raise
 
 
-def restore_project_account(project_key: str, account_id: int, detail: str = '') -> bool:
-    return update_project_account_status(project_key, account_id, 'removed', 'toClaim', 'restore', detail)
+def restore_project_account(project_key: str, account_id: Optional[int], detail: str = '', *,
+                            project_account_id: Optional[int] = None,
+                            email: str = '') -> bool:
+    return update_project_account_status(
+        project_key,
+        account_id,
+        'removed',
+        'toClaim',
+        'restore',
+        detail,
+        project_account_id=project_account_id,
+        email=email,
+    )
 
 
 def load_project_accounts(project_key: str, status: str = '', group_id: Optional[int] = None,
@@ -3393,16 +3616,20 @@ def mark_project_accounts_deleted_for_account_ids(account_ids: List[int], db=Non
     if not normalized_ids:
         return 0
 
-    placeholders = ','.join('?' * len(normalized_ids))
-    rows = database.execute(
-        f'''
-        SELECT id, project_id, account_id, normalized_email, status
-        FROM project_accounts
-        WHERE account_id IN ({placeholders})
-          AND status != 'deleted'
-        ''',
-        normalized_ids
-    ).fetchall()
+    rows: List[sqlite3.Row] = []
+    for chunk_ids in chunk_account_ids(normalized_ids, 500):
+        placeholders = ','.join('?' * len(chunk_ids))
+        rows.extend(
+            database.execute(
+                f'''
+                SELECT id, project_id, account_id, normalized_email, status
+                FROM project_accounts
+                WHERE account_id IN ({placeholders})
+                  AND status != 'deleted'
+                ''',
+                chunk_ids,
+            ).fetchall()
+        )
     if not rows:
         return 0
 
@@ -3442,25 +3669,32 @@ def delete_account_by_id(account_id: int) -> bool:
     """删除邮箱账号"""
     db = get_db()
     try:
+        existing = db.execute('SELECT id FROM accounts WHERE id = ? LIMIT 1', (account_id,)).fetchone()
+        if not existing:
+            return False
         mark_project_accounts_deleted_for_account_ids([account_id], db=db)
-        db.execute('DELETE FROM accounts WHERE id = ?', (account_id,))
+        cursor = db.execute('DELETE FROM accounts WHERE id = ?', (account_id,))
         db.commit()
-        return True
+        return int(cursor.rowcount or 0) > 0
     except Exception:
         db.rollback()
         return False
 
 
 def delete_account_by_email(email_addr: str) -> bool:
-    """根据邮箱地址删除账号"""
+    """根据主邮箱地址删除账号（不区分大小写）"""
+    normalized = normalize_email_address(email_addr)
+    if not normalized:
+        return False
     db = get_db()
     try:
-        row = db.execute('SELECT id FROM accounts WHERE email = ? LIMIT 1', (email_addr,)).fetchone()
-        if row:
-            mark_project_accounts_deleted_for_account_ids([row['id']], db=db)
-        db.execute('DELETE FROM accounts WHERE email = ?', (email_addr,))
+        row = db.execute('SELECT id FROM accounts WHERE LOWER(email) = ? LIMIT 1', (normalized,)).fetchone()
+        if not row:
+            return False
+        mark_project_accounts_deleted_for_account_ids([int(row['id'])], db=db)
+        cursor = db.execute('DELETE FROM accounts WHERE id = ?', (int(row['id']),))
         db.commit()
-        return True
+        return int(cursor.rowcount or 0) > 0
     except Exception:
         db.rollback()
         return False
@@ -3490,25 +3724,34 @@ def delete_accounts_by_ids(account_ids: List[int]) -> Dict[str, Any]:
     if not normalized_ids:
         return {'success': False, 'error': '请选择要删除的账号'}
 
-    placeholders = ','.join('?' * len(normalized_ids))
-    rows = db.execute(f'''
-        SELECT id, email
-        FROM accounts
-        WHERE id IN ({placeholders})
-        ORDER BY email COLLATE NOCASE ASC
-    ''', normalized_ids).fetchall()
+    rows: List[sqlite3.Row] = []
+    for chunk_ids in chunk_account_ids(normalized_ids, 500):
+        placeholders = ','.join('?' * len(chunk_ids))
+        rows.extend(
+            db.execute(
+                f'''
+                SELECT id, email
+                FROM accounts
+                WHERE id IN ({placeholders})
+                ''',
+                chunk_ids,
+            ).fetchall()
+        )
+    rows.sort(key=lambda r: (str(r['email'] or '').lower(), int(r['id'])))
 
     if not rows:
         return {'success': False, 'error': '未找到可删除的账号'}
 
     existing_ids = [row['id'] for row in rows]
+    existing_id_set = set(existing_ids)
     deleted_accounts = [{'id': row['id'], 'email': row['email']} for row in rows]
-    missing_ids = [account_id for account_id in normalized_ids if account_id not in set(existing_ids)]
+    missing_ids = [account_id for account_id in normalized_ids if account_id not in existing_id_set]
 
     try:
-        delete_placeholders = ','.join('?' * len(existing_ids))
         mark_project_accounts_deleted_for_account_ids(existing_ids, db=db)
-        db.execute(f'DELETE FROM accounts WHERE id IN ({delete_placeholders})', existing_ids)
+        for chunk_ids in chunk_account_ids(existing_ids, 500):
+            delete_placeholders = ','.join('?' * len(chunk_ids))
+            db.execute(f'DELETE FROM accounts WHERE id IN ({delete_placeholders})', chunk_ids)
         db.commit()
         return {
             'success': True,
@@ -3532,11 +3775,16 @@ def update_accounts_status_by_ids(account_ids: List[int], status: str) -> Dict[s
         return {'success': False, 'error': '请选择要修改的账号'}
 
     db = get_db()
-    placeholders = ','.join('?' * len(normalized_ids))
-    rows = db.execute(
-        f'SELECT id, email, status FROM accounts WHERE id IN ({placeholders}) ORDER BY id',
-        normalized_ids,
-    ).fetchall()
+    rows: List[sqlite3.Row] = []
+    for chunk_ids in chunk_account_ids(normalized_ids, 500):
+        placeholders = ','.join('?' * len(chunk_ids))
+        rows.extend(
+            db.execute(
+                f'SELECT id, email, status FROM accounts WHERE id IN ({placeholders})',
+                chunk_ids,
+            ).fetchall()
+        )
+    rows.sort(key=lambda r: int(r['id']))
     if not rows:
         return {'success': False, 'error': '未找到可修改的账号'}
 
@@ -3545,12 +3793,13 @@ def update_accounts_status_by_ids(account_ids: List[int], status: str) -> Dict[s
     updated_ids = [row['id'] for row in updated_rows]
     try:
         if updated_ids:
-            update_placeholders = ','.join('?' * len(updated_ids))
-            db.execute(
-                f'''UPDATE accounts SET status = ?, updated_at = CURRENT_TIMESTAMP
-                    WHERE id IN ({update_placeholders})''',
-                [status] + updated_ids,
-            )
+            for chunk_ids in chunk_account_ids(updated_ids, 500):
+                update_placeholders = ','.join('?' * len(chunk_ids))
+                db.execute(
+                    f'''UPDATE accounts SET status = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE id IN ({update_placeholders})''',
+                    [status] + chunk_ids,
+                )
             db.commit()
         return {
             'success': True,
@@ -3572,16 +3821,20 @@ def update_accounts_forwarding_by_ids(account_ids: List[int], forward_enabled: b
     if not normalized_ids:
         return {'success': False, 'error': '请选择要修改的账号'}
 
-    placeholders = ','.join('?' * len(normalized_ids))
-    rows = db.execute(
-        f'''
-        SELECT id, email, COALESCE(forward_enabled, 0) AS forward_enabled
-        FROM accounts
-        WHERE id IN ({placeholders})
-        ORDER BY email COLLATE NOCASE ASC
-        ''',
-        normalized_ids
-    ).fetchall()
+    rows: List[sqlite3.Row] = []
+    for chunk_ids in chunk_account_ids(normalized_ids, 500):
+        placeholders = ','.join('?' * len(chunk_ids))
+        rows.extend(
+            db.execute(
+                f'''
+                SELECT id, email, COALESCE(forward_enabled, 0) AS forward_enabled
+                FROM accounts
+                WHERE id IN ({placeholders})
+                ''',
+                chunk_ids,
+            ).fetchall()
+        )
+    rows.sort(key=lambda r: (str(r['email'] or '').lower(), int(r['id'])))
 
     if not rows:
         return {'success': False, 'error': '未找到可修改的账号'}
@@ -3597,28 +3850,30 @@ def update_accounts_forwarding_by_ids(account_ids: List[int], forward_enabled: b
 
     try:
         if updated_ids:
-            update_placeholders = ','.join('?' * len(updated_ids))
-            if forward_enabled:
-                db.execute(
-                    f'''
-                    UPDATE accounts
-                    SET forward_enabled = 1,
-                        forward_last_checked_at = ?,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id IN ({update_placeholders})
-                    ''',
-                    [datetime.now(timezone.utc).isoformat()] + updated_ids
-                )
-            else:
-                db.execute(
-                    f'''
-                    UPDATE accounts
-                    SET forward_enabled = 0,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id IN ({update_placeholders})
-                    ''',
-                    updated_ids
-                )
+            checked_at_iso = datetime.now(timezone.utc).isoformat()
+            for chunk_ids in chunk_account_ids(updated_ids, 500):
+                update_placeholders = ','.join('?' * len(chunk_ids))
+                if forward_enabled:
+                    db.execute(
+                        f'''
+                        UPDATE accounts
+                        SET forward_enabled = 1,
+                            forward_last_checked_at = ?,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id IN ({update_placeholders})
+                        ''',
+                        [checked_at_iso] + chunk_ids,
+                    )
+                else:
+                    db.execute(
+                        f'''
+                        UPDATE accounts
+                        SET forward_enabled = 0,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id IN ({update_placeholders})
+                        ''',
+                        chunk_ids,
+                    )
             db.commit()
 
         return {
@@ -3643,16 +3898,20 @@ def update_accounts_proxy_by_ids(account_ids: List[int], proxy_url: str = '',
     if not normalized_ids:
         return {'success': False, 'error': '请选择要修改的账号'}
 
-    placeholders = ','.join('?' * len(normalized_ids))
-    rows = db.execute(
-        f'''
-        SELECT id, email, proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
-        FROM accounts
-        WHERE id IN ({placeholders})
-        ORDER BY email COLLATE NOCASE ASC
-        ''',
-        normalized_ids
-    ).fetchall()
+    rows: List[sqlite3.Row] = []
+    for chunk_ids in chunk_account_ids(normalized_ids, 500):
+        placeholders = ','.join('?' * len(chunk_ids))
+        rows.extend(
+            db.execute(
+                f'''
+                SELECT id, email, proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
+                FROM accounts
+                WHERE id IN ({placeholders})
+                ''',
+                chunk_ids,
+            ).fetchall()
+        )
+    rows.sort(key=lambda r: (str(r['email'] or '').lower(), int(r['id'])))
 
     if not rows:
         return {'success': False, 'error': '未找到可修改的账号'}
@@ -3678,22 +3937,23 @@ def update_accounts_proxy_by_ids(account_ids: List[int], proxy_url: str = '',
 
     try:
         if updated_ids:
-            update_placeholders = ','.join('?' * len(updated_ids))
-            db.execute(
-                f'''
-                UPDATE accounts
-                SET proxy_url = ?,
-                    fallback_proxy_url_1 = ?,
-                    fallback_proxy_url_2 = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id IN ({update_placeholders})
-                ''',
-                [
-                    target_proxy_url,
-                    target_fallback_proxy_url_1,
-                    target_fallback_proxy_url_2,
-                ] + updated_ids
-            )
+            for chunk_ids in chunk_account_ids(updated_ids, 500):
+                update_placeholders = ','.join('?' * len(chunk_ids))
+                db.execute(
+                    f'''
+                    UPDATE accounts
+                    SET proxy_url = ?,
+                        fallback_proxy_url_1 = ?,
+                        fallback_proxy_url_2 = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id IN ({update_placeholders})
+                    ''',
+                    [
+                        target_proxy_url,
+                        target_fallback_proxy_url_1,
+                        target_fallback_proxy_url_2,
+                    ] + chunk_ids,
+                )
             db.commit()
 
         return {
@@ -3732,24 +3992,17 @@ def set_account_forward_cursor(account_id: int, cursor_value: Optional[str]) -> 
 
 def sanitize_input(text: str, max_length: int = 500) -> str:
     """
-    净化用户输入，防止XSS攻击
-    - 转义HTML特殊字符
-    - 限制长度
-    - 移除控制字符
+    净化用户输入：
+    - 限制最大长度
+    - 移除不可见控制字符（保留换行和制表符）
+    - 不在入库侧执行 HTML 实体转义（前端统一通过 escapeHtml / textContent 输出编码，避免 &amp; 二次转义）
     """
     if not text:
         return ""
 
-    # 限制长度
-    text = text[:max_length]
-
-    # 移除控制字符（保留换行和制表符）
-    text = ''.join(char for char in text if char.isprintable() or char in '\n\t')
-
-    # 转义HTML特殊字符
-    text = html.escape(text, quote=True)
-
-    return text
+    raw = str(text)
+    cleaned = ''.join(char for char in raw if char.isprintable() or char in '\n\t')
+    return cleaned[:max_length]
 
 
 def log_audit(action: str, resource_type: str, resource_id: str = None, details: str = None):
@@ -3962,12 +4215,34 @@ def resolve_outlook_token_order(third: str, fourth: str,
     return third, fourth
 
 
+def _split_outlook_four_field_line(account_str: str) -> Optional[tuple[str, str, str, str]]:
+    raw_line = str(account_str or '').strip('\r\n')
+    if not raw_line.strip():
+        return None
+    email_part, sep, remainder = raw_line.partition('----')
+    email_addr = email_part.strip()
+    if not sep or not email_addr:
+        return None
+    right_parts = remainder.rsplit('----', 2)
+    if len(right_parts) < 3:
+        return None
+    password, third, fourth = right_parts[0], right_parts[1].strip(), right_parts[2].strip()
+    # 兼容末尾带额外 ---- 备注段（超过 4 段但右侧两段不是 token 时回退左切）
+    if not (is_probable_client_id(third) or is_probable_client_id(fourth)):
+        left_parts = raw_line.split('----')
+        if len(left_parts) > 4 and (is_probable_client_id(left_parts[2]) or is_probable_client_id(left_parts[3])):
+            password = left_parts[1]
+            third = left_parts[2].strip()
+            fourth = left_parts[3].strip()
+    return email_addr, password, third, fourth
+
+
 def parse_account_string(account_str: str, account_format: str = 'client_id_refresh_token') -> Optional[Dict]:
-    parts = [part.strip() for part in account_str.strip().split('----')]
-    if len(parts) < 4 or not parts[0]:
+    parsed_fields = _split_outlook_four_field_line(account_str)
+    if not parsed_fields:
         return None
 
-    email_addr, password, third, fourth = parts[:4]
+    email_addr, password, third, fourth = parsed_fields
     client_id, refresh_token = resolve_outlook_token_order(third, fourth, account_format)
 
     if not client_id or not refresh_token:
@@ -3985,11 +4260,11 @@ def parse_account_string(account_str: str, account_format: str = 'client_id_refr
 
 
 def parse_outlook_account_string(account_str: str, account_format: str = 'client_id_refresh_token') -> Optional[Dict]:
-    parts = [part.strip() for part in account_str.strip().split('----')]
-    if len(parts) < 4 or not parts[0]:
+    parsed_fields = _split_outlook_four_field_line(account_str)
+    if not parsed_fields:
         return None
 
-    email_addr, password, third, fourth = parts[:4]
+    email_addr, password, third, fourth = parsed_fields
     client_id, refresh_token = resolve_outlook_token_order(third, fourth, account_format)
 
     if not client_id or not refresh_token:
@@ -4009,25 +4284,32 @@ def parse_outlook_account_string(account_str: str, account_format: str = 'client
 
 
 def parse_imap_account_string(account_str: str, provider: str = 'custom', imap_host: str = '', imap_port: int = 993) -> Optional[Dict]:
-    parts = [part.strip() for part in account_str.strip().split('----')]
-    if len(parts) < 2 or not parts[0]:
+    raw_line = str(account_str or '').strip('\r\n')
+    if not raw_line.strip():
+        return None
+    email_part, sep, remainder = raw_line.partition('----')
+    email_addr = email_part.strip()
+    if not sep or not email_addr:
         return None
 
-    email_addr = parts[0]
-    password = parts[1]
     provider_meta = get_provider_meta(provider, email_addr)
     provider_key = provider_meta['key']
 
     if provider_key == 'custom':
-        if len(parts) >= 4:
-            imap_host = parts[2].strip() or imap_host
+        right_parts = remainder.rsplit('----', 2)
+        if len(right_parts) == 3:
+            password = right_parts[0]
+            imap_host = right_parts[1].strip() or imap_host
             try:
-                imap_port = int(parts[3].strip() or imap_port or 993)
+                imap_port = int(right_parts[2].strip() or imap_port or 993)
             except ValueError:
                 return None
+        else:
+            password = remainder
         if not imap_host:
             return None
     else:
+        password = remainder.split('----', 1)[0] if '----' in remainder else remainder
         imap_host = provider_meta.get('imap_host', '')
         imap_port = int(provider_meta.get('imap_port', 993) or 993)
 

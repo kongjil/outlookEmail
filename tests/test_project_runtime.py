@@ -1655,15 +1655,19 @@ class ProjectRuntimeTests(unittest.TestCase):
         settings_payload = settings_response.get_json()
         self.assertTrue(settings_payload['success'])
         settings = settings_payload['settings']
+        self.assertNotIn('login_password', settings)
+        self.assertNotIn('login_session_version', settings)
+        self.assertNotIn('webdav_backup_password', settings)
         self.assertEqual(settings['webdav_backup_enabled'], 'true')
         self.assertEqual(settings['webdav_backup_url'], 'https://dav.example.com/backups')
         self.assertEqual(settings['webdav_backup_username'], 'dav-user')
-        self.assertEqual(settings['webdav_backup_password'], 'dav-pass')
+        self.assertTrue(settings['webdav_backup_password_configured'])
         self.assertEqual(settings['webdav_backup_cron'], '0 4 * * *')
         self.assertTrue(settings['webdav_backup_next_run'])
 
         with self.app.app_context():
             self.assertNotEqual(web_outlook_app.get_setting('webdav_backup_password'), 'dav-pass')
+            self.assertEqual(web_outlook_app.get_setting_decrypted('webdav_backup_password', ''), 'dav-pass')
 
     def test_webdav_backup_cron_requires_five_fields_when_saving(self):
         with self.app.app_context():
@@ -3351,6 +3355,9 @@ class SchedulerTimezoneMigrationTests(unittest.TestCase):
             db = web_outlook_app.get_db()
             db.execute("DELETE FROM settings WHERE key = 'forward_check_interval_seconds'")
             db.commit()
+            self.assertTrue(web_outlook_app.set_setting('forward_channels', 'telegram'))
+            self.assertTrue(web_outlook_app.set_setting_encrypted('telegram_bot_token', 'test-bot-token'))
+            self.assertTrue(web_outlook_app.set_setting('telegram_chat_id', '123456'))
             self.assertTrue(web_outlook_app.set_setting('forward_check_interval_minutes', '60'))
             web_outlook_app.shutdown_scheduler()
 

@@ -53,10 +53,12 @@ def api_notification_channel(channel_id):
                 raise ValueError(f"渠道仍有 {view['reference_count']} 个来源关联和 {view['pending_count']} 项未完成投递，请先解除关联或停用")
             db.execute('DELETE FROM notification_channels WHERE id=?', (channel_id,))
             db.commit()
+            reload_forwarding_job()
             return jsonify({'success': True})
         row = forwarding_store.save_channel(db, request.get_json(silent=True), encrypt_data, decrypt_data, channel_id)
         db.commit()
         reconcile_forwarding_deliveries()
+        reload_forwarding_job()
         return jsonify({'success': True, 'channel': notification_channel_payload(row, db)})
     except (ValueError, sqlite3.IntegrityError) as exc:
         db.rollback()
@@ -107,6 +109,7 @@ def api_forwarding_policies():
             results = forwarding_store.update_policies(db, request.get_json(silent=True))
             db.commit()
             reconcile_forwarding_deliveries()
+            reload_forwarding_job()
             return jsonify({'success': True, 'policies': results, 'count': len(results)})
         if request.method == 'DELETE':
             data = request.get_json(silent=True)
@@ -125,6 +128,7 @@ def api_forwarding_policies():
                     forwarding_store.save_policy(db, {'scope_type': scope[0], 'scope_id': scope[1], 'match_value': scope[2], 'mode': 'inherit'})
             db.commit()
             reconcile_forwarding_deliveries()
+            reload_forwarding_job()
             return jsonify({'success': True, 'count': len(scopes)})
         if request.method in ('POST', 'PUT'):
             data = request.get_json(silent=True)
@@ -132,6 +136,7 @@ def api_forwarding_policies():
             results = [forwarding_store.save_policy(db, {**data, 'scope_type': scope[0], 'scope_id': scope[1], 'match_value': scope[2]}, create_only=request.method == 'POST') for scope in scopes]
             db.commit()
             reconcile_forwarding_deliveries()
+            reload_forwarding_job()
             return jsonify({'success': True, 'policy': results[0], 'policies': results, 'count': len(results)})
         if request.args.get('scope_type'):
             data = {'scope_type': request.args['scope_type'], 'scope_id': request.args.get('scope_id', 0), 'match_value': request.args.get('match_value', '')}
@@ -313,6 +318,23 @@ def release_forwarding_payload(db, event_id):
     db.commit()
 
 
+def recover_stale_sending_deliveries(db=None):
+    own_conn = db is None
+    conn = open_forwarding_db_connection() if own_conn else db
+    try:
+        updated = conn.execute(
+            "UPDATE forwarding_deliveries SET status='failed',claim_token=NULL,"
+            "error_message='上次投递中断，远端结果不确定',next_attempt_at=? WHERE status='sending'",
+            (time.time(),),
+        ).rowcount
+        if updated:
+            conn.commit()
+        return updated
+    finally:
+        if own_conn:
+            conn.close()
+
+
 def retry_forwarding_deliveries():
     db = open_forwarding_db_connection()
     counts = {'processed_count': 0, 'failed_count': 0, 'channel_send_ms': 0,
@@ -320,8 +342,7 @@ def retry_forwarding_deliveries():
     try:
         # Called only after the shared run lock: a sending row left by an earlier
         # process has an uncertain remote result and can now be retried.
-        db.execute("UPDATE forwarding_deliveries SET status='failed',claim_token=NULL,error_message='上次投递中断，远端结果不确定',next_attempt_at=? WHERE status='sending'", (time.time(),))
-        db.commit()
+        recover_stale_sending_deliveries(db)
         reconcile_forwarding_deliveries(db)
         ids = db.execute("SELECT DISTINCT event_id FROM forwarding_deliveries WHERE status IN ('pending','failed') AND next_attempt_at<=? ORDER BY id LIMIT 200", (time.time(),)).fetchall()
         for row in ids:
@@ -374,6 +395,16 @@ def cloudflare_forward_item(item):
     return upstream_id, address, received_at, normalized, identity
 
 
+def _safe_decrypt_cf_worker_password(worker) -> str:
+    raw = worker.get('admin_password', '') if isinstance(worker, dict) else ''
+    if not raw:
+        return ''
+    try:
+        return decrypt_data(raw)
+    except Exception:
+        return ''
+
+
 def process_cloudflare_forwarding_worker(worker, job_config=None):
     with app.app_context():
         db = open_forwarding_db_connection()
@@ -383,125 +414,145 @@ def process_cloudflare_forwarding_worker(worker, job_config=None):
                   'email_success_count': 0, 'telegram_success_count': 0, 'wecom_success_count': 0, 'feishu_success_count': 0}
         event_ids, warnings = set(), []
         try:
-            current = db.execute('SELECT enabled FROM cloudflare_channels WHERE id=?', (worker['id'],)).fetchone()
-            if not current or not current['enabled']:
-                return result
-            state = db.execute('SELECT * FROM cloudflare_forward_scan_state WHERE worker_id=?', (worker['id'],)).fetchone()
-            if not state:
-                since = db.execute("SELECT MIN(c.active_since) FROM forwarding_policy_channels c JOIN forwarding_policies p ON p.id=c.policy_id WHERE p.scope_type LIKE 'cloudflare_%' AND p.scope_id=? AND p.mode='custom'", (worker['id'],)).fetchone()[0]
-                db.execute('INSERT INTO cloudflare_forward_scan_state(worker_id,active_since,updated_at) VALUES(?,?,?)', (worker['id'], since if since is not None else time.time(), time.time()))
-                db.commit()
-                state = db.execute('SELECT * FROM cloudflare_forward_scan_state WHERE worker_id=?', (worker['id'],)).fetchone()
-            state = dict(state)
-            checkpoint, upper, next_id = state['checkpoint_id'], state['upper_id'], state['scan_next_id']
-            offset, cache, minimum = state['next_offset'], {}, None
-
-            def page(page_offset):
-                response = cloudflare_get_admin_messages(limit=100, offset=page_offset, channel=worker)
-                if not response.get('success'):
-                    raise ValueError('CF 分页读取失败：' + str(response.get('error', '未知错误')))
-                items = response.get('messages', [])
-                try:
-                    ids = [int(item['id']) for item in items]
-                except (KeyError, TypeError, ValueError):
-                    raise ValueError('CF 管理员列表缺少数字邮件 ID') from None
-                if ids != sorted(ids, reverse=True) or len(ids) != len(set(ids)):
-                    raise ValueError('CF 管理员列表未遵循稳定 ID 倒序契约')
-                return {i: item for i, item in zip(ids, items)}
-
-            cache = page(offset if upper is not None else 0)
-            if upper is None:
-                if not cache:
-                    if checkpoint:
-                        result['error'] = '上游邮件列表已清空，历史检查点无法核对'
-                        result['had_processing_failure'] = True
-                        db.execute('UPDATE cloudflare_forward_scan_state SET error_message=?,updated_at=? WHERE worker_id=?',
-                                   (result['error'], time.time(), worker['id']))
-                        db.commit()
+            try:
+                current = db.execute('SELECT enabled FROM cloudflare_channels WHERE id=?', (worker['id'],)).fetchone()
+                if not current or not current['enabled']:
                     return result
-                upper = max(cache)
-                next_id = upper
-                offset = 0
-                if upper < checkpoint:
-                    checkpoint = 0
-                    warnings.append('上游邮件 ID 已回退，按稳定邮件身份重新核对')
-            minimum = min(cache) if cache else None
-            # Reread the checkpoint row too, so an upstream highest-ID reuse
-            # does not suppress a different newly received message.
-            stop_id = max(1, checkpoint)
-            completed = False
-            budget = int((job_config or {}).get('cloudflare_scan_budget', 500))
-            pages = 0
-            while next_id is not None and next_id >= stop_id and budget > 0:
-                if not db.execute('SELECT enabled FROM cloudflare_channels WHERE id=?', (worker['id'],)).fetchone()[0]:
-                    break
-                while cache and minimum > next_id and pages < 20:
-                    offset += 100
-                    cache = page(offset)
-                    minimum = min(cache) if cache else None
-                    pages += 1
-                if pages >= 20:
-                    break
-                item = cache.get(next_id)
-                if item is None:
-                    # Offset movement or retention can hide a row in a page.
-                    # A direct stable-ID read distinguishes an absent row from
-                    # a request failure without advancing over unread mail.
-                    item = cloudflare_temp_request('GET', f'/admin/mails/{next_id}', admin_auth=True, channel=worker)
-                    if isinstance(item, dict) and item.get('success') is False:
-                        raise ValueError('CF 按稳定 ID 恢复失败：' + str(item.get('error', '未知错误')))
+                state = db.execute('SELECT * FROM cloudflare_forward_scan_state WHERE worker_id=?', (worker['id'],)).fetchone()
+                if not state:
+                    since = db.execute("SELECT MIN(c.active_since) FROM forwarding_policy_channels c JOIN forwarding_policies p ON p.id=c.policy_id WHERE p.scope_type LIKE 'cloudflare_%' AND p.scope_id=? AND p.mode='custom'", (worker['id'],)).fetchone()[0]
+                    db.execute('INSERT INTO cloudflare_forward_scan_state(worker_id,active_since,updated_at) VALUES(?,?,?)', (worker['id'], since if since is not None else time.time(), time.time()))
+                    db.commit()
+                    state = db.execute('SELECT * FROM cloudflare_forward_scan_state WHERE worker_id=?', (worker['id'],)).fetchone()
+                state = dict(state)
+                checkpoint, upper, next_id = state['checkpoint_id'], state['upper_id'], state['scan_next_id']
+                offset, cache, minimum = state['next_offset'], {}, None
+
+                def page(page_offset):
+                    response = cloudflare_get_admin_messages(limit=100, offset=page_offset, channel=worker)
+                    if not response.get('success'):
+                        raise ValueError('CF 分页读取失败：' + str(response.get('error', '未知错误')))
+                    items = response.get('messages', [])
+                    try:
+                        ids = [int(item['id']) for item in items]
+                    except (KeyError, TypeError, ValueError):
+                        raise ValueError('CF 管理员列表缺少数字邮件 ID') from None
+                    if ids != sorted(ids, reverse=True) or len(ids) != len(set(ids)):
+                        raise ValueError('CF 管理员列表未遵循稳定 ID 倒序契约')
+                    return {i: item for i, item in zip(ids, items)}
+
+                cache = page(offset if upper is not None else 0)
+                if upper is None:
+                    if not cache:
+                        if checkpoint:
+                            result['error'] = '上游邮件列表已清空，历史检查点无法核对'
+                            result['had_processing_failure'] = True
+                            db.execute('UPDATE cloudflare_forward_scan_state SET error_message=?,updated_at=? WHERE worker_id=?',
+                                       (result['error'], time.time(), worker['id']))
+                            db.commit()
+                        return result
+                    upper = max(cache)
+                    next_id = upper
+                    offset = 0
+                    if upper < checkpoint:
+                        checkpoint = 0
+                        warnings.append('上游邮件 ID 已回退，按稳定邮件身份重新核对')
+                minimum = min(cache) if cache else None
+                # Reread the checkpoint row too, so an upstream highest-ID reuse
+                # does not suppress a different newly received message.
+                stop_id = max(1, checkpoint)
+                completed = False
+                budget = int((job_config or {}).get('cloudflare_scan_budget', 500))
+                pages = 0
+                while next_id is not None and next_id >= stop_id and budget > 0:
+                    enabled_row = db.execute('SELECT enabled FROM cloudflare_channels WHERE id=?', (worker['id'],)).fetchone()
+                    if not enabled_row or not enabled_row[0]:
+                        break
+                    while cache and minimum > next_id and pages < 20:
+                        offset += 100
+                        cache = page(offset)
+                        minimum = min(cache) if cache else None
+                        pages += 1
+                    if pages >= 20:
+                        break
+                    item = cache.get(next_id)
                     if item is None:
-                        warnings.append(f'上游邮件 ID {next_id} 已不可读取')
-                        next_id -= 1
-                        budget -= 1
-                        db.execute('UPDATE cloudflare_forward_scan_state SET upper_id=?,scan_next_id=?,next_offset=?,updated_at=? WHERE worker_id=?',
-                                   (upper, next_id, offset, time.time(), worker['id']))
-                        db.commit()
-                        continue
-                upstream_id, address, received_at, detail, identity = cloudflare_forward_item(item)
-                if upstream_id != next_id:
-                    raise ValueError('CF 按 ID 返回了不一致的邮件记录')
-                if checkpoint == 0 and received_at < state['active_since']:
-                    completed = True
-                    break
-                route = forwarding_store.resolve_policy(db, worker_id=worker['id'], address=address)
-                # Account-like payload is presentation only; no fake account is stored.
-                event_id = None
-                if forward_email_matches_policy(detail, route):
-                    payload = build_forward_payload({'email': address}, detail)
-                    event_id = enqueue_forwarding_event(db, route, identity, received_at, payload, worker['name'])
-                if event_id is not None:
-                    event_ids.add(event_id)
-                next_id -= 1
-                budget -= 1
-                result['fetched_count'] += 1
-                db.execute('UPDATE cloudflare_forward_scan_state SET upper_id=?,scan_next_id=?,next_offset=?,error_message=NULL,updated_at=? WHERE worker_id=?',
-                           (upper, next_id, offset, time.time(), worker['id']))
+                        # Offset movement or retention can hide a row in a page.
+                        # A direct stable-ID read distinguishes an absent row from
+                        # a request failure without advancing over unread mail.
+                        item = cloudflare_temp_request('GET', f'/admin/mails/{next_id}', admin_auth=True, channel=worker)
+                        if isinstance(item, dict) and item.get('success') is False:
+                            if int(item.get('status_code') or 0) == 404:
+                                item = None
+                            else:
+                                raise ValueError('CF 按稳定 ID 恢复失败：' + str(item.get('error', '未知错误')))
+                        if item is None:
+                            warnings.append(f'上游邮件 ID {next_id} 已不可读取')
+                            next_id -= 1
+                            budget -= 1
+                            db.execute('UPDATE cloudflare_forward_scan_state SET upper_id=?,scan_next_id=?,next_offset=?,updated_at=? WHERE worker_id=?',
+                                       (upper, next_id, offset, time.time(), worker['id']))
+                            db.commit()
+                            continue
+                    upstream_id, address, received_at, detail, identity = cloudflare_forward_item(item)
+                    if upstream_id != next_id:
+                        raise ValueError('CF 按 ID 返回了不一致的邮件记录')
+                    if checkpoint == 0 and received_at < state['active_since']:
+                        completed = True
+                        break
+                    route = forwarding_store.resolve_policy(db, worker_id=worker['id'], address=address)
+                    # Account-like payload is presentation only; no fake account is stored.
+                    event_id = None
+                    if forward_email_matches_policy(detail, route):
+                        payload = build_forward_payload({'email': address}, detail)
+                        event_id = enqueue_forwarding_event(db, route, identity, received_at, payload, worker['name'])
+                    if event_id is not None:
+                        event_ids.add(event_id)
+                    next_id -= 1
+                    budget -= 1
+                    result['fetched_count'] += 1
+                    db.execute('UPDATE cloudflare_forward_scan_state SET upper_id=?,scan_next_id=?,next_offset=?,error_message=NULL,updated_at=? WHERE worker_id=?',
+                               (upper, next_id, offset, time.time(), worker['id']))
+                    db.commit()
+                completed = completed or next_id is not None and next_id < stop_id
+                warning = '；'.join(warnings[:3]) or None
+                if completed:
+                    db.execute('UPDATE cloudflare_forward_scan_state SET checkpoint_id=?,upper_id=NULL,scan_next_id=NULL,next_offset=0,error_message=?,updated_at=? WHERE worker_id=?',
+                               (upper, warning, time.time(), worker['id']))
+                else:
+                    warning = warning or '扫描未覆盖完整区间，下轮从稳定 ID 继续'
+                    db.execute('UPDATE cloudflare_forward_scan_state SET upper_id=?,scan_next_id=?,next_offset=?,error_message=?,updated_at=? WHERE worker_id=?',
+                               (upper, next_id, offset, warning, time.time(), worker['id']))
                 db.commit()
-            completed = completed or next_id is not None and next_id < stop_id
-            warning = '；'.join(warnings[:3]) or None
-            if completed:
-                db.execute('UPDATE cloudflare_forward_scan_state SET checkpoint_id=?,upper_id=NULL,scan_next_id=NULL,next_offset=0,error_message=?,updated_at=? WHERE worker_id=?',
-                           (upper, warning, time.time(), worker['id']))
-            else:
-                warning = warning or '扫描未覆盖完整区间，下轮从稳定 ID 继续'
-                db.execute('UPDATE cloudflare_forward_scan_state SET upper_id=?,scan_next_id=?,next_offset=?,error_message=?,updated_at=? WHERE worker_id=?',
-                           (upper, next_id, offset, warning, time.time(), worker['id']))
-            db.commit()
-            result['error'] = warning or ''
-            result['had_processing_failure'] = bool(warning)
-        except Exception as exc:
-            db.rollback()
-            result['had_processing_failure'] = True
-            result['error'] = safe_notification_error(exc, {'password': decrypt_data(worker.get('admin_password', ''))})
-            db.execute('UPDATE cloudflare_forward_scan_state SET error_message=?,updated_at=? WHERE worker_id=?', (result['error'], time.time(), worker['id']))
-            db.commit()
+                result['error'] = warning or ''
+                result['had_processing_failure'] = bool(warning)
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                result['had_processing_failure'] = True
+                result['error'] = safe_notification_error(exc, {'password': _safe_decrypt_cf_worker_password(worker)})
+                try:
+                    db.execute('UPDATE cloudflare_forward_scan_state SET error_message=?,updated_at=? WHERE worker_id=?', (result['error'], time.time(), worker['id']))
+                    db.commit()
+                except Exception:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+            finally:
+                for event_id in sorted(event_ids):
+                    try:
+                        _, failed = process_forwarding_event(db, event_id, result)
+                        result['had_processing_failure'] = result['had_processing_failure'] or failed
+                    except Exception as event_exc:
+                        result['had_processing_failure'] = True
+                        if not result['error']:
+                            result['error'] = safe_notification_error(event_exc, {'password': _safe_decrypt_cf_worker_password(worker)})
+                result['total_ms'] = elapsed_ms(started)
+                app.logger.info('[forward] cf_worker=%s fetched=%s failed=%s total_ms=%s error=%s', worker['id'], result['fetched_count'], result['had_processing_failure'], result['total_ms'], result['error'])
         finally:
-            for event_id in sorted(event_ids):
-                _, failed = process_forwarding_event(db, event_id, result)
-                result['had_processing_failure'] = result['had_processing_failure'] or failed
-            result['total_ms'] = elapsed_ms(started)
-            app.logger.info('[forward] cf_worker=%s fetched=%s failed=%s total_ms=%s error=%s', worker['id'], result['fetched_count'], result['had_processing_failure'], result['total_ms'], result['error'])
             db.close()
         return result
 
@@ -510,11 +561,45 @@ def run_forwarding_sources_parallel(accounts, workers, config):
     results, cf_results = [], []
     jobs = [(process_forwarding_account, row, False) for row in accounts]
     jobs.extend((process_cloudflare_forwarding_worker, row, True) for row in workers)
+    if not jobs:
+        return results, cf_results
     with ThreadPoolExecutor(max_workers=min(config['parallel_workers'], len(jobs)), thread_name_prefix='forward-source') as executor:
-        futures = {executor.submit(fn, row, config): is_cf for fn, row, is_cf in jobs}
+        futures = {executor.submit(fn, row, config): (is_cf, row) for fn, row, is_cf in jobs}
         for future in as_completed(futures):
-            value = future.result()
-            (cf_results if futures[future] else results).append(value)
+            is_cf, source_row = futures[future]
+            try:
+                value = future.result()
+            except Exception as exc:
+                err_msg = sanitize_error_details(str(exc)) or '未知错误'
+                if is_cf:
+                    value = {
+                        'worker_id': source_row.get('id'),
+                        'worker_name': source_row.get('name', ''),
+                        'fetched_count': 0,
+                        'had_processing_failure': True,
+                        'error': err_msg,
+                        'channel_send_ms': 0,
+                        'email_success_count': 0,
+                        'telegram_success_count': 0,
+                        'wecom_success_count': 0,
+                        'feishu_success_count': 0,
+                        'total_ms': 0,
+                    }
+                else:
+                    value = {
+                        'account_id': source_row.get('id'),
+                        'email': source_row.get('email', ''),
+                        'fetched_count': 0,
+                        'had_processing_failure': True,
+                        'error': err_msg,
+                        'channel_send_ms': 0,
+                        'email_success_count': 0,
+                        'telegram_success_count': 0,
+                        'wecom_success_count': 0,
+                        'feishu_success_count': 0,
+                        'total_ms': 0,
+                    }
+            (cf_results if is_cf else results).append(value)
     return results, cf_results
 
 
@@ -556,14 +641,18 @@ def api_forwarding_history():
         COALESCE(CAST(strftime('%s',l.created_at) AS REAL),0) AS updated_at
         FROM forwarding_logs l WHERE NOT EXISTS
         (SELECT 1 FROM forwarding_events e JOIN forwarding_deliveries d ON d.event_id=e.id
-        WHERE e.source_type='account' AND e.source_id=l.account_id AND e.message_id=l.message_id
+        WHERE e.source_type='account' AND (e.source_id=l.account_id OR (l.account_id IS NULL AND LOWER(e.email_address)=LOWER(l.account_email))) AND e.message_id=l.message_id
         AND (CASE d.channel_type WHEN 'smtp' THEN 'email' ELSE d.channel_type END)=l.channel)'''
     query = f'SELECT * FROM ({current} UNION ALL {legacy}) history WHERE 1=1'
     params = []
     for arg in ('source_type', 'source_id', 'group_id', 'channel_id', 'status', 'email_address'):
         if request.args.get(arg):
-            query += f' AND {arg}=?'
-            params.append(request.args[arg].strip().lower() if arg == 'email_address' else request.args[arg])
+            if arg == 'email_address':
+                query += ' AND LOWER(email_address)=?'
+                params.append(request.args[arg].strip().lower())
+            else:
+                query += f' AND {arg}=?'
+                params.append(request.args[arg])
     query += ' ORDER BY updated_at DESC,id DESC LIMIT ? OFFSET ?'
     rows = [dict(row) for row in db.execute(query, params + [limit, offset])]
     for row in rows:

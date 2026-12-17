@@ -15,15 +15,16 @@ services:
       # 只读挂载静态资源与模板（支持宿主机编辑实时生效）
       - ./static:/app/static:ro
       - ./templates:/app/templates:ro
+      # Docker 自更新（如需启用请取消注释，并确认启用了 DOCKER_UPDATE_ENABLED=true）
+      # - /var/run/docker.sock:/var/run/docker.sock
     env_file:
-      - .env.local
+      - path: .env.local
+        required: false
     environment:
       - FLASK_ENV=production
-      # Docker 自更新（如需启用请取消注释，并确认 .env.local 中有 DOCKER_UPDATE_ENABLED=true）
-      # - /var/run/docker.sock:/var/run/docker.sock
-      # 用 docker-compose 管理时删掉下面两行，保留给用户按需启用
+      # 用 docker-compose 管理时按需启用在线自更新：
       # - DOCKER_UPDATE_ENABLED=true
-      # - DOCKER_UPDATE_CONTAINER=outlook-mail
+      # - DOCKER_UPDATE_CONTAINER=outlook-mail-local
     # 镜像标签建议用 mutable tag（latest / main / dev）以便自更新；如用固定版本号（v2.0.x）则无更新能力
     restart: unless-stopped
     healthcheck:

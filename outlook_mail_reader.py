@@ -10,6 +10,7 @@ Outlook 邮件读取测试工具
 
 import email
 import imaplib
+import os
 from email.header import decode_header
 from typing import Optional, List, Dict, Any
 
@@ -38,7 +39,21 @@ TOKEN_URL_IMAP = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
 IMAP_SERVER_OLD = "outlook.office365.com"
 IMAP_SERVER_NEW = "outlook.live.com"
 IMAP_PORT = 993
-IMAP_TIMEOUT = int(os.getenv("IMAP_TIMEOUT", "45"))
+try:
+    IMAP_TIMEOUT = max(1, int(os.getenv("IMAP_TIMEOUT", "45")))
+except (TypeError, ValueError):
+    IMAP_TIMEOUT = 45
+
+
+def _build_requests_proxies(proxy: Optional[str]) -> Optional[Dict[str, str]]:
+    if not proxy:
+        return None
+    normalized = str(proxy).strip()
+    if not normalized:
+        return None
+    if "://" not in normalized:
+        normalized = f"http://{normalized}"
+    return {"http": normalized, "https": normalized}
 
 
 def print_separator(title: str):
@@ -68,10 +83,13 @@ def decode_header_value(header_value: str) -> str:
         return str(header_value) if header_value else ""
 
 
-def print_email_info(emails: List[Any], method_name: str):
+def print_email_info(emails: Optional[List[Any]], method_name: str):
     """打印邮件信息"""
-    if not emails:
+    if emails is None:
         print(f"❌ {method_name}: 未获取到邮件")
+        return
+    if not emails:
+        print(f"✅ {method_name}: 连接成功，收件箱当前为空")
         return
 
     print(f"✅ {method_name}: 成功获取 {len(emails)} 封邮件\n")
@@ -116,7 +134,12 @@ def get_access_token_old(account: str, client_id: str, refresh_token: str) -> Op
             'refresh_token': refresh_token
         }
 
-        ret = requests.post(TOKEN_URL_LIVE, data=data, timeout=30)
+        ret = requests.post(
+            TOKEN_URL_LIVE,
+            data=data,
+            proxies=_build_requests_proxies(PROXY),
+            timeout=30,
+        )
 
         if ret.status_code != 200:
             print(f"  ❌ 获取 access_token 失败: {ret.status_code}")
@@ -208,9 +231,7 @@ def get_access_token_imap(client_id: str, refresh_token: str) -> Optional[str]:
     print("  🔑 正在获取 access_token (新版 IMAP scope)...")
 
     try:
-        proxies = None
-        if PROXY:
-            proxies = {"all": f"http://{PROXY}" if not PROXY.startswith("http") else PROXY}
+        proxies = _build_requests_proxies(PROXY)
 
         res = requests.post(
             TOKEN_URL_IMAP,
@@ -314,9 +335,7 @@ def get_access_token_graph(client_id: str, refresh_token: str) -> Optional[str]:
     print("  🔑 正在获取 access_token (Graph API)...")
 
     try:
-        proxies = None
-        if PROXY:
-            proxies = {"all": f"http://{PROXY}" if not PROXY.startswith("http") else PROXY}
+        proxies = _build_requests_proxies(PROXY)
 
         res = requests.post(
             TOKEN_URL_GRAPH,
@@ -361,9 +380,7 @@ def read_emails_graph(client_id: str, refresh_token: str, top: int = 10) -> Opti
 
     # 2. 调用 Graph API 获取邮件
     try:
-        proxies = None
-        if PROXY:
-            proxies = {"http": f"http://{PROXY}", "https": f"http://{PROXY}"}
+        proxies = _build_requests_proxies(PROXY)
 
         print("  📡 正在调用 Graph API...")
 
@@ -422,7 +439,7 @@ def main():
     try:
         emails_old = read_emails_imap_old(EMAIL, CLIENT_ID, REFRESH_TOKEN, top=10)
         print_email_info(emails_old, "旧版 IMAP")
-        results["旧版 IMAP"] = "✅ 成功" if emails_old else "❌ 失败"
+        results["旧版 IMAP"] = "✅ 成功" if emails_old is not None else "❌ 失败"
     except Exception as e:
         print(f"❌ 旧版 IMAP 异常: {e}")
         results["旧版 IMAP"] = f"❌ 异常: {e}"
@@ -431,7 +448,7 @@ def main():
     try:
         emails_new = read_emails_imap_new(EMAIL, CLIENT_ID, REFRESH_TOKEN, top=10)
         print_email_info(emails_new, "新版 IMAP")
-        results["新版 IMAP"] = "✅ 成功" if emails_new else "❌ 失败"
+        results["新版 IMAP"] = "✅ 成功" if emails_new is not None else "❌ 失败"
     except Exception as e:
         print(f"❌ 新版 IMAP 异常: {e}")
         results["新版 IMAP"] = f"❌ 异常: {e}"
@@ -440,7 +457,7 @@ def main():
     try:
         emails_graph = read_emails_graph(CLIENT_ID, REFRESH_TOKEN, top=10)
         print_email_info(emails_graph, "Graph API")
-        results["Graph API"] = "✅ 成功" if emails_graph else "❌ 失败"
+        results["Graph API"] = "✅ 成功" if emails_graph is not None else "❌ 失败"
     except Exception as e:
         print(f"❌ Graph API 异常: {e}")
         results["Graph API"] = f"❌ 异常: {e}"

@@ -84,7 +84,7 @@
                 : [];
 
             // 渠道筛选
-            const filter = localStorage.getItem('outlook_temp_email_filter') || 'all';
+            const filter = safeStorageGet('outlook_temp_email_filter', 'all') || 'all';
             const searchQuery = (document.getElementById('globalSearch')?.value || '').trim();
             const normalizedSearchQuery = searchQuery.toLowerCase();
             let filtered = filter === 'all'
@@ -140,7 +140,8 @@
                 const active = currentMethod === 'cloudflare-admin' && Number(currentCloudflareGlobalChannelId) === channelId;
                 return `
                 <div class="account-item cloudflare-global-account-item ${active ? 'active' : ''}"
-                     onclick="selectCloudflareGlobalMessages(event, ${channelId}, '${escapeJs(channelName)}')">
+                     data-channel-name="${escapeHtml(channelName)}"
+                     onclick="selectCloudflareGlobalMessages(event, ${channelId}, this.dataset.channelName || '')">
                     <div class="account-body">
                         <div class="account-title-row">
                             <div class="account-email-wrap">
@@ -158,7 +159,8 @@
             container.innerHTML = cloudflareGlobalEntry + filtered.map(email => `
                 <div class="account-item ${currentAccount === email.email ? 'active' : ''}"
                      data-account-id="${email.id}"
-                     onclick="handleAccountItemClick(event, '${escapeJs(email.email)}', true)">
+                     data-account-email="${escapeHtml(email.email)}"
+                     onclick="handleAccountItemClick(event, this.dataset.accountEmail || '', true)">
                     <input type="checkbox" class="account-select-checkbox" value="${email.id}"
                            data-account-email="${escapeHtml(email.email)}"
                            data-account-type="temp-email"
@@ -184,8 +186,8 @@
                     <div class="account-menu-wrap">
                         <button class="account-menu-trigger" type="button" data-account-menu-toggle="true" title="更多操作">⋯</button>
                         <div class="account-menu-panel">
-                            <button class="account-action-btn" type="button" onclick="event.stopPropagation(); closeAccountActionMenus(); copyEmail('${escapeJs(email.email)}')">复制邮箱</button>
-                            <button class="account-action-btn delete" type="button" onclick="event.stopPropagation(); closeAccountActionMenus(); deleteTempEmail('${escapeJs(email.email)}')">删除邮箱</button>
+                            <button class="account-action-btn" type="button" data-account-email="${escapeHtml(email.email)}" onclick="event.stopPropagation(); closeAccountActionMenus(); copyEmail(this.dataset.accountEmail || '')">复制邮箱</button>
+                            <button class="account-action-btn delete" type="button" data-account-email="${escapeHtml(email.email)}" onclick="event.stopPropagation(); closeAccountActionMenus(); deleteTempEmail(this.dataset.accountEmail || '')">删除邮箱</button>
                         </div>
                     </div>
                 </div>
@@ -393,7 +395,7 @@
                 document.body.appendChild(modal);
             }
             // 重置表单，使用上次保存的渠道
-            const defaultProvider = localStorage.getItem('outlook_temp_email_generate') || 'cloudflare';
+            const defaultProvider = safeStorageGet('outlook_temp_email_generate', 'cloudflare') || 'cloudflare';
             const radio = modal.querySelector(`input[value="${defaultProvider}"]`);
             if (radio) radio.checked = true;
             toggleTempEmailProvider(defaultProvider);
@@ -404,7 +406,7 @@
         // 切换提供商显示
         function toggleTempEmailProvider(provider) {
             // 记录用户选择
-            localStorage.setItem('outlook_temp_email_generate', provider);
+            safeStorageSet('outlook_temp_email_generate', provider);
 
             const gptmailFields = document.getElementById('gptmailFields');
             const duckmailFields = document.getElementById('duckmailFields');
@@ -523,12 +525,12 @@
             }
 
             container.innerHTML = tags.map(tag => {
-                const color = tag.color || '#9ca3af';
+                const color = sanitizeCssColor(tag.color, '');
                 let bgStyle = '';
-                if (color.startsWith('#')) {
+                if (color) {
                     bgStyle = `--dot-color: ${color}; --tag-bg: ${color}15; --tag-color: ${color}; --tag-border: ${color}40;`;
                 } else {
-                    bgStyle = `--dot-color: ${color}; --tag-bg: rgba(156, 163, 175, 0.1); --tag-color: #374151; --tag-border: #e2e8f0;`;
+                    bgStyle = `--dot-color: #9ca3af; --tag-bg: rgba(156, 163, 175, 0.1); --tag-color: #374151; --tag-border: #e2e8f0;`;
                 }
                 return `
                     <label class="tag-badge-item" style="${bgStyle}">
@@ -566,7 +568,7 @@
             }
             if (!btn || !textarea) return;
 
-            const originalText = btn.textContent;
+            const originalHtml = btn.innerHTML;
             btn.disabled = true;
             btn.textContent = '生成中...';
             try {
@@ -586,7 +588,7 @@
                 showToast('AI 生成用户名失败', 'error');
             } finally {
                 btn.disabled = false;
-                btn.textContent = originalText;
+                btn.innerHTML = originalHtml;
             }
         }
 
@@ -715,8 +717,11 @@
 
             document.querySelectorAll('.account-item').forEach(item => {
                 item.classList.remove('active');
-                const emailEl = item.querySelector('.account-email');
-                if (emailEl && emailEl.textContent.includes(email)) {
+                const itemEmail = item.dataset.accountEmail
+                    || item.querySelector('.account-select-checkbox')?.dataset?.accountEmail
+                    || item.querySelector('.account-email')?.textContent?.trim()
+                    || '';
+                if (itemEmail === email) {
                     item.classList.add('active');
                 }
             });
@@ -742,11 +747,14 @@
             `;
             document.getElementById('emailDetailToolbar').style.display = 'none';
             document.getElementById('emailCount').textContent = '';
-            document.getElementById('methodTag').style.display = 'none';
+            const methodTag = document.getElementById('methodTag');
+            methodTag.style.backgroundColor = '';
+            methodTag.style.color = '';
+            methodTag.style.display = 'none';
         }
 
         function getCloudflareGlobalAddressFilter() {
-            return (localStorage.getItem(getCloudflareGlobalFilterStorageKey()) || '').trim();
+            return (safeStorageGet(getCloudflareGlobalFilterStorageKey(), '') || '').trim();
         }
 
         function getCloudflareGlobalFilterStorageKey() {
@@ -823,12 +831,12 @@
 
         function applyCloudflareGlobalFilter() {
             const input = document.getElementById('cloudflareGlobalAddressFilter');
-            localStorage.setItem(getCloudflareGlobalFilterStorageKey(), (input?.value || '').trim());
+            safeStorageSet(getCloudflareGlobalFilterStorageKey(), (input?.value || '').trim());
             loadCloudflareGlobalMessages();
         }
 
         function clearCloudflareGlobalFilter() {
-            localStorage.removeItem(getCloudflareGlobalFilterStorageKey());
+            safeStorageRemove(getCloudflareGlobalFilterStorageKey());
             const input = document.getElementById('cloudflareGlobalAddressFilter');
             if (input) input.value = '';
             loadCloudflareGlobalMessages();
@@ -1172,10 +1180,11 @@
                     renderEmailDetail(data.email);
                 } else {
                     handleApiError(data, '加载邮件详情失败');
+                    const errorText = escapeHtml(data.error && data.error.message ? data.error.message : '加载失败');
                     container.innerHTML = `
                         <div class="empty-state">
                             <div class="empty-state-icon">⚠️</div>
-                            <div class="empty-state-text">${data.error && data.error.message ? data.error.message : '加载失败'}</div>
+                            <div class="empty-state-text">${errorText}</div>
                         </div>
                     `;
                 }

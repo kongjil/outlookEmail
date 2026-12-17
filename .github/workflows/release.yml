@@ -18,20 +18,43 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
       ref: ${{ steps.resolve.outputs.ref }}
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+
       - name: Resolve release context
         id: resolve
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ inputs.version }}"
+            RAW_VERSION="${{ inputs.version }}"
           else
-            VERSION="${GITHUB_REF_NAME#v}"
+            RAW_VERSION="${GITHUB_REF_NAME}"
           fi
 
+          VERSION="${RAW_VERSION#v}"
           if [ -z "$VERSION" ]; then
             echo "::error::Unable to resolve release version."
+            exit 1
+          fi
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version: $VERSION"
+            exit 1
+          fi
+
+          if [ ! -f VERSION ]; then
+            echo "::error::VERSION file is missing."
+            exit 1
+          fi
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          FILE_VERSION="${FILE_VERSION#v}"
+          if [ "$FILE_VERSION" != "$VERSION" ]; then
+            echo "::error::VERSION file ($FILE_VERSION) does not match release version ($VERSION)."
             exit 1
           fi
 
@@ -39,6 +62,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
   build-windows-exe:
     needs: resolve-release
@@ -49,6 +73,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.resolve-release.outputs.checkout_ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -97,6 +123,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.resolve-release.outputs.checkout_ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -156,6 +184,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
+          ref: ${{ needs.resolve-release.outputs.checkout_ref }}
           fetch-depth: 0
 
       - name: Create and push tag

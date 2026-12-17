@@ -23,10 +23,22 @@ ENV/
 .git/
 .gitignore
 
-# 数据库文件（使用 volume 挂载）
+# 数据库与本地密钥/环境文件（使用 volume / env 注入）
 *.db
 *.sqlite
 *.sqlite3
+data/
+secret_key.txt
+secret_key.txt.*
+.env
+.env.*
+!.env.example
+
+# 测试与临时目录
+tests/
+.tmp/
+.test_tmp/
+.pytest_cache/
 
 # 日志
 *.log

@@ -30,12 +30,14 @@ jobs:
 
       - name: Fetch target branches
         run: |
-          git fetch origin main dev
-
-      - name: Merge main into dev
-        run: |
-          git checkout -B dev origin/dev
-          git merge --no-ff --no-edit origin/main
+          git fetch origin main
+          if git ls-remote --exit-code --heads origin dev >/dev/null 2>&1; then
+            git fetch origin dev
+            git checkout -B dev origin/dev
+            git merge --no-ff --no-edit origin/main
+          else
+            git checkout -B dev origin/main
+          fi
 
       - name: Push dev branch
         run: |

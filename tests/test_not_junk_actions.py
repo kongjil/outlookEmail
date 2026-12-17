@@ -401,18 +401,18 @@ class NotJunkActionTests(unittest.TestCase):
         self.assertEqual(result['errors'][0]['error']['code'], 'EMAIL_MOVE_EXPUNGE_FAILED')
         self.assertEqual(calls, ['+FLAGS.SILENT', '-FLAGS.SILENT'])
 
-    def test_resolve_imap_item_uid_converts_sequence_number(self):
+    def test_resolve_imap_item_uid_rejects_expired_sequence_number(self):
         class FakeMail:
             def fetch(self, message_id, query):
                 self.calls = getattr(self, 'calls', []) + [(message_id, query)]
                 return 'OK', [b'2 (UID 42)']
 
         mail = FakeMail()
-        uid = web_outlook_app.resolve_imap_item_uid(
-            mail, {'id': '2', 'folder': 'junkemail', 'id_mode': 'sequence'}
-        )
-        self.assertEqual(uid, '42')
-        self.assertEqual(mail.calls, [('2', '(UID)')])
+        with self.assertRaises(web_outlook_app.ImapMessageIdentityError):
+            web_outlook_app.resolve_imap_item_uid(
+                mail, {'id': '2', 'folder': 'junkemail', 'id_mode': 'sequence'}
+            )
+        self.assertEqual(getattr(mail, 'calls', []), [])
 
     # ---------- 缓存清理 ----------
     def test_cache_cleanup_only_removes_moved_ids(self):

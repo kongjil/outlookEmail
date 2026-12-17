@@ -460,6 +460,8 @@ def test_migration_preserves_partial_success_and_is_idempotent(client):
 
 
 def test_normal_received_boundary_uses_local_parser_timezone(client):
+    if not hasattr(time, 'tzset'):
+        pytest.skip('time.tzset is not available on this platform')
     target = channel(client)
     source = account()
     policy(client, 'account', source['id'], targets=[target])

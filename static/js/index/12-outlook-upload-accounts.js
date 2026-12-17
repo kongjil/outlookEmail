@@ -47,16 +47,25 @@
         }
 
         function initializeUploadAccountsPageSize() {
-            const storedValue = localStorage.getItem(UPLOAD_ACCOUNTS_PAGE_SIZE_STORAGE_KEY);
+            let storedValue = null;
+            try {
+                storedValue = localStorage.getItem(UPLOAD_ACCOUNTS_PAGE_SIZE_STORAGE_KEY);
+            } catch (error) {
+                storedValue = null;
+            }
             const normalizedValue = normalizeUploadAccountsPageSize(
                 storedValue === null ? UPLOAD_ACCOUNTS_PAGE_SIZE_DEFAULT : storedValue
             );
             uploadAccountsState.pageSize = normalizedValue;
             if (storedValue !== null && String(normalizedValue) !== storedValue) {
-                localStorage.setItem(
-                    UPLOAD_ACCOUNTS_PAGE_SIZE_STORAGE_KEY,
-                    String(normalizedValue),
-                );
+                try {
+                    localStorage.setItem(
+                        UPLOAD_ACCOUNTS_PAGE_SIZE_STORAGE_KEY,
+                        String(normalizedValue),
+                    );
+                } catch (error) {
+                    // 忽略存储不可用异常
+                }
             }
             syncUploadAccountsPageSizeSelect();
         }
@@ -263,10 +272,10 @@
                 .join('、');
             const tagHtml = visibleTags.map(tag => {
                 const tagName = tag && tag.name ? String(tag.name) : '';
-                const tagColor = tag && tag.color ? String(tag.color) : '#64748b';
+                const tagColor = sanitizeCssColor(tag && tag.color ? String(tag.color) : '', '#64748b');
                 return `
                     <span class="account-status-pill tag upload-accounts-tag-pill"
-                        style="--pill-accent: ${escapeHtml(tagColor)}"
+                        style="--pill-accent: ${tagColor}"
                         title="${escapeHtml(tagName)}">${escapeHtml(tagName)}</span>
                 `;
             }).join('');
@@ -408,7 +417,7 @@
                         || graphAuthState.running
                         || uploadAccountsState.batchAuthRunning;
                     const authBtn = `<button class="btn btn-sm btn-primary" type="button" style="width: 80px;" ${editDisabled ? 'disabled' : ''} data-graph-auth-account-id="${escapeHtml(String(itemId))}" data-graph-auth-email="${escapeHtml(itemEmail)}" data-graph-auth-password-length="${escapeHtml(String(item.password_length || 0))}">${authBtnLabel}</button>`;
-                    const editBtn = `<button class="btn btn-sm btn-secondary" type="button" ${editDisabled ? 'disabled' : ''} onclick="enterRowEditMode(${escapeHtml(String(itemId))}, '${escapeHtml(itemEmail)}', '${escapeHtml(itemRemark)}')">修改</button>`;
+                    const editBtn = `<button class="btn btn-sm btn-secondary" type="button" ${editDisabled ? 'disabled' : ''} onclick="enterRowEditMode(${Number(itemId) || 0})">修改</button>`;
                     const deleteBtn = `<button class="btn btn-sm btn-danger" type="button" ${editDisabled ? 'disabled' : ''} data-delete-account-id="${escapeHtml(String(itemId))}" data-delete-account-email="${escapeHtml(itemEmail)}">删除</button>`;
                     return `
                         <tr>
@@ -520,10 +529,22 @@
             }
         }
 
+        function resetUploadAccountsBatchButtonStates() {
+            const authorizeBtn = document.getElementById('batchAuthorizeUploadAccountsBtn');
+            if (authorizeBtn) {
+                authorizeBtn.dataset.loading = 'false';
+            }
+            const deleteBtn = document.getElementById('batchDeleteUploadAccountsBtn');
+            if (deleteBtn) {
+                deleteBtn.dataset.loading = 'false';
+            }
+        }
+
         function changeUploadAccountsPage(delta) {
             if (uploadAccountsState.loading) return;
             const target = uploadAccountsState.page + delta;
             if (target < 1 || target > uploadAccountsState.totalPages) return;
+            uploadAccountsState.editingRowId = null;
             uploadAccountsState.page = target;
             loadUploadAccounts();
         }
@@ -534,6 +555,7 @@
                 syncUploadAccountsAuthStatusFilter();
                 return;
             }
+            uploadAccountsState.editingRowId = null;
             uploadAccountsState.authStatus = nextStatus;
             uploadAccountsState.page = 1;
             // 筛选条件变化后清空选择，避免对旧筛选结果做批量操作
@@ -548,14 +570,19 @@
                 syncUploadAccountsPageSizeSelect();
                 return;
             }
+            uploadAccountsState.editingRowId = null;
             uploadAccountsState.pageSize = nextPageSize;
             uploadAccountsState.page = 1;
             // 分页粒度变化会改变可见结果集，清空选择避免误操作
             clearUploadAccountSelection();
-            localStorage.setItem(
-                UPLOAD_ACCOUNTS_PAGE_SIZE_STORAGE_KEY,
-                String(nextPageSize),
-            );
+            try {
+                localStorage.setItem(
+                    UPLOAD_ACCOUNTS_PAGE_SIZE_STORAGE_KEY,
+                    String(nextPageSize),
+                );
+            } catch (error) {
+                // 忽略存储不可用异常
+            }
             syncUploadAccountsPageSizeSelect();
             loadUploadAccounts();
         }
@@ -563,6 +590,7 @@
         function searchUploadAccounts() {
             const input = document.getElementById('uploadAccountsSearch');
             const nextKeyword = input ? input.value.trim() : '';
+            uploadAccountsState.editingRowId = null;
             if (nextKeyword === uploadAccountsState.keyword) {
                 uploadAccountsState.page = 1;
                 loadUploadAccounts();
@@ -583,9 +611,11 @@
             uploadAccountsState.page = 1;
             uploadAccountsState.keyword = '';
             uploadAccountsState.authStatus = 'all';
+            uploadAccountsState.editingRowId = null;
             uploadAccountsState.selectedIds.clear();
             uploadAccountsState.batchAuthQueue = [];
             uploadAccountsState.batchAuthRunning = false;
+            resetUploadAccountsBatchButtonStates();
             const input = document.getElementById('uploadAccountsSearch');
             if (input) input.value = '';
             initializeUploadAccountsPageSize();
@@ -600,6 +630,7 @@
         function hideOutlookUploadAccountsModal() {
             uploadAccountsState.requestSequence += 1;
             uploadAccountsState.loading = false;
+            uploadAccountsState.editingRowId = null;
             if (graphAuthState.eventSource) {
                 graphAuthState.eventSource.close();
                 graphAuthState.eventSource = null;
@@ -607,6 +638,7 @@
             graphAuthState.running = false;
             uploadAccountsState.batchAuthQueue = [];
             uploadAccountsState.batchAuthRunning = false;
+            resetUploadAccountsBatchButtonStates();
             hideModal('outlookUploadAccountsModal');
         }
 

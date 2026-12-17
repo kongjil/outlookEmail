@@ -505,7 +505,22 @@
                 return reauthorizeExistingAccount();
             }
 
+            const email = document.getElementById('oauthEmailInput')?.value.trim() || '';
+            const password = document.getElementById('oauthPasswordInput')?.value || '';
+            const groupId = parseInt(document.getElementById('tokenSaveGroupSelect')?.value || '0', 10)
+                || oauthPreviewAccount?.group_id
+                || 0;
             const remark = document.getElementById('oauthRemarkInput')?.value.trim() || '';
+
+            if (!email) {
+                showToast('保存账号前请先填写邮箱账号', 'error');
+                return;
+            }
+
+            if (!groupId) {
+                showToast('保存账号前请选择目标分组', 'error');
+                return;
+            }
 
             if (!oauthPreviewAccount) {
                 const exchanged = await exchangeToken({ silentSuccess: true, keepSavingState: true });
@@ -514,15 +529,9 @@
                 }
             }
 
-            if (!oauthPreviewAccount.email || !oauthPreviewAccount.password) {
-                showToast('保存账号前请先填写邮箱账号和密码', 'error');
-                return;
-            }
-
-            if (!oauthPreviewAccount.group_id) {
-                showToast('保存账号前请选择目标分组', 'error');
-                return;
-            }
+            oauthPreviewAccount.email = email;
+            oauthPreviewAccount.password = password;
+            oauthPreviewAccount.group_id = groupId;
 
             const saveBtn = document.getElementById('saveTokenAccountBtn');
             const exchangeBtn = document.getElementById('exchangeTokenBtn');
@@ -532,8 +541,8 @@
 
             try {
                 const accountString = [
-                    oauthPreviewAccount.email,
-                    oauthPreviewAccount.password,
+                    email,
+                    password,
                     oauthPreviewAccount.client_id,
                     oauthPreviewAccount.refresh_token
                 ].join('----');
@@ -543,7 +552,7 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         account_string: accountString,
-                        group_id: oauthPreviewAccount.group_id,
+                        group_id: groupId,
                         provider: 'outlook',
                         remark,
                     })
@@ -552,7 +561,7 @@
                 const data = await response.json();
                 if (data.success) {
                     showToast(data.message || '账号已保存', 'success');
-                    currentGroupId = oauthPreviewAccount.group_id;
+                    currentGroupId = groupId;
                     await reloadAuthorizationAffectedViews();
                     hideGetRefreshTokenModal();
                 } else {

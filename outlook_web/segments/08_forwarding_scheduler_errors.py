@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import sys
 import time
 import hmac
@@ -11,6 +12,8 @@ from email.utils import getaddresses, parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from werkzeug.exceptions import HTTPException
+
+from outlook_web.mail_datetime import parse_mail_datetime_utc
 
 if TYPE_CHECKING:
     # These segmented files are executed into the shared `web_outlook_app`
@@ -34,6 +37,7 @@ FORWARD_PARALLEL_WORKERS_DEFAULT = 4
 FEISHU_RATE_LOCK = threading.Lock()
 FEISHU_RATE_STATE = {}
 FEISHU_MESSAGE_BYTES_MAX = 20 * 1024
+forward_candidate_id_mode_context = contextvars.ContextVar('forward_candidate_id_mode', default='')
 
 
 def safe_console_print(*args: Any, sep: str = ' ', end: str = '\n',
@@ -201,6 +205,14 @@ def stringify_forward_error(error: Any) -> str:
     return sanitize_error_details(str(error))[:500]
 
 
+def _parse_safe_smtp_port(raw_value: Any, default: int = 465) -> int:
+    try:
+        port = int(str(raw_value or '').strip() or default)
+    except (TypeError, ValueError):
+        return default
+    return port if 1 <= port <= 65535 else default
+
+
 def send_forward_email(subject: str, body_text: str, body_html: str = '', config=None) -> bool:
     if config is not None:
         return send_forward_email_with_config(config, subject, body_text, body_html)
@@ -209,7 +221,7 @@ def send_forward_email(subject: str, body_text: str, body_html: str = '', config
     if not recipient or not host:
         return False
 
-    port = int(get_setting('smtp_port', '465') or 465)
+    port = _parse_safe_smtp_port(get_setting('smtp_port', '465'), 465)
     username = get_setting('smtp_username', '').strip()
     password = get_setting_decrypted('smtp_password', '').strip()
     smtp_from_email = get_setting('smtp_from_email', '').strip()
@@ -246,7 +258,7 @@ def send_forward_email_with_config(config: Dict[str, Any], subject: str, body_te
     if not recipient or not host:
         return False
 
-    port = int(config.get('port') or 465)
+    port = _parse_safe_smtp_port(config.get('port'), 465)
     username = str(config.get('username', '') or '').strip()
     password = str(config.get('password', '') or '')
     from_email = str(config.get('from_email', '') or '').strip() or username
@@ -365,13 +377,19 @@ def resolve_feishu_forward_config(config=None, *, require_webhook: bool = True) 
     if not isinstance(config, dict):
         raise ValueError('飞书配置必须是对象')
     for field in ('webhook_url', 'sign_secret'):
-        if field in config and not isinstance(config[field], str):
+        if field in config and config[field] is not None and not isinstance(config[field], str):
             raise ValueError('飞书 Webhook 和签名密钥必须是文本')
-    if 'clear_sign_secret' in config and not isinstance(config['clear_sign_secret'], bool):
-        raise ValueError('飞书清除签名选项必须是布尔值')
-    webhook_url = config.get('webhook_url', '').strip() or get_setting_decrypted('feishu_webhook_url', '').strip()
+    for bool_field in ('clear_sign_secret', 'clear_webhook'):
+        if bool_field in config and not isinstance(config[bool_field], bool):
+            raise ValueError('飞书清除选项必须是布尔值')
+    explicit_webhook = str(config.get('webhook_url') or '').strip() if 'webhook_url' in config else None
+    if config.get('clear_webhook') or (explicit_webhook == '' and not require_webhook):
+        webhook_url = ''
+    else:
+        webhook_url = explicit_webhook or get_setting_decrypted('feishu_webhook_url', '').strip()
     sign_secret = '' if config.get('clear_sign_secret') else (
-        config.get('sign_secret', '').strip() or get_setting_decrypted('feishu_sign_secret', '').strip()
+        (str(config.get('sign_secret') or '').strip() if 'sign_secret' in config else '')
+        or get_setting_decrypted('feishu_sign_secret', '').strip()
     )
     if webhook_url:
         webhook_url = forwarding_store.normalize_feishu_url(webhook_url)
@@ -593,7 +611,8 @@ def build_forward_cursor_reset(account: Dict[str, Any], mode: str = 'window', lo
     return None, '当前未限制转发时间范围，已清空转发游标并准备重扫最近邮件', lookback_minutes
 
 
-def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str = 'inbox') -> Optional[Dict[str, Any]]:
+def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str = 'inbox', *,
+                         id_mode: str = '') -> Optional[Dict[str, Any]]:
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
     if account.get('account_type') == 'imap':
@@ -609,24 +628,68 @@ def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str =
         )
         return result.get('email') if result.get('success') else None
 
+    effective_id_mode = str(id_mode or forward_candidate_id_mode_context.get() or '').strip().lower()
+    auth_type = get_account_authorization_type(account)
+    msg_str = str(message_id or '').strip()
+    imap_kwargs = {'account_record': account} if account.get('id') is not None else {}
+    graph_kwargs = {'account': account} if account.get('id') is not None else {}
+
+    if effective_id_mode in {'uid', 'sequence'} or msg_str.startswith('imap:') or auth_type == 'imap':
+        return get_email_detail_imap(
+            account.get('email', ''),
+            account.get('client_id', ''),
+            account.get('refresh_token', ''),
+            msg_str,
+            folder,
+            proxy_url,
+            fallback_proxy_urls,
+            'sequence' if effective_id_mode == 'sequence' else 'uid',
+            **imap_kwargs,
+        )
+
     detail = get_email_detail_graph(
         account.get('client_id', ''),
         account.get('refresh_token', ''),
-        message_id,
+        msg_str,
         proxy_url,
         fallback_proxy_urls,
+        **graph_kwargs,
     )
     if not detail:
+        if effective_id_mode != 'graph' and not auth_type and msg_str.isdigit():
+            return get_email_detail_imap(
+                account.get('email', ''),
+                account.get('client_id', ''),
+                account.get('refresh_token', ''),
+                msg_str,
+                folder,
+                proxy_url,
+                fallback_proxy_urls,
+                'uid',
+                **imap_kwargs,
+            )
         return None
+    sender_info = (detail.get('from') or {}).get('emailAddress') or {}
+    to_list = [
+        ((r or {}).get('emailAddress') or {}).get('address', '')
+        for r in (detail.get('toRecipients') or [])
+        if isinstance(r, dict)
+    ]
+    cc_list = [
+        ((r or {}).get('emailAddress') or {}).get('address', '')
+        for r in (detail.get('ccRecipients') or [])
+        if isinstance(r, dict)
+    ]
+    body_obj = detail.get('body') or {}
     return {
         'id': detail.get('id'),
-        'subject': detail.get('subject', '无主题'),
-        'from': detail.get('from', {}).get('emailAddress', {}).get('address', '未知'),
-        'to': ', '.join([r.get('emailAddress', {}).get('address', '') for r in detail.get('toRecipients', [])]),
-        'cc': ', '.join([r.get('emailAddress', {}).get('address', '') for r in detail.get('ccRecipients', [])]),
-        'date': detail.get('receivedDateTime', ''),
-        'body': detail.get('body', {}).get('content', ''),
-        'body_type': detail.get('body', {}).get('contentType', 'text').lower()
+        'subject': detail.get('subject') or '无主题',
+        'from': sender_info.get('address') or '未知',
+        'to': ', '.join([addr for addr in to_list if addr]),
+        'cc': ', '.join([addr for addr in cc_list if addr]),
+        'date': detail.get('receivedDateTime', '') or '',
+        'body': body_obj.get('content', '') or '',
+        'body_type': str(body_obj.get('contentType') or 'text').lower(),
     }
 
 
@@ -678,6 +741,10 @@ def build_forwarding_job_config() -> Dict[str, Any]:
         'account_delay_seconds': account_delay_seconds,
         'forward_window_start': (
             datetime.now() - timedelta(minutes=forward_window_minutes)
+            if forward_window_minutes > 0 else None
+        ),
+        'forward_window_start_utc': (
+            datetime.now(timezone.utc) - timedelta(minutes=forward_window_minutes)
             if forward_window_minutes > 0 else None
         ),
         'execution_mode': execution_mode,
@@ -804,7 +871,25 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
                 route = forwarding_store.resolve_policy(conn, account_id=account['id'])
                 if not route['eligible'] or route['mode'] != 'custom':
                     return result
-            cursor_time = parse_email_datetime(account.get('forward_last_checked_at', ''))
+            raw_cursor_text = str(account.get('forward_last_checked_at') or '')
+            cursor_time = parse_email_datetime(raw_cursor_text)
+            cursor_utc = parse_mail_datetime_utc(raw_cursor_text)
+            cursor_epoch = cursor_utc.timestamp() if cursor_utc is not None else None
+            cursor_seen_ids = set()
+            if raw_cursor_text and account.get('id') is not None:
+                try:
+                    state_row = conn.execute(
+                        'SELECT cursor_text, cursor_epoch, seen_ids_json FROM forwarding_cursor_state WHERE account_id = ?',
+                        (account['id'],),
+                    ).fetchone()
+                    if state_row and str(state_row['cursor_text'] or '') == raw_cursor_text:
+                        if state_row['cursor_epoch']:
+                            cursor_epoch = float(state_row['cursor_epoch'])
+                        parsed_seen = json.loads(state_row['seen_ids_json'] or '[]')
+                        if isinstance(parsed_seen, list):
+                            cursor_seen_ids = {str(v) for v in parsed_seen if str(v)}
+                except Exception:
+                    pass
             folders_to_scan = ['inbox']
             if job_config.get('include_junkemail'):
                 folders_to_scan.append('junkemail')
@@ -842,10 +927,60 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
             recent_emails = []
             skipped_before_cursor = 0
             latest_success_time = cursor_time
+            latest_success_epoch = cursor_epoch
             forward_window_start = job_config.get('forward_window_start')
+            forward_window_start_utc = job_config.get('forward_window_start_utc')
+            normalized_account_addr = ''
+            if job_config.get('source_routing'):
+                try:
+                    normalized_account_addr = forwarding_store.normalize_address(route['email_address'])
+                except Exception:
+                    normalized_account_addr = str(account.get('email') or '').strip().lower()
+
+            def _is_already_recorded_at_cursor(message_id_text: str) -> bool:
+                if not message_id_text:
+                    return False
+                if message_id_text in cursor_seen_ids:
+                    return True
+                if job_config.get('source_routing') and normalized_account_addr:
+                    ev = conn.execute(
+                        '''
+                        SELECT e.id FROM forwarding_events e
+                        WHERE e.source_type = 'account' AND e.source_id = ?
+                          AND e.email_address = ? AND e.message_id = ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM forwarding_deliveries d
+                              WHERE d.event_id = e.id AND d.status IN ('pending', 'failed', 'sending')
+                          )
+                        LIMIT 1
+                        ''',
+                        (account['id'], normalized_account_addr, message_id_text),
+                    ).fetchone()
+                    if ev is not None:
+                        return True
+                else:
+                    lg = conn.execute(
+                        'SELECT 1 FROM forward_logs WHERE account_id = ? AND message_id = ? LIMIT 1',
+                        (account['id'], message_id_text),
+                    ).fetchone()
+                    if lg is not None:
+                        return True
+                return False
+
             for item in emails:
                 dt = parse_email_datetime(item.get('date', ''))
-                if forward_window_start and dt and dt < forward_window_start:
+                dt_utc = parse_mail_datetime_utc(item.get('date', ''))
+                dt_epoch = dt_utc.timestamp() if dt_utc is not None else None
+                if forward_window_start_utc and dt_utc and dt_utc < forward_window_start_utc:
+                    app.logger.info(
+                        '[forward] skip email older than window: account=%s message_id=%s email_time=%s window_start=%s',
+                        account.get('email', ''),
+                        item.get('id', ''),
+                        item.get('date', ''),
+                        forward_window_start_utc.isoformat(),
+                    )
+                    continue
+                if not forward_window_start_utc and forward_window_start and dt and dt < forward_window_start:
                     app.logger.info(
                         '[forward] skip email older than window: account=%s message_id=%s email_time=%s window_start=%s',
                         account.get('email', ''),
@@ -854,7 +989,21 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
                         forward_window_start.isoformat(),
                     )
                     continue
-                if cursor_time and dt and dt <= cursor_time:
+                msg_id_text = str(item.get('id') or '').strip()
+                is_before_cursor = False
+                is_same_cursor_instant = False
+                if cursor_epoch is not None and dt_epoch is not None:
+                    if dt_epoch < cursor_epoch - 1e-6:
+                        is_before_cursor = True
+                    elif abs(dt_epoch - cursor_epoch) <= 1e-6:
+                        is_same_cursor_instant = True
+                elif cursor_time and dt:
+                    if dt < cursor_time:
+                        is_before_cursor = True
+                    elif dt == cursor_time:
+                        is_same_cursor_instant = True
+
+                if is_before_cursor or (is_same_cursor_instant and _is_already_recorded_at_cursor(msg_id_text)):
                     skipped_before_cursor += 1
                     app.logger.info(
                         '[forward] skip email before cursor: account=%s message_id=%s email_time=%s cursor=%s',
@@ -864,7 +1013,7 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
                         account.get('forward_last_checked_at', ''),
                     )
                     continue
-                recent_emails.append((dt, item))
+                recent_emails.append((dt, dt_epoch, item))
 
             result['fetched_count'] = len(emails)
             result['pending_count'] = len(recent_emails)
@@ -877,11 +1026,40 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
                 account.get('forward_last_checked_at', ''),
             )
 
-            recent_emails.sort(key=lambda pair: pair[0] or datetime.min)
+            recent_emails.sort(key=lambda triple: triple[1] if triple[1] is not None else float('-inf'))
 
-            for item_time, item in recent_emails:
+            def _advance_latest(item_dt, item_ep):
+                nonlocal latest_success_time, latest_success_epoch
+                if item_ep is not None and (latest_success_epoch is None or item_ep > latest_success_epoch):
+                    latest_success_epoch = item_ep
+                    if item_dt is not None:
+                        latest_success_time = item_dt
+                elif item_dt is not None and (latest_success_time is None or item_dt > latest_success_time):
+                    latest_success_time = item_dt
+
+            for item_time, item_epoch, item in recent_emails:
+                msg_id_text = str(item.get('id') or '').strip()
+                if job_config.get('source_routing') and normalized_account_addr and msg_id_text:
+                    existing_event = conn.execute(
+                        "SELECT id FROM forwarding_events WHERE source_type='account' AND source_id=? AND email_address=? AND message_id=?",
+                        (account['id'], normalized_account_addr, msg_id_text),
+                    ).fetchone()
+                    if existing_event is not None:
+                        message_processed, message_failed = process_forwarding_event(conn, existing_event['id'], result)
+                        if message_failed:
+                            result['had_processing_failure'] = True
+                        elif message_processed:
+                            _advance_latest(item_time, item_epoch)
+                        continue
+
                 detail_started = time.monotonic()
-                detail = fetch_forward_detail(account, item.get('id'), item.get('folder', 'inbox'))
+                mode_token = forward_candidate_id_mode_context.set(
+                    str(item.get('id_mode') or item.get('idMode') or '').strip().lower()
+                )
+                try:
+                    detail = fetch_forward_detail(account, item.get('id'), item.get('folder', 'inbox'))
+                finally:
+                    forward_candidate_id_mode_context.reset(mode_token)
                 result['detail_fetch_ms'] += elapsed_ms(detail_started)
                 if not detail:
                     result['had_processing_failure'] = True
@@ -913,8 +1091,7 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
                         '[forward] skip email not matching rule filters: account=%s message_id=%s',
                         account.get('email', ''), item.get('id', ''),
                     )
-                    if item_time and (latest_success_time is None or item_time > latest_success_time):
-                        latest_success_time = item_time
+                    _advance_latest(item_time, item_epoch)
                     continue
 
                 title, plain, html_body, telegram_text = build_forward_payload(account, detail)
@@ -923,15 +1100,15 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
 
                 if job_config.get('source_routing'):
                     event_id = enqueue_forwarding_event(
-                        conn, route, detail['id'], item_time.timestamp() if item_time else time.time(),
+                        conn, route, detail['id'], item_epoch if item_epoch is not None else (item_time.timestamp() if item_time else time.time()),
                         (title, plain, html_body, telegram_text), account.get('email', ''), account.get('group_id'),
                     )
                     conn.commit()
                     message_processed, message_failed = process_forwarding_event(conn, event_id, result)
                     if message_failed:
                         result['had_processing_failure'] = True
-                    elif message_processed and item_time and (latest_success_time is None or item_time > latest_success_time):
-                        latest_success_time = item_time
+                    elif message_processed:
+                        _advance_latest(item_time, item_epoch)
                     continue
 
                 channels = (
@@ -956,17 +1133,56 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
                 if message_failed:
                     result['had_processing_failure'] = True
                     continue
-                if message_processed and item_time and (latest_success_time is None or item_time > latest_success_time):
-                    latest_success_time = item_time
+                if message_processed:
+                    _advance_latest(item_time, item_epoch)
 
             cursor_value = account.get('forward_last_checked_at', '')
-            if not result['had_processing_failure'] and latest_success_time and (cursor_time is None or latest_success_time > cursor_time):
-                cursor_value = latest_success_time.isoformat()
-                conn.execute(
-                    'UPDATE accounts SET forward_last_checked_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-                    (cursor_value, account['id'])
-                )
-                result['cursor_updated'] = True
+            cursor_advanced = (
+                (latest_success_epoch is not None and (cursor_epoch is None or latest_success_epoch > cursor_epoch + 1e-6))
+                or (latest_success_epoch is None and latest_success_time is not None and (cursor_time is None or latest_success_time > cursor_time))
+            )
+            if not result['had_processing_failure'] and latest_success_time:
+                if cursor_advanced:
+                    cursor_value = latest_success_time.isoformat()
+                    conn.execute(
+                        'UPDATE accounts SET forward_last_checked_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                        (cursor_value, account['id'])
+                    )
+                    result['cursor_updated'] = True
+                else:
+                    conn.execute(
+                        'UPDATE accounts SET updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                        (account['id'],)
+                    )
+                if account.get('id') is not None and cursor_value:
+                    new_seen_ids = set(cursor_seen_ids) if not cursor_advanced else set()
+                    for r_dt, r_ep, r_item in recent_emails:
+                        rid = str(r_item.get('id') or '').strip()
+                        if not rid:
+                            continue
+                        if latest_success_epoch is not None and r_ep is not None and abs(r_ep - latest_success_epoch) <= 1e-6:
+                            new_seen_ids.add(rid)
+                        elif latest_success_time is not None and r_dt == latest_success_time:
+                            new_seen_ids.add(rid)
+                    try:
+                        conn.execute(
+                            '''
+                            INSERT INTO forwarding_cursor_state (account_id, cursor_text, cursor_epoch, seen_ids_json)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(account_id) DO UPDATE SET
+                                cursor_text = excluded.cursor_text,
+                                cursor_epoch = excluded.cursor_epoch,
+                                seen_ids_json = excluded.seen_ids_json
+                            ''',
+                            (
+                                account['id'],
+                                cursor_value,
+                                float(latest_success_epoch or 0.0),
+                                json.dumps(sorted(new_seen_ids)[:200], ensure_ascii=False),
+                            ),
+                        )
+                    except Exception:
+                        pass
             else:
                 conn.execute(
                     'UPDATE accounts SET updated_at = CURRENT_TIMESTAMP WHERE id = ?',
@@ -1079,13 +1295,22 @@ def process_forwarding_job():
         try:
             job_config = build_forwarding_job_config()
             if job_config.get('source_routing'):
+                recover_stale_sending_deliveries()
                 reconcile_forwarding_deliveries()
+            has_pending_deliveries = False
+            if job_config.get('source_routing'):
+                has_pending_deliveries = bool(
+                    get_db().execute(
+                        "SELECT 1 FROM forwarding_deliveries WHERE status IN ('pending', 'failed') LIMIT 1"
+                    ).fetchone()
+                )
             if not (
                 job_config['email_enabled']
                 or job_config['telegram_enabled']
                 or job_config['wecom_enabled']
                 or job_config.get('feishu_enabled')
                 or job_config.get('has_source_targets')
+                or has_pending_deliveries
             ):
                 safe_console_print('[forward] skip job: no active channels configured')
                 return {'success': True, 'skipped': True, 'reason': 'no_active_channels'}
@@ -1161,7 +1386,9 @@ def api_reset_account_forward_cursor(account_id):
     if not account:
         return jsonify({'success': False, 'error': '账号不存在'}), 404
 
-    data = request.json or {}
+    data = get_request_json_dict()
+    if data is None:
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     mode = str(data.get('mode', 'window') or 'window')
     lookback_minutes = data.get('lookback_minutes')
     trigger_check = bool(data.get('trigger_check', True))
@@ -1202,7 +1429,9 @@ def api_reset_account_forward_cursor(account_id):
 @app.route('/api/settings/test-forward-channel', methods=['POST'])
 @login_required
 def api_test_forward_channel():
-    data = request.json or {}
+    data = get_request_json_dict()
+    if data is None:
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     channel = str(data.get('channel', '') or '').strip().lower()
     config = data.get('config', {}) or {}
 
@@ -1284,17 +1513,29 @@ def build_webdav_upload_error_message(action: str, status_code: int) -> str:
 
 
 def normalize_webdav_backup_config(config: Dict[str, Any]) -> Dict[str, str]:
+    url = str(config.get('url') or '').strip()
+    username = str(config.get('username') or '').strip()
+    password = str(config.get('password') or '')
+    if (
+        not password
+        and url
+        and url == get_setting('webdav_backup_url', '').strip()
+        and username == get_setting('webdav_backup_username', '').strip()
+    ):
+        password = get_setting_decrypted('webdav_backup_password', '')
     return {
-        'url': str(config.get('url') or '').strip(),
-        'username': str(config.get('username') or '').strip(),
-        'password': str(config.get('password') or ''),
+        'url': url,
+        'username': username,
+        'password': password,
     }
 
 
 @app.route('/api/settings/test-webdav-backup', methods=['POST'])
 @login_required
 def api_test_webdav_backup():
-    data = request.json or {}
+    data = get_request_json_dict()
+    if data is None:
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     config = normalize_webdav_backup_config(data.get('config', {}) if isinstance(data.get('config'), dict) else {})
     base_url = config['url']
     parsed_url = urlparse(base_url)
@@ -1403,7 +1644,9 @@ def upload_webdav_backup_with_config(base_url: str, username: str, password: str
 @app.route('/api/settings/upload-webdav-backup', methods=['POST'])
 @login_required
 def api_upload_webdav_backup():
-    data = request.json or {}
+    data = get_request_json_dict()
+    if data is None:
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     login_password = str(data.get('login_password') or '')
     if not login_password:
         return jsonify({'success': False, 'error': '手动上传备份需要输入登录密码'})
@@ -1501,6 +1744,26 @@ def add_webdav_backup_job(scheduler, cron_trigger_cls, app_tzinfo) -> bool:
     )
     safe_console_print(f"✓ WebDAV 备份任务已启动：Cron 表达式 '{cron_expr}'")
     return True
+
+
+def reload_webdav_backup_job() -> bool:
+    """按最新 WebDAV 备份配置动态启动、重载或移除 webdav_backup 定时任务。"""
+    scheduler = scheduler_instance
+    if scheduler is None:
+        with app.app_context():
+            if get_setting('webdav_backup_enabled', 'false').lower() != 'true':
+                return False
+        return bool(ensure_scheduler_started())
+
+    try:
+        from apscheduler.triggers.cron import CronTrigger
+        with app.app_context():
+            if scheduler.get_job('webdav_backup') is not None:
+                scheduler.remove_job('webdav_backup')
+            return add_webdav_backup_job(scheduler, CronTrigger, get_app_timezone_info())
+    except Exception as exc:
+        safe_console_print(f"⚠ WebDAV 备份任务更新失败：{str(exc)}")
+        return False
 
 
 def build_forwarding_poll_trigger(interval_trigger_cls, interval_seconds: Any, timezone):
@@ -1645,6 +1908,72 @@ def reload_token_refresh_job():
         return False
 
 
+def has_active_forwarding_schedule_demand() -> bool:
+    """判断当前是否配置了活跃的全局转发渠道、来源转发策略或待投递任务。"""
+    forward_channels = set(get_forward_channels())
+    if FORWARD_CHANNEL_SMTP_SETTING in forward_channels and bool(
+        get_setting('email_forward_recipient', '').strip() and get_setting('smtp_host', '').strip()
+    ):
+        return True
+    if FORWARD_CHANNEL_TG_SETTING in forward_channels and bool(
+        get_setting_decrypted('telegram_bot_token', '').strip() and get_setting('telegram_chat_id', '').strip()
+    ):
+        return True
+    if FORWARD_CHANNEL_WECOM_SETTING in forward_channels and bool(
+        get_setting_decrypted('wecom_webhook_url', '').strip()
+    ):
+        return True
+    if FORWARD_CHANNEL_FEISHU_SETTING in forward_channels and is_feishu_forward_configured():
+        return True
+    db = get_db()
+    if db.execute(
+        "SELECT 1 FROM forwarding_policy_channels c JOIN forwarding_policies p ON p.id=c.policy_id WHERE p.mode='custom' LIMIT 1"
+    ).fetchone():
+        return True
+    if db.execute(
+        "SELECT 1 FROM forwarding_deliveries WHERE status IN ('pending', 'failed', 'blocked', 'sending') LIMIT 1"
+    ).fetchone():
+        return True
+    return False
+
+
+def register_forwarding_job(scheduler, interval_trigger_cls, app_tzinfo) -> bool:
+    """仅在已配置转发渠道/策略或存在待投递任务时注册转发轮询 job。"""
+    if not has_active_forwarding_schedule_demand():
+        return False
+    forward_interval_seconds = normalize_forward_check_interval_seconds()
+    scheduler.add_job(
+        func=process_forwarding_job,
+        trigger=build_forwarding_poll_trigger(interval_trigger_cls, forward_interval_seconds, app_tzinfo),
+        id='forward_mail',
+        name='邮件转发轮询',
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True
+    )
+    return True
+
+
+def reload_forwarding_job() -> bool:
+    """按最新转发配置动态启用、更新或移除 forward_mail 调度任务。"""
+    scheduler = scheduler_instance
+    if scheduler is None:
+        with app.app_context():
+            if not has_active_forwarding_schedule_demand():
+                return False
+        return bool(ensure_scheduler_started())
+
+    try:
+        from apscheduler.triggers.interval import IntervalTrigger
+        with app.app_context():
+            if scheduler.get_job('forward_mail') is not None:
+                scheduler.remove_job('forward_mail')
+            return register_forwarding_job(scheduler, IntervalTrigger, get_app_timezone_info())
+    except Exception as exc:
+        safe_console_print(f"⚠ 邮件转发任务更新失败：{str(exc)}")
+        return False
+
+
 def init_scheduler():
     """初始化定时任务调度器"""
     global scheduler_instance
@@ -1660,6 +1989,7 @@ def init_scheduler():
             import atexit
 
             with app.app_context():
+                recover_stale_running_token_refresh_snapshot()
                 enforce_legacy_refresh_retirement()
                 app_timezone = get_app_timezone()
                 app_tzinfo = get_app_timezone_info()
@@ -1667,17 +1997,7 @@ def init_scheduler():
                 jobs_added = False
                 jobs_added = register_token_refresh_job(scheduler, CronTrigger, app_tzinfo) or jobs_added
 
-                forward_interval_seconds = normalize_forward_check_interval_seconds()
-                scheduler.add_job(
-                    func=process_forwarding_job,
-                    trigger=build_forwarding_poll_trigger(IntervalTrigger, forward_interval_seconds, app_tzinfo),
-                    id='forward_mail',
-                    name='邮件转发轮询',
-                    replace_existing=True,
-                    max_instances=1,
-                    coalesce=True
-                )
-                jobs_added = True
+                jobs_added = register_forwarding_job(scheduler, IntervalTrigger, app_tzinfo) or jobs_added
 
                 jobs_added = add_webdav_backup_job(scheduler, CronTrigger, app_tzinfo) or jobs_added
 
@@ -1686,6 +2006,8 @@ def init_scheduler():
                     jobs_added = manager.restore(scheduler) or jobs_added
 
                 if not jobs_added:
+                    if manager is not None:
+                        manager.scheduler = None
                     return None
 
                 scheduler.start()
@@ -1728,9 +2050,27 @@ def ensure_scheduler_started():
     return init_scheduler()
 
 
+def _parse_utc_timestamp_value(raw_value: Any):
+    """将 SQLite CURRENT_TIMESTAMP (UTC naive) 或 ISO8601 字符串统一解析为 UTC aware datetime。"""
+    from datetime import datetime, timezone
+
+    text = str(raw_value or '').strip()
+    if not text:
+        return None
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def scheduled_refresh_task():
     """定时刷新任务（由调度器调用）"""
-    from datetime import datetime, timedelta
+    from datetime import datetime, timedelta, timezone
 
     try:
         with app.app_context():
@@ -1746,12 +2086,15 @@ def scheduled_refresh_task():
 
                 use_cron = get_setting('use_cron_schedule', 'false').lower() == 'true'
                 if not use_cron:
-                    refresh_interval_days = int(get_setting('refresh_interval_days', '30'))
+                    try:
+                        refresh_interval_days = max(1, int(get_setting('refresh_interval_days', '30') or 30))
+                    except (TypeError, ValueError):
+                        refresh_interval_days = 30
                     last_refresh = build_refresh_stats().get('last_refresh_time')
-                    if last_refresh:
-                        last_refresh_time = datetime.fromisoformat(last_refresh)
+                    last_refresh_time = _parse_utc_timestamp_value(last_refresh)
+                    if last_refresh_time is not None:
                         next_refresh_time = last_refresh_time + timedelta(days=refresh_interval_days)
-                        if datetime.now() < next_refresh_time:
+                        if datetime.now(timezone.utc) < next_refresh_time:
                             safe_console_print(
                                 f"[定时任务] 距离上次全量刷新未满 {refresh_interval_days} 天，跳过本次刷新"
                             )
@@ -1796,18 +2139,24 @@ def trigger_refresh_internal(*, due_only: bool = True):
 # ==================== 错误处理 ====================
 
 def api_update_account_v2(account_id):
-    data = request.json or {}
+    raw_data = request.get_json(silent=True)
+    if raw_data is not None and not isinstance(raw_data, dict):
+        return jsonify({'success': False, 'error': '请求体必须是 JSON 对象'}), 400
+    data = raw_data or {}
 
     if 'status' in data and len(data) == 1:
         return api_update_account_status(account_id, data['status'])
 
-    current_account = get_account_by_id(account_id) or {}
-    email_addr = (data.get('email', '') or '').strip()
+    current_account = get_account_by_id(account_id)
+    if not current_account:
+        return jsonify({'success': False, 'error': '账号不存在'}), 404
+
+    email_addr = str(data.get('email', '') or '').strip()
     password = data['password'] if 'password' in data else current_account.get('password', '')
-    client_id = (data.get('client_id', '') or '').strip()
-    refresh_token = (data.get('refresh_token', '') or '').strip()
-    account_type = (data.get('account_type', 'outlook') or 'outlook').strip().lower()
-    provider = (data.get('provider', 'outlook') or 'outlook').strip().lower()
+    client_id = str(data.get('client_id', '') or '').strip()
+    refresh_token = str(data.get('refresh_token', '') or '').strip()
+    account_type = str(data.get('account_type', 'outlook') or 'outlook').strip().lower()
+    provider = str(data.get('provider', 'outlook') or 'outlook').strip().lower()
     if 'authorization_type' in data:
         try:
             authorization_type = normalize_outlook_authorization_type(
@@ -1822,13 +2171,15 @@ def api_update_account_v2(account_id):
         normalize_graph_token_scope(data.get('graph_token_scope'))
         if 'graph_token_scope' in data else None
     )
-    imap_host = (data.get('imap_host', '') or '').strip()
+    imap_host = str(data.get('imap_host', '') or '').strip()
     imap_password = data['imap_password'] if 'imap_password' in data else current_account.get('imap_password', '')
-    group_id = data.get('group_id', 1)
-    sort_order = parse_account_sort_order_input(data.get('sort_order')) if 'sort_order' in data else None
-    remark = sanitize_input(data.get('remark', ''), max_length=200)
-    status = data.get('status', 'active')
-    forward_enabled = bool(data.get('forward_enabled', False))
+    raw_group_id = data.get('group_id', current_account.get('group_id') or 1)
+    sort_order = parse_account_sort_order_input(data.get('sort_order'))
+    remark = sanitize_input(str(data.get('remark') if 'remark' in data else current_account.get('remark', '')) or '', max_length=200)
+    status = data.get('status', current_account.get('status', 'active'))
+    if status not in ('active', 'inactive'):
+        return jsonify({'success': False, 'error': '账号状态仅支持 active 或 inactive'}), 400
+    forward_enabled = bool(data.get('forward_enabled', current_account.get('forward_enabled', False)))
     proxy_url = str(data.get('proxy_url', current_account.get('proxy_url', '')) or '').strip()
     fallback_proxy_url_1 = str(
         data.get('fallback_proxy_url_1', current_account.get('fallback_proxy_url_1', '')) or ''
@@ -1841,14 +2192,23 @@ def api_update_account_v2(account_id):
     tag_ids_provided = 'tag_ids' in data
     normalized_tag_ids = normalize_tag_ids_input(data.get('tag_ids', [])) if tag_ids_provided else []
 
+    if isinstance(raw_group_id, bool):
+        return jsonify({'success': False, 'error': '目标分组无效'}), 400
     try:
-        group_id = int(group_id or 1)
+        group_id = int(raw_group_id or 1)
     except (TypeError, ValueError):
-        group_id = 1
+        return jsonify({'success': False, 'error': '目标分组无效'}), 400
+    target_group = get_group_by_id(group_id)
+    if not target_group:
+        return jsonify({'success': False, 'error': '目标分组不存在'}), 404
+    if is_temp_group_row(target_group):
+        return jsonify({'success': False, 'error': '不能将账号移动到系统临时邮箱分组'}), 400
 
     try:
         imap_port = int(data.get('imap_port', 993) or 993)
     except (TypeError, ValueError):
+        return jsonify({'success': False, 'error': 'IMAP 端口无效'})
+    if imap_port < 1 or imap_port > 65535:
         return jsonify({'success': False, 'error': 'IMAP 端口无效'})
 
     provider_meta = get_provider_meta(provider, email_addr)
@@ -1877,50 +2237,74 @@ def api_update_account_v2(account_id):
             imap_host = provider_meta.get('imap_host', '')
             imap_port = int(provider_meta.get('imap_port', 993) or 993)
 
+    if email_exists_as_primary(email_addr, exclude_account_id=account_id):
+        return jsonify({'success': False, 'error': '该邮箱地址已存在'})
+    if email_exists_as_alias(email_addr, exclude_account_id=account_id):
+        return jsonify({'success': False, 'error': '该邮箱地址已被其他账号作为别名使用'})
+    if email_exists_as_temp(email_addr):
+        return jsonify({'success': False, 'error': '该邮箱地址与临时邮箱冲突'})
+
     if aliases_provided:
         _, alias_errors = validate_account_aliases(account_id, email_addr, aliases)
         if alias_errors:
             return jsonify({'success': False, 'error': '；'.join(alias_errors), 'errors': alias_errors})
 
-    if update_account(
-        account_id,
-        email_addr,
-        password,
-        client_id,
-        refresh_token,
-        group_id,
-        sort_order,
-        remark,
-        status,
-        account_type,
-        provider,
-        imap_host,
-        imap_port,
-        imap_password,
-        forward_enabled,
-        proxy_url,
-        fallback_proxy_url_1,
-        fallback_proxy_url_2,
-        authorization_type,
-        graph_token_scope
-    ):
+    db = get_db()
+    try:
+        if not update_account(
+            account_id,
+            email_addr,
+            password,
+            client_id,
+            refresh_token,
+            group_id,
+            sort_order,
+            remark,
+            status,
+            account_type,
+            provider,
+            imap_host,
+            imap_port,
+            imap_password,
+            forward_enabled,
+            proxy_url,
+            fallback_proxy_url_1,
+            fallback_proxy_url_2,
+            authorization_type,
+            graph_token_scope,
+            commit=False,
+        ):
+            db.rollback()
+            return jsonify({'success': False, 'error': '更新失败'})
+
         cleaned_aliases = get_account_aliases(account_id)
-        db = get_db()
         if aliases_provided:
             alias_success, cleaned_aliases, alias_errors = replace_account_aliases(account_id, email_addr, aliases, db)
             if not alias_success:
                 db.rollback()
                 return jsonify({'success': False, 'error': '；'.join(alias_errors), 'errors': alias_errors})
         if tag_ids_provided:
+            valid_tag_ids: List[int] = []
+            if normalized_tag_ids:
+                placeholders = ','.join('?' * len(normalized_tag_ids))
+                valid_tag_ids = [
+                    int(row['id'])
+                    for row in db.execute(
+                        f'SELECT id FROM tags WHERE id IN ({placeholders})',
+                        normalized_tag_ids,
+                    ).fetchall()
+                ]
             db.execute('DELETE FROM account_tags WHERE account_id = ?', (account_id,))
-            for tid in normalized_tag_ids:
+            for tid in valid_tag_ids:
                 db.execute(
                     'INSERT OR IGNORE INTO account_tags (account_id, tag_id) VALUES (?, ?)',
                     (account_id, tid)
                 )
         db.commit()
         return jsonify({'success': True, 'message': '账号更新成功', 'aliases': cleaned_aliases})
-    return jsonify({'success': False, 'error': '更新失败'})
+    except Exception:
+        db.rollback()
+        return jsonify({'success': False, 'error': '更新失败'})
 
 
 def add_resolved_account_metadata(result: Dict[str, Any], requested_email: str,
@@ -1938,9 +2322,9 @@ def add_resolved_account_metadata(result: Dict[str, Any], requested_email: str,
 
 def get_email_filter_args() -> tuple[str, str, str]:
     return (
-        get_query_arg_preserve_plus('subject_contains', '').strip().lower(),
-        get_query_arg_preserve_plus('from_contains', '').strip().lower(),
-        get_query_arg_preserve_plus('keyword', '').strip().lower(),
+        get_query_arg_preserve_plus('subject_contains', '').strip().casefold(),
+        get_query_arg_preserve_plus('from_contains', '').strip().casefold(),
+        get_query_arg_preserve_plus('keyword', '').strip().casefold(),
     )
 
 
@@ -1968,7 +2352,7 @@ def handle_local_retention_list_request(account: Dict[str, Any], requested_email
                                         folder: str, subject_contains: str,
                                         from_contains: str, keyword: str):
     skip = parse_non_negative_int(request.args.get('skip', 0), 0)
-    top = parse_non_negative_int(request.args.get('top', 20), 20)
+    top = min(parse_non_negative_int(request.args.get('top', 20), 20), 200)
     if not is_normal_mail_local_retention_enabled():
         result = {
             'success': True,
@@ -2004,7 +2388,7 @@ def handle_remote_email_list_request(account: Dict[str, Any], requested_email: s
                                      folder: str, subject_contains: str,
                                      from_contains: str, keyword: str):
     skip = parse_non_negative_int(request.args.get('skip', 0), 0)
-    top = parse_non_negative_int(request.args.get('top', 20), 20, 50)
+    top = min(parse_non_negative_int(request.args.get('top', 20), 20), 50)
     result = fetch_account_emails(account, folder, skip, top)
     if result.get('success'):
         if is_normal_mail_local_retention_enabled():
@@ -2050,10 +2434,10 @@ def api_external_get_emails_v2():
     email_addr = get_query_arg_preserve_plus('email', '').strip()
     folder = normalize_folder_name(request.args.get('folder', 'inbox'))
     skip = parse_non_negative_int(request.args.get('skip', 0), 0)
-    top = parse_non_negative_int(request.args.get('top', 1), 1, 50)
-    subject_contains = get_query_arg_preserve_plus('subject_contains', '').strip().lower()
-    from_contains = get_query_arg_preserve_plus('from_contains', '').strip().lower()
-    keyword = get_query_arg_preserve_plus('keyword', '').strip().lower()
+    top = min(parse_non_negative_int(request.args.get('top', 1), 1), 50)
+    subject_contains = get_query_arg_preserve_plus('subject_contains', '').strip().casefold()
+    from_contains = get_query_arg_preserve_plus('from_contains', '').strip().casefold()
+    keyword = get_query_arg_preserve_plus('keyword', '').strip().casefold()
 
     if not email_addr:
         return jsonify({'success': False, 'error': '缺少 email 参数'}), 400
@@ -2090,19 +2474,20 @@ def email_matches_filters(account: Dict[str, Any], item: Dict[str, Any],
     sender = str(item.get('from', '') or '')
     preview = str(item.get('body_preview', '') or '')
 
-    if subject_contains and subject_contains not in subject.lower():
+    if subject_contains and subject_contains.casefold() not in subject.casefold():
         return False
-    if from_contains and from_contains not in sender.lower():
+    if from_contains and from_contains.casefold() not in sender.casefold():
         return False
     if not keyword:
         return True
 
-    base_text = '\n'.join([subject, preview]).lower()
-    if keyword in base_text:
+    keyword_folded = keyword.casefold()
+    base_text = '\n'.join([subject, preview]).casefold()
+    if keyword_folded in base_text:
         return True
 
     cached_body = str(item.get('body') or '')
-    if cached_body and keyword in strip_html_content(cached_body).lower():
+    if cached_body and keyword_folded in strip_html_content(cached_body).casefold():
         return True
 
     proxy_url = get_account_proxy_url(account)
@@ -2120,11 +2505,12 @@ def email_matches_filters(account: Dict[str, Any], item: Dict[str, Any],
         )
         if detail_payload and detail_payload.get('success'):
             body = str((detail_payload.get('email') or {}).get('body', '') or '')
-            return keyword in strip_html_content(body).lower()
+            return keyword_folded in strip_html_content(body).casefold()
         return False
 
     item_id_mode = str(item.get('id_mode') or item.get('idMode') or '').strip().lower()
     if item_id_mode in {'uid', 'sequence'}:
+        imap_kwargs = {'account_record': account} if account.get('id') is not None else {}
         detail = get_email_detail_imap(
             account.get('email', ''),
             account.get('client_id', ''),
@@ -2134,23 +2520,26 @@ def email_matches_filters(account: Dict[str, Any], item: Dict[str, Any],
             proxy_url,
             fallback_proxy_urls,
             'uid' if item_id_mode == 'uid' else 'sequence',
+            **imap_kwargs,
         )
         if not detail:
             return False
         body = str(detail.get('body', '') or '')
-        return keyword in strip_html_content(body).lower()
+        return keyword_folded in strip_html_content(body).casefold()
 
+    graph_kwargs = {'account': account} if account.get('id') is not None else {}
     detail = get_email_detail_graph(
         account.get('client_id', ''),
         account.get('refresh_token', ''),
         str(item.get('id', '')),
         proxy_url,
         fallback_proxy_urls,
+        **graph_kwargs,
     )
     if not detail:
         return False
     body = str((detail.get('body') or {}).get('content', '') or '')
-    return keyword in strip_html_content(body).lower()
+    return keyword_folded in strip_html_content(body).casefold()
 
 
 app.view_functions['api_update_account'] = login_required(api_update_account_v2)

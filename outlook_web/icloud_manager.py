@@ -27,9 +27,10 @@ class ICloudManager:
 
     @contextmanager
     def store(self):
-        db = sqlite3.connect(self.database, timeout=10)
+        db = sqlite3.connect(self.database, timeout=30)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
+        db.execute('PRAGMA busy_timeout=10000')
         try:
             yield ICloudStore(db, self.cipher_factory())
         finally:
@@ -169,6 +170,10 @@ class ICloudManager:
         elif kind in {'session_expired', 'verification_required'}:
             state, mode = 'expired', 'login'
             next_attempt = self.clock() if account['auto_login'] else None
+        elif login and not account['auto_login']:
+            current_state = (client.snapshot() if client else {}).get('state') or row['state']
+            state = 'verification_required' if current_state == 'verification_required' else 'manual_required'
+            next_attempt = None
         else:
             if login:
                 delay = min(30, 5 * 2 ** min(failures - 1, 3)) * 60 + self.random.randint(0, 60)
@@ -265,7 +270,19 @@ class ICloudManager:
                         with store.db:
                             store.require_version(account_id, account['config_version'])
                             store.stage(account_id, candidate, label, note)
-                    reserved = client.mutate('reserve', {'hme': candidate, 'label': label, 'note': note})
+                    try:
+                        reserved = client.mutate('reserve', {'hme': candidate, 'label': label, 'note': note})
+                    except AppleProtocolError as error:
+                        if error.kind not in {'temporary_failure', 'invalid_response', 'cancelled'}:
+                            with self.store() as store:
+                                with store.db:
+                                    store.require_version(account_id, account['config_version'])
+                                    store.db.execute(
+                                        "DELETE FROM icloud_hme_aliases WHERE account_id=? AND remote_id=? AND state='pending'",
+                                        (account_id, 'pending:' + candidate),
+                                    )
+                                    store.project(account_id)
+                        raise
                     with self.store() as store:
                         with store.db:
                             store.require_version(account_id, account['config_version'])

@@ -327,8 +327,31 @@
         createLucideIcons();
     }
 
+    let listRequestSeq = 0;
+    let detailRequestSeq = 0;
+    let initialized = false;
+    const SHARE_THEME_STORAGE_KEY = 'outlook_share_theme';
+
+    function safeStorageGet(key) {
+        try {
+            return localStorage.getItem(key);
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function safeStorageSet(key, value) {
+        try {
+            localStorage.setItem(key, value);
+        } catch (error) {
+            // 忽略隐私模式或禁用存储异常
+        }
+    }
+
     async function loadEmails({ append = false } = {}) {
-        if (!isShareReady || isLoading) return;
+        if (!isShareReady || (append && isLoading)) return;
+        const seq = ++listRequestSeq;
+        const requestFolder = currentFolder;
         isLoading = true;
 
         if (!append) {
@@ -349,6 +372,7 @@
                 `;
             }
             selectedEmailId = null;
+            detailRequestSeq += 1;
             createLucideIcons();
         }
 
@@ -364,13 +388,16 @@
         }
         
         const params = new URLSearchParams({
-            folder: currentFolder,
+            folder: requestFolder,
             skip: String(currentSkip),
             top: '20'
         });
         
         try {
             const data = await requestJson(`/api/share/email/${encodeURIComponent(token)}/emails?${params.toString()}`);
+            if (seq !== listRequestSeq || requestFolder !== currentFolder) {
+                return;
+            }
             const items = Array.isArray(data.emails) ? data.emails : [];
             currentMethod = data.remote_method || data.method || currentMethod;
             currentEmails = append ? currentEmails.concat(items) : items;
@@ -384,6 +411,9 @@
             
             renderEmailList();
         } catch (error) {
+            if (seq !== listRequestSeq || requestFolder !== currentFolder) {
+                return;
+            }
             if (append) {
                 console.error("加载更多邮件失败:", error);
                 if (loadMoreBtn) {
@@ -396,16 +426,18 @@
                 renderListError(error.message);
             }
         } finally {
-            isLoading = false;
-            if (loadMoreBtn) {
-                loadMoreBtn.disabled = false;
-                const btnText = loadMoreBtn.querySelector('span');
-                if (btnText && btnText.textContent === '加载中...') {
-                    btnText.textContent = '加载更多';
+            if (seq === listRequestSeq) {
+                isLoading = false;
+                if (loadMoreBtn) {
+                    loadMoreBtn.disabled = false;
+                    const btnText = loadMoreBtn.querySelector('span');
+                    if (btnText && btnText.textContent === '加载中...') {
+                        btnText.textContent = '加载更多';
+                    }
+                    const searchInput = document.getElementById('emailSearchInput');
+                    const isSearching = searchInput && searchInput.value.trim() !== '';
+                    loadMoreBtn.hidden = isSearching || !hasMore;
                 }
-                const searchInput = document.getElementById('emailSearchInput');
-                const isSearching = searchInput && searchInput.value.trim() !== '';
-                loadMoreBtn.hidden = isSearching || !hasMore;
             }
         }
     }
@@ -564,6 +596,7 @@
     async function selectEmail(emailId) {
         if (!emailId) return;
         selectedEmailId = emailId;
+        const seq = ++detailRequestSeq;
         
         // Update list active classes
         document.querySelectorAll('.email-item-btn').forEach((btn) => {
@@ -597,8 +630,14 @@
             if (!email) throw new Error('未找到邮件对象');
             
             const data = await requestJson(buildDetailUrl(email));
+            if (seq !== detailRequestSeq || selectedEmailId !== emailId) {
+                return;
+            }
             renderEmailDetail(data.email || {});
         } catch (error) {
+            if (seq !== detailRequestSeq || selectedEmailId !== emailId) {
+                return;
+            }
             if (detailPanel) {
                 detailPanel.innerHTML = `
                     <div class="empty-state">
@@ -644,15 +683,15 @@
         const toggleBtn = document.getElementById('themeToggleBtn');
         if (!toggleBtn) return;
 
-        const savedTheme = localStorage.getItem('theme');
-        const currentTheme = savedTheme || 'light';
+        const savedTheme = safeStorageGet(SHARE_THEME_STORAGE_KEY);
+        const currentTheme = savedTheme === 'dark' ? 'dark' : 'light';
         document.documentElement.setAttribute('data-theme', currentTheme);
 
         toggleBtn.addEventListener('click', () => {
             const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
             const newTheme = isDark ? 'light' : 'dark';
             document.documentElement.setAttribute('data-theme', newTheme);
-            localStorage.setItem('theme', newTheme);
+            safeStorageSet(SHARE_THEME_STORAGE_KEY, newTheme);
         });
     }
 
@@ -827,6 +866,8 @@
 
     // --- Setup Initialization ---
     async function initializeSharePage() {
+        if (initialized) return;
+        initialized = true;
         insertGithubLink();
         setupTheme();
         setupSearch();

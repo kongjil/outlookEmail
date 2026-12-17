@@ -14,7 +14,8 @@
   },
   "permissions": [
     "storage",
-    "sidePanel"
+    "sidePanel",
+    "scripting"
   ],
   "optional_host_permissions": [
     "http://*/*",

@@ -531,6 +531,7 @@ class OutlookUploadRouteTests(unittest.TestCase):
             db.execute('DELETE FROM outlook_upload_accounts')
             db.commit()
             self.assertTrue(web_outlook_app.set_setting('external_api_key', self.API_KEY))
+            self.assertTrue(web_outlook_app.set_setting('external_api_key_permission', 'readwrite'))
 
     def _headers(self):
         return {'X-API-Key': self.API_KEY}
@@ -689,6 +690,18 @@ class OutlookUploadRouteTests(unittest.TestCase):
     def test_route_is_marked_api_key_required(self):
         view = self.app.view_functions['api_external_upload_outlook']
         self.assertTrue(getattr(view, '_requires_api_key', False))
+        self.assertTrue(getattr(view, '_requires_api_key_write', False))
+
+    def test_readonly_permission_rejects_upload_with_403(self):
+        with self.app.app_context():
+            self.assertTrue(web_outlook_app.set_setting('external_api_key_permission', 'readonly'))
+        response = self.client.post(
+            '/api/external/outlook/upload',
+            headers=self._headers(),
+            json={'email': 'readonly@outlook.com', 'password': 'secret'},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(response.get_json()['success'])
 
 
 class OutlookUploadFrontendStructureTests(unittest.TestCase):

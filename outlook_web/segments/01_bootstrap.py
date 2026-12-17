@@ -7,11 +7,14 @@ Outlook 邮件 Web 应用
 支持 GPTMail 临时邮箱服务
 """
 
+import contextlib
 import email
 import imaplib
+import ipaddress
 import logging
 import sqlite3
 import os
+import stat
 import hashlib
 import secrets
 import time
@@ -35,7 +38,7 @@ from email.message import EmailMessage
 from email.header import decode_header
 from pathlib import Path, PurePosixPath
 from typing import Optional, List, Dict, Any, Union
-from urllib.parse import quote, urlparse, unquote
+from urllib.parse import quote, urlparse, unquote, urljoin
 from zoneinfo import ZoneInfo
 from flask import Flask, render_template, request, jsonify, g, session, redirect, url_for, Response, make_response, has_app_context
 from flask.sessions import SecureCookieSessionInterface
@@ -80,6 +83,8 @@ app.config['PERMANENT_SESSION_LIFETIME'] = 60 * 60 * 24 * 180  # 180 天
 # Session Cookie 配置（适用于 HTTPS 代理环境）
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+if str(os.getenv('SESSION_COOKIE_SECURE', '') or '').strip().lower() in {'1', 'true', 'yes', 'on'}:
+    app.config['SESSION_COOKIE_SECURE'] = True
 
 
 def resolve_log_level(raw: Optional[str] = None) -> int:
@@ -115,10 +120,20 @@ def configure_app_logging(target_app=None, level: Optional[int] = None) -> int:
 
 LOG_LEVEL = configure_app_logging(app)
 
-# 信任代理头（适用于反向代理环境）
-# 这确保 Flask 正确识别 HTTPS 请求
+# 信任代理头（仅在受信任反向代理后显式配置 PROXY_FIX_X_FOR>0 时启用，默认直连为 0 防伪造绕过限流）
 from werkzeug.middleware.proxy_fix import ProxyFix
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+try:
+    PROXY_FIX_X_FOR = max(0, int(os.getenv('PROXY_FIX_X_FOR', '0')))
+except (TypeError, ValueError):
+    PROXY_FIX_X_FOR = 0
+if PROXY_FIX_X_FOR > 0:
+    app.wsgi_app = ProxyFix(
+        app.wsgi_app,
+        x_for=PROXY_FIX_X_FOR,
+        x_proto=1,
+        x_host=1,
+        x_prefix=1,
+    )
 
 # CORS 支持：仅对外部 API (/api/external/*) 启用跨域访问
 @app.after_request
@@ -863,6 +878,17 @@ def get_imap_folder_candidates(provider: str, folder: str) -> List[str]:
     return folder_map.get(folder_key, PROVIDER_FOLDER_MAP['_default'].get(folder_key, ['INBOX']))
 
 
+def get_request_json_dict(allow_empty: bool = True) -> Optional[Dict[str, Any]]:
+    """安全读取并校验 JSON 对象请求体；非字典 JSON 或格式损坏时返回 None。"""
+    raw_body = request.get_data(cache=True)
+    if not raw_body or not raw_body.strip():
+        return {} if allow_empty else None
+    payload = request.get_json(silent=True)
+    if isinstance(payload, dict):
+        return dict(payload)
+    return None
+
+
 def decode_imap_utf7(value: str) -> str:
     if not value or '&' not in value:
         return value or ''
@@ -995,11 +1021,46 @@ def rank_imap_listed_mailboxes(folder: str, candidates: List[str], available_fol
 
 # 存储登录失败记录 {ip: {'count': int, 'last_attempt': timestamp, 'locked_until': timestamp}}
 login_attempts = {}
+login_attempts_lock = threading.Lock()
+LOGIN_ATTEMPTS_MAX_ENTRIES = 10000
 
 # 速率限制配置
 MAX_LOGIN_ATTEMPTS = 5  # 最大失败次数
 LOCKOUT_DURATION = 300  # 锁定时长（秒）- 5分钟
 ATTEMPT_WINDOW = 600    # 失败计数窗口（秒）- 10分钟
+
+
+def _prune_login_attempts_locked(current_time: float) -> None:
+    if len(login_attempts) < LOGIN_ATTEMPTS_MAX_ENTRIES:
+        return
+    expired_keys = [
+        key for key, data in login_attempts.items()
+        if current_time >= float(data.get('locked_until') or 0)
+        and current_time - float(data.get('last_attempt') or 0) > ATTEMPT_WINDOW
+    ]
+    for key in expired_keys:
+        login_attempts.pop(key, None)
+    if len(login_attempts) >= LOGIN_ATTEMPTS_MAX_ENTRIES:
+        target_remove = max(1, len(login_attempts) - LOGIN_ATTEMPTS_MAX_ENTRIES // 2)
+        unlocked_oldest = sorted(
+            (
+                item for item in login_attempts.items()
+                if current_time >= float(item[1].get('locked_until') or 0)
+            ),
+            key=lambda item: float(item[1].get('last_attempt') or 0),
+        )
+        evict_keys = [key for key, _ in unlocked_oldest[:target_remove]]
+        if len(evict_keys) < target_remove:
+            evict_set = set(evict_keys)
+            locked_oldest = sorted(
+                (item for item in login_attempts.items() if item[0] not in evict_set),
+                key=lambda item: float(item[1].get('last_attempt') or 0),
+            )
+            evict_keys.extend(
+                key for key, _ in locked_oldest[: target_remove - len(evict_keys)]
+            )
+        for key in evict_keys:
+            login_attempts.pop(key, None)
 
 
 def check_rate_limit(ip: str) -> tuple[bool, Optional[int]]:
@@ -1009,68 +1070,111 @@ def check_rate_limit(ip: str) -> tuple[bool, Optional[int]]:
     """
     current_time = time.time()
 
-    if ip not in login_attempts:
+    with login_attempts_lock:
+        if ip not in login_attempts:
+            return True, None
+
+        attempt_data = login_attempts[ip]
+        locked_until = float(attempt_data.get('locked_until') or 0)
+
+        # 检查是否在锁定期内
+        if locked_until > 0:
+            if current_time < locked_until:
+                remaining = max(1, int(locked_until - current_time))
+                return False, remaining
+            # 锁定期已满，清空旧失败计数，避免锁定期满后在 ATTEMPT_WINDOW 内正常登录被二次重锁
+            login_attempts.pop(ip, None)
+            return True, None
+
+        # 检查失败计数是否过期
+        if current_time - float(attempt_data.get('last_attempt') or 0) > ATTEMPT_WINDOW:
+            login_attempts.pop(ip, None)
+            return True, None
+
+        # 兼容直接写入 count 但未填 locked_until 的场景
+        if int(attempt_data.get('count') or 0) >= MAX_LOGIN_ATTEMPTS:
+            attempt_data['locked_until'] = current_time + LOCKOUT_DURATION
+            return False, LOCKOUT_DURATION
+
         return True, None
-
-    attempt_data = login_attempts[ip]
-
-    # 检查是否在锁定期内
-    if 'locked_until' in attempt_data and current_time < attempt_data['locked_until']:
-        remaining = int(attempt_data['locked_until'] - current_time)
-        return False, remaining
-
-    # 检查失败计数是否过期
-    if current_time - attempt_data.get('last_attempt', 0) > ATTEMPT_WINDOW:
-        # 重置计数
-        login_attempts[ip] = {'count': 0, 'last_attempt': current_time}
-        return True, None
-
-    # 检查失败次数
-    if attempt_data.get('count', 0) >= MAX_LOGIN_ATTEMPTS:
-        # 锁定账号
-        attempt_data['locked_until'] = current_time + LOCKOUT_DURATION
-        remaining = LOCKOUT_DURATION
-        return False, remaining
-
-    return True, None
 
 
 def record_login_failure(ip: str):
     """记录登录失败"""
     current_time = time.time()
 
-    if ip not in login_attempts:
-        login_attempts[ip] = {'count': 1, 'last_attempt': current_time}
-    else:
-        attempt_data = login_attempts[ip]
-        # 如果在窗口期内，增加计数
-        if current_time - attempt_data.get('last_attempt', 0) <= ATTEMPT_WINDOW:
-            attempt_data['count'] = attempt_data.get('count', 0) + 1
+    with login_attempts_lock:
+        _prune_login_attempts_locked(current_time)
+        if ip not in login_attempts:
+            attempt_data = {'count': 1, 'last_attempt': current_time}
+            login_attempts[ip] = attempt_data
         else:
-            # 重置计数
-            attempt_data['count'] = 1
-        attempt_data['last_attempt'] = current_time
+            attempt_data = login_attempts[ip]
+            locked_until = float(attempt_data.get('locked_until') or 0)
+            if locked_until > 0 and current_time >= locked_until:
+                attempt_data['count'] = 1
+                attempt_data.pop('locked_until', None)
+            elif current_time - float(attempt_data.get('last_attempt') or 0) <= ATTEMPT_WINDOW:
+                attempt_data['count'] = int(attempt_data.get('count') or 0) + 1
+            else:
+                attempt_data['count'] = 1
+                attempt_data.pop('locked_until', None)
+            attempt_data['last_attempt'] = current_time
+
+        if int(attempt_data.get('count') or 0) >= MAX_LOGIN_ATTEMPTS:
+            if current_time >= float(attempt_data.get('locked_until') or 0):
+                attempt_data['locked_until'] = current_time + LOCKOUT_DURATION
 
 
 def reset_login_attempts(ip: str):
     """重置登录失败记录（登录成功时调用）"""
-    if ip in login_attempts:
-        del login_attempts[ip]
+    with login_attempts_lock:
+        login_attempts.pop(ip, None)
 
 
 # ==================== 密码安全工具 ====================
 
+MAX_LOGIN_PASSWORD_BYTES = 72
+HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{3,8}$')
+
+
+def normalize_hex_color(value: Any, default: str = '#1a1a1a') -> Optional[str]:
+    if value is None or value == '':
+        return default
+    candidate = str(value).strip()
+    if HEX_COLOR_RE.fullmatch(candidate):
+        return candidate
+    return None
+
+
+def validate_login_password_input(password: str) -> Optional[str]:
+    if not password:
+        return '密码不能为空'
+    if len(password) < 8:
+        return '密码长度至少为 8 位'
+    if len(password.encode('utf-8')) > MAX_LOGIN_PASSWORD_BYTES:
+        return f'密码 UTF-8 字节长度不能超过 {MAX_LOGIN_PASSWORD_BYTES} 字节'
+    return None
+
+
+def _encode_bcrypt_secret(password: str) -> bytes:
+    encoded = str(password or '').encode('utf-8')
+    if len(encoded) > MAX_LOGIN_PASSWORD_BYTES:
+        return ('sha256:' + hashlib.sha256(encoded).hexdigest()).encode('ascii')
+    return encoded
+
+
 def hash_password(password: str) -> str:
     """使用 bcrypt 哈希密码"""
     salt = bcrypt.gensalt()
-    hashed = bcrypt.hashpw(password.encode('utf-8'), salt)
+    hashed = bcrypt.hashpw(_encode_bcrypt_secret(password), salt)
     return hashed.decode('utf-8')
 
 
 def verify_password(password: str, hashed: str) -> bool:
     """验证密码是否匹配哈希值"""
     try:
-        return bcrypt.checkpw(password.encode('utf-8'), hashed.encode('utf-8'))
+        return bcrypt.checkpw(_encode_bcrypt_secret(password), str(hashed or '').encode('utf-8'))
     except Exception:
         return False
 
@@ -1241,8 +1345,10 @@ def get_db():
     """获取数据库连接"""
     db = getattr(g, '_database', None)
     if db is None:
-        db = g._database = sqlite3.connect(DATABASE)
+        db = g._database = sqlite3.connect(DATABASE, timeout=30)
         db.execute('PRAGMA foreign_keys = ON')
+        db.execute('PRAGMA busy_timeout = 10000')
+        db.create_function('PY_CASEFOLD', 1, lambda s: str(s).casefold() if s is not None else '')
         db.row_factory = sqlite3.Row
     return db
 
@@ -1334,8 +1440,9 @@ def normalize_group_sort_orders_on_startup(cursor) -> None:
 
 def init_db():
     """初始化数据库"""
-    conn = sqlite3.connect(DATABASE)
+    conn = sqlite3.connect(DATABASE, timeout=30)
     conn.execute('PRAGMA foreign_keys = ON')
+    conn.execute('PRAGMA busy_timeout = 10000')
     cursor = conn.cursor()
     
     # 创建设置表
@@ -1433,27 +1540,78 @@ def init_db():
         None,
     )
     if cloudflare_email_domain_column and int(cloudflare_email_domain_column[3]) == 1:
-        cursor.execute('ALTER TABLE cloudflare_channels RENAME TO cloudflare_channels_old')
-        cursor.execute('''
-            CREATE TABLE cloudflare_channels (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE NOT NULL,
-                worker_domain TEXT NOT NULL,
-                email_domains TEXT DEFAULT '',
-                admin_password TEXT NOT NULL,
-                enabled INTEGER DEFAULT 1,
-                is_default INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-        cursor.execute('''
-            INSERT INTO cloudflare_channels
-            (id, name, worker_domain, email_domains, admin_password, enabled, is_default, created_at, updated_at)
-            SELECT id, name, worker_domain, COALESCE(email_domains, ''), admin_password, enabled, is_default, created_at, updated_at
-            FROM cloudflare_channels_old
-        ''')
-        cursor.execute('DROP TABLE cloudflare_channels_old')
+        conn.commit()
+        conn.execute('PRAGMA foreign_keys = OFF')
+        conn.execute('PRAGMA legacy_alter_table = ON')
+        try:
+            cursor.execute('BEGIN')
+            cursor.execute('ALTER TABLE cloudflare_channels RENAME TO cloudflare_channels_old')
+            cursor.execute('''
+                CREATE TABLE cloudflare_channels (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    worker_domain TEXT NOT NULL,
+                    email_domains TEXT DEFAULT '',
+                    admin_password TEXT NOT NULL,
+                    enabled INTEGER DEFAULT 1,
+                    is_default INTEGER DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            cursor.execute('''
+                INSERT INTO cloudflare_channels
+                (id, name, worker_domain, email_domains, admin_password, enabled, is_default, created_at, updated_at)
+                SELECT id, name, worker_domain, COALESCE(email_domains, ''), admin_password, enabled, is_default, created_at, updated_at
+                FROM cloudflare_channels_old
+            ''')
+            cursor.execute('DROP TABLE cloudflare_channels_old')
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute('PRAGMA legacy_alter_table = OFF')
+            conn.execute('PRAGMA foreign_keys = ON')
+
+    # 自愈修复：若旧数据库此前因表重建导致 cloudflare_forward_scan_state 外键指向 cloudflare_channels_old，则原地修复
+    scan_state_ddl_row = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloudflare_forward_scan_state'"
+    ).fetchone()
+    if scan_state_ddl_row and 'cloudflare_channels_old' in str(scan_state_ddl_row[0] or ''):
+        conn.commit()
+        conn.execute('PRAGMA foreign_keys = OFF')
+        conn.execute('PRAGMA legacy_alter_table = ON')
+        try:
+            cursor.execute('BEGIN')
+            cursor.execute('ALTER TABLE cloudflare_forward_scan_state RENAME TO _cf_scan_state_broken')
+            cursor.execute('''
+                CREATE TABLE cloudflare_forward_scan_state (
+                    worker_id INTEGER PRIMARY KEY REFERENCES cloudflare_channels(id) ON DELETE CASCADE,
+                    checkpoint_id INTEGER NOT NULL DEFAULT 0,
+                    active_since REAL NOT NULL,
+                    upper_id INTEGER,
+                    scan_next_id INTEGER,
+                    next_offset INTEGER NOT NULL DEFAULT 0,
+                    error_message TEXT,
+                    updated_at REAL NOT NULL
+                )
+            ''')
+            cursor.execute('''
+                INSERT INTO cloudflare_forward_scan_state
+                (worker_id, checkpoint_id, active_since, upper_id, scan_next_id, next_offset, error_message, updated_at)
+                SELECT s.worker_id, s.checkpoint_id, s.active_since, s.upper_id, s.scan_next_id, s.next_offset, s.error_message, s.updated_at
+                FROM _cf_scan_state_broken s
+                WHERE EXISTS (SELECT 1 FROM cloudflare_channels c WHERE c.id = s.worker_id)
+            ''')
+            cursor.execute('DROP TABLE _cf_scan_state_broken')
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute('PRAGMA legacy_alter_table = OFF')
+            conn.execute('PRAGMA foreign_keys = ON')
 
     cursor.execute('''
         CREATE UNIQUE INDEX IF NOT EXISTS idx_cloudflare_channels_single_default
@@ -2036,18 +2194,19 @@ def init_db():
         if 'created_at' not in project_event_columns:
             cursor.execute('ALTER TABLE project_account_events ADD COLUMN created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP')
     
-    # 创建默认分组
-    cursor.execute('''
-        INSERT OR IGNORE INTO groups (name, description, color)
-        VALUES ('默认分组', '未分组的邮箱', '#666666')
-    ''')
+    # 创建默认分组（若 id=1 已存在但曾被重命名，不再重复创建第二个默认分组）
+    if not cursor.execute("SELECT 1 FROM groups WHERE id = 1 OR name = '默认分组' LIMIT 1").fetchone():
+        cursor.execute('''
+            INSERT OR IGNORE INTO groups (id, name, description, color)
+            VALUES (1, '默认分组', '未分组的邮箱', '#666666')
+        ''')
     
     # 创建临时邮箱分组（系统分组）
     cursor.execute('''
         INSERT OR IGNORE INTO groups (name, description, color, is_system)
         VALUES ('临时邮箱', 'GPTMail 临时邮箱服务', '#00bcf2', 1)
     ''')
-    cursor.execute("UPDATE groups SET parent_id = NULL, level = 1 WHERE name IN ('默认分组', '临时邮箱')")
+    cursor.execute("UPDATE groups SET parent_id = NULL, level = 1 WHERE id = 1 OR name IN ('默认分组', '临时邮箱')")
 
     # 归一化分组排序值，临时邮箱固定在最前，其他分组保留已有相对顺序。
     normalize_group_sort_orders_on_startup(cursor)
@@ -2198,6 +2357,11 @@ def init_db():
     cursor.execute('''
         INSERT OR IGNORE INTO settings (key, value)
         VALUES ('refresh_delay_seconds', '5')
+    ''')
+
+    cursor.execute('''
+        INSERT OR IGNORE INTO settings (key, value)
+        VALUES ('refresh_parallel_workers', '1')
     ''')
 
     cursor.execute('''
@@ -2572,6 +2736,23 @@ def init_db():
         ON account_aliases(alias_email)
     ''')
 
+    # 为不存在历史大小写冲突的表建立不区分大小写的唯一索引，杜绝 User@x 与 user@x 并存
+    if not cursor.execute('SELECT 1 FROM accounts GROUP BY LOWER(email) HAVING COUNT(*) > 1 LIMIT 1').fetchone():
+        cursor.execute('''
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_accounts_email_lower
+            ON accounts(LOWER(email))
+        ''')
+    if not cursor.execute('SELECT 1 FROM temp_emails GROUP BY LOWER(email) HAVING COUNT(*) > 1 LIMIT 1').fetchone():
+        cursor.execute('''
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_temp_emails_email_lower
+            ON temp_emails(LOWER(email))
+        ''')
+    if not cursor.execute('SELECT 1 FROM account_aliases GROUP BY LOWER(alias_email) HAVING COUNT(*) > 1 LIMIT 1').fetchone():
+        cursor.execute('''
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_account_aliases_email_lower
+            ON account_aliases(LOWER(alias_email))
+        ''')
+
     # 回填历史保留邮件的规范化排序时间，保持旧数据库升级后分页顺序稳定。
     backfill_retained_normal_mail_received_at_sort(conn)
 
@@ -2913,9 +3094,35 @@ def validate_skin_file_size(path: Path, max_bytes: int, label: str) -> None:
         raise SkinValidationError(f'{label}超过大小限制')
 
 
+def _rmtree_remove_readonly(func, path, _exc_info):
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except Exception:
+        if not getattr(_rmtree_remove_readonly, '_ignore', False):
+            raise
+
+
+def rmtree_force(path: Path, ignore_errors: bool = False) -> None:
+    if not Path(path).exists():
+        return
+    if ignore_errors:
+        def _silent_onerror(func, target_path, _exc):
+            try:
+                os.chmod(target_path, stat.S_IWRITE)
+                func(target_path)
+            except Exception:
+                pass
+        shutil.rmtree(path, onerror=_silent_onerror)
+    else:
+        shutil.rmtree(path, onerror=_rmtree_remove_readonly)
+
+
 def validate_skin_extra_files(package_dir: Path, allowed_paths: set[str]) -> None:
     base_dir = Path(package_dir).resolve()
     for file_path in base_dir.rglob('*'):
+        if file_path.is_symlink():
+            raise SkinValidationError('皮肤包不能包含符号链接')
         if not file_path.is_file():
             continue
 
@@ -3261,10 +3468,10 @@ def replace_skin_directory_atomically(source_dir: Path, target_dir: Path) -> Non
     try:
         Path(source_dir).rename(target_dir)
         if backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            rmtree_force(backup_dir, ignore_errors=True)
     except Exception:
         if Path(target_dir).exists():
-            shutil.rmtree(target_dir, ignore_errors=True)
+            rmtree_force(target_dir, ignore_errors=True)
         if backup_dir.exists():
             backup_dir.rename(target_dir)
         raise
@@ -3289,30 +3496,36 @@ def install_skin_from_directory(
     source_root = get_skin_source_root(normalized_source)
     target_dir = source_root / skin_id
     temp_dir = source_root / f'.install-{skin_id}-{uuid.uuid4().hex}'
-    shutil.copytree(
-        package_dir,
-        temp_dir,
-        ignore=shutil.ignore_patterns('.git', SKIN_METADATA_FILENAME, '__pycache__'),
-    )
-    copied_manifest = validate_skin_package_directory(temp_dir)
+    try:
+        shutil.copytree(
+            package_dir,
+            temp_dir,
+            symlinks=False,
+            ignore=shutil.ignore_patterns('.git', SKIN_METADATA_FILENAME, '__pycache__'),
+        )
+        copied_manifest = validate_skin_package_directory(temp_dir)
 
-    now_text = datetime.now(timezone.utc).isoformat()
-    existing_metadata = read_skin_install_metadata(target_dir)
-    metadata = {
-        **copied_manifest,
-        'source_type': normalized_source,
-        'installed_at': existing_metadata.get('installed_at') or now_text,
-        'updated_at': now_text,
-        'last_error': '',
-    }
-    if source_config:
-        metadata.update({
-            key: str(value or '').strip()
-            for key, value in source_config.items()
-            if key in ('git_url', 'git_ref')
-        })
-    write_skin_install_metadata(temp_dir, metadata)
-    replace_skin_directory_atomically(temp_dir, target_dir)
+        now_text = datetime.now(timezone.utc).isoformat()
+        existing_metadata = read_skin_install_metadata(target_dir)
+        metadata = {
+            **copied_manifest,
+            'source_type': normalized_source,
+            'installed_at': existing_metadata.get('installed_at') or now_text,
+            'updated_at': now_text,
+            'last_error': '',
+        }
+        if source_config:
+            metadata.update({
+                key: str(value or '').strip()
+                for key, value in source_config.items()
+                if key in ('git_url', 'git_ref')
+            })
+        write_skin_install_metadata(temp_dir, metadata)
+        replace_skin_directory_atomically(temp_dir, target_dir)
+    except Exception:
+        if temp_dir.exists():
+            rmtree_force(temp_dir, ignore_errors=True)
+        raise
     return build_skin_record_from_dir(target_dir, normalized_source)
 
 
@@ -3335,8 +3548,8 @@ def extract_zip_skin_package(zip_path: Path, output_dir: Path) -> None:
             relative_path = safe_skin_relative_path(info.filename, 'zip 文件路径')
             if info.is_dir():
                 continue
-            total_size += int(info.file_size or 0)
-            if total_size > SKIN_MAX_ZIP_BYTES:
+            declared_size = int(info.file_size or 0)
+            if total_size + declared_size > SKIN_MAX_ZIP_BYTES:
                 raise SkinValidationError('zip 包内容超过大小限制')
             suffix = Path(relative_path).suffix.lower()
             if suffix in SKIN_BLOCKED_EXTRA_EXTENSIONS:
@@ -3348,7 +3561,14 @@ def extract_zip_skin_package(zip_path: Path, output_dir: Path) -> None:
                 raise SkinValidationError('zip 包包含路径穿越')
             destination.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(info, 'r') as source_file, destination.open('wb') as target_file:
-                shutil.copyfileobj(source_file, target_file)
+                while True:
+                    chunk = source_file.read(65536)
+                    if not chunk:
+                        break
+                    total_size += len(chunk)
+                    if total_size > SKIN_MAX_ZIP_BYTES:
+                        raise SkinValidationError('zip 包内容超过大小限制')
+                    target_file.write(chunk)
 
 
 def install_uploaded_skin_file(uploaded_file) -> Dict[str, Any]:
@@ -3368,12 +3588,42 @@ def install_uploaded_skin_file(uploaded_file) -> Dict[str, Any]:
         return install_skin_from_directory(package_dir, SKIN_SOURCE_UPLOAD)
 
 
+def is_disallowed_ssrf_host(hostname: str) -> bool:
+    host = str(hostname or '').strip().lower().rstrip('.')
+    if not host:
+        return True
+    if host in {'localhost', 'localhost.localdomain'} or host.endswith('.localhost') or host.endswith('.local'):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+    )
+
+
 def normalize_git_skin_url(value: str) -> str:
     git_url = str(value or '').strip()
     if not git_url:
         raise SkinValidationError('请输入 Git 仓库地址')
-    if len(git_url) > 1000 or git_url.startswith('-') or '\n' in git_url or '\r' in git_url:
+    if (
+        len(git_url) > 1000
+        or git_url.startswith('-')
+        or any(ch in git_url for ch in ('\n', '\r', '\x00'))
+        or any(ch.isspace() for ch in git_url)
+    ):
         raise SkinValidationError('Git 仓库地址无效')
+    parsed = urlparse(git_url)
+    if parsed.scheme.lower() not in {'https', 'http'} or not parsed.netloc or not parsed.hostname:
+        raise SkinValidationError('Git 仓库地址仅支持 http:// 或 https:// 协议')
+    if is_disallowed_ssrf_host(parsed.hostname):
+        raise SkinValidationError('不允许访问本地或内网 Git 仓库地址')
     return git_url
 
 
@@ -3392,16 +3642,19 @@ def install_git_skin_package(git_url: str, git_ref: str = '', expected_skin_id: 
 
     with tempfile.TemporaryDirectory(prefix='outlook-skin-git-') as temp_root:
         repo_dir = Path(temp_root) / 'repo'
-        command = ['git', 'clone', '--depth', '1']
+        command = ['git', '-c', 'protocol.file.allow=never', 'clone', '--depth', '1']
         if normalized_ref:
             command.extend(['--branch', normalized_ref])
-        command.extend([normalized_url, str(repo_dir)])
+        command.extend(['--', normalized_url, str(repo_dir)])
+        git_env = dict(os.environ)
+        git_env['GIT_TERMINAL_PROMPT'] = '0'
         result = subprocess.run(
             command,
             capture_output=True,
             text=True,
             timeout=90,
             check=False,
+            env=git_env,
         )
         if result.returncode != 0:
             message = (result.stderr or result.stdout or 'git clone 失败').strip()
@@ -3409,7 +3662,7 @@ def install_git_skin_package(git_url: str, git_ref: str = '', expected_skin_id: 
 
         git_dir = repo_dir / '.git'
         if git_dir.exists():
-            shutil.rmtree(git_dir, ignore_errors=True)
+            rmtree_force(git_dir, ignore_errors=True)
         return install_skin_from_directory(
             repo_dir,
             SKIN_SOURCE_GIT,
@@ -3440,7 +3693,7 @@ def delete_custom_skin(skin_id: str) -> tuple[bool, str]:
     skin_dir = get_skin_directory(record or {})
     if not skin_dir or not skin_dir.exists():
         return False, '皮肤不存在'
-    shutil.rmtree(skin_dir)
+    rmtree_force(skin_dir)
     return True, ''
 
 

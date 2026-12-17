@@ -36,11 +36,25 @@ def extract_oauth_authorization_code(redirected_url: str) -> tuple[bool, str, st
     return True, auth_code, ''
 
 
-def exchange_oauth_code_for_tokens(redirected_url: str) -> Dict[str, Any]:
+def exchange_oauth_code_for_tokens(redirected_url: str, *,
+                                  proxy_url: Optional[str] = None,
+                                  fallback_proxy_urls: Optional[List[str]] = None) -> Dict[str, Any]:
     """使用授权后的回调 URL 换取 Microsoft OAuth token。"""
+    import urllib.parse
+
     success, auth_code, error_message = extract_oauth_authorization_code(redirected_url)
     if not success:
         return {'success': False, 'error': error_message}
+
+    try:
+        parsed_redirect = urllib.parse.urlparse(str(redirected_url or '').strip())
+        query_params = urllib.parse.parse_qs(parsed_redirect.query)
+        incoming_state = str((query_params.get('state') or [''])[0] or '').strip()
+    except Exception:
+        incoming_state = ''
+    expected_state = str(session.get('oauth_manual_state') or '').strip()
+    if incoming_state and expected_state and not secrets.compare_digest(incoming_state, expected_state):
+        return {'success': False, 'error': 'OAuth state 校验失败，请重新生成授权链接后再试'}
 
     token_url = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
     token_data = {
@@ -51,8 +65,18 @@ def exchange_oauth_code_for_tokens(redirected_url: str) -> Dict[str, Any]:
         "scope": " ".join(OAUTH_SCOPES)
     }
 
+    has_proxy = bool(str(proxy_url or '').strip()) or any(str(item or '').strip() for item in (fallback_proxy_urls or []))
     try:
-        response = requests.post(token_url, data=token_data, timeout=30)
+        if has_proxy:
+            response = post_with_proxy_fallback(
+                token_url,
+                data=token_data,
+                timeout=30,
+                proxy_url=proxy_url,
+                fallback_proxy_urls=fallback_proxy_urls,
+            )
+        else:
+            response = requests.post(token_url, data=token_data, timeout=30)
     except Exception as e:
         return {'success': False, 'error': f'请求失败: {sanitize_error_details(str(e))}'}
 
@@ -64,10 +88,14 @@ def exchange_oauth_code_for_tokens(redirected_url: str) -> Dict[str, Any]:
         error_msg = error_data.get('error_description', response.text)
         return {'success': False, 'error': f'获取令牌失败: {sanitize_error_details(error_msg)}'}
 
-    tokens = response.json()
+    try:
+        tokens = response.json()
+    except Exception:
+        return {'success': False, 'error': '获取令牌失败: 响应不是有效 JSON'}
     refresh_token = str(tokens.get('refresh_token') or '').strip()
     if not refresh_token:
         return {'success': False, 'error': '未能获取 Refresh Token'}
+    session.pop('oauth_manual_state', None)
 
     return {
         'success': True,
@@ -82,7 +110,7 @@ def exchange_oauth_code_for_tokens(redirected_url: str) -> Dict[str, Any]:
 
 def update_account_authorization_for_reauth(account_id: int, client_id: str, refresh_token: str,
                                             db_conn=None, refresh_token_expires_in: Any = None) -> bool:
-    """只更新已有 Outlook 账号的授权字段，并清理旧刷新失败状态。"""
+    """只更新已有 Outlook 账号的授权字段，并清理旧刷新失败状态与旧渠道缓存。"""
     token_value = str(refresh_token or '').strip()
     client_id_value = str(client_id or '').strip()
     if not token_value or not client_id_value:
@@ -97,11 +125,14 @@ def update_account_authorization_for_reauth(account_id: int, client_id: str, ref
             default_lifetime_days=get_refresh_token_default_lifetime_days(db),
             now=now,
         )
+        register_graph_token_scope_preference(client_id_value, token_value, '')
         db.execute(
             '''
             UPDATE accounts
             SET client_id = ?,
                 refresh_token = ?,
+                authorization_type = 'graph',
+                graph_token_scope = '',
                 refresh_token_updated_at = ?,
                 refresh_token_expires_at = ?,
                 last_refresh_status = 'never',
@@ -136,6 +167,8 @@ def api_get_oauth_auth_url():
     """生成 OAuth 授权 URL"""
     import urllib.parse
 
+    oauth_state = secrets.token_urlsafe(16)
+    session['oauth_manual_state'] = oauth_state
     base_auth_url = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
     params = {
         "client_id": OAUTH_CLIENT_ID,
@@ -143,7 +176,7 @@ def api_get_oauth_auth_url():
         "redirect_uri": OAUTH_REDIRECT_URI,
         "response_mode": "query",
         "scope": " ".join(OAUTH_SCOPES),
-        "state": "12345"
+        "state": oauth_state,
     }
     auth_url = f"{base_auth_url}?{urllib.parse.urlencode(params)}"
 
@@ -151,7 +184,8 @@ def api_get_oauth_auth_url():
         'success': True,
         'auth_url': auth_url,
         'client_id': OAUTH_CLIENT_ID,
-        'redirect_uri': OAUTH_REDIRECT_URI
+        'redirect_uri': OAUTH_REDIRECT_URI,
+        'state': oauth_state,
     })
 
 
@@ -159,7 +193,9 @@ def api_get_oauth_auth_url():
 @login_required
 def api_exchange_oauth_token():
     """使用授权码换取 Refresh Token"""
-    data = request.get_json(silent=True) or {}
+    data = get_request_json_dict()
+    if data is None:
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     token_result = exchange_oauth_code_for_tokens(data.get('redirected_url', ''))
     return jsonify(token_result)
 
@@ -203,8 +239,26 @@ def api_reauthorize_account(account_id):
             )
         }), 400
 
-    data = request.get_json(silent=True) or {}
-    token_result = exchange_oauth_code_for_tokens(data.get('redirected_url', ''))
+    data = get_request_json_dict()
+    if data is None:
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
+    proxy_config = get_account_resolved_proxy_config(dict(account), db=db)
+    reauth_proxy = str(proxy_config.get('proxy_url') or '').strip()
+    reauth_fallbacks = [
+        item for item in (
+            str(proxy_config.get('fallback_proxy_url_1') or '').strip(),
+            str(proxy_config.get('fallback_proxy_url_2') or '').strip(),
+        )
+        if item
+    ]
+    if reauth_proxy or reauth_fallbacks:
+        token_result = exchange_oauth_code_for_tokens(
+            data.get('redirected_url', ''),
+            proxy_url=reauth_proxy,
+            fallback_proxy_urls=reauth_fallbacks,
+        )
+    else:
+        token_result = exchange_oauth_code_for_tokens(data.get('redirected_url', ''))
     if not token_result.get('success'):
         return jsonify({
             'success': False,
@@ -308,11 +362,16 @@ def get_current_webdav_backup_setting_value(key: str) -> str:
 
 
 def has_webdav_backup_setting_changes(data) -> bool:
+    if bool(data.get('webdav_backup_clear_password')):
+        if get_current_webdav_backup_setting_value('webdav_backup_password'):
+            return True
     for key in WEBDAV_BACKUP_SETTING_KEYS:
         if key not in data:
             continue
         incoming_value = normalize_webdav_backup_setting_value(key, data.get(key))
         current_value = normalize_webdav_backup_setting_value(key, get_current_webdav_backup_setting_value(key))
+        if key == 'webdav_backup_password' and incoming_value == '' and not bool(data.get('webdav_backup_clear_password')):
+            continue
         if incoming_value != current_value:
             return True
     return False
@@ -550,7 +609,9 @@ def api_validate_cron():
     except ImportError:
         return jsonify({'success': False, 'error': 'croniter 库未安装，请运行: pip install croniter'})
 
-    data = request.json or {}
+    data = get_request_json_dict()
+    if data is None:
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     cron_expr = data.get('cron_expression', '').strip()
     requested_timezone = str(data.get('time_zone', '')).strip()
     expected_fields = data.get('expected_fields')
@@ -597,13 +658,11 @@ def api_validate_cron():
 def api_get_settings():
     """获取所有设置"""
     settings = get_all_settings()
-    # 隐藏密码的部分字符
-    if 'login_password' in settings:
-        pwd = settings['login_password']
-        if len(pwd) > 2:
-            settings['login_password_masked'] = pwd[0] + '*' * (len(pwd) - 2) + pwd[-1]
-        else:
-            settings['login_password_masked'] = '*' * len(pwd)
+    # 移除敏感凭据与会话版本，不向前端暴露密码哈希
+    pwd = settings.pop('login_password', '')
+    settings.pop('login_session_version', None)
+    if pwd:
+        settings['login_password_masked'] = '********'
     # 返回解密后的对外 API Key
     settings['external_api_key'] = get_external_api_key()
     # 返回对外 API Key 权限级别（未配置时默认 readonly）
@@ -632,6 +691,7 @@ def api_get_settings():
     settings['refresh_token_include_missing_anchor'] = get_setting(
         'refresh_token_include_missing_anchor', 'true'
     )
+    settings['refresh_parallel_workers'] = str(normalize_refresh_parallel_workers())
     settings['show_account_created_at'] = get_setting('show_account_created_at', 'true')
     settings['show_account_sort_order'] = get_setting('show_account_sort_order', 'false')
     settings['show_group_id'] = get_setting('show_group_id', 'true')
@@ -678,7 +738,9 @@ def api_get_settings():
     settings['webdav_backup_enabled'] = get_setting('webdav_backup_enabled', 'false')
     settings['webdav_backup_url'] = get_setting('webdav_backup_url', '')
     settings['webdav_backup_username'] = get_setting('webdav_backup_username', '')
-    settings['webdav_backup_password'] = get_setting_decrypted('webdav_backup_password', '')
+    settings.pop('webdav_backup_password', None)
+    webdav_backup_password_plain = get_setting_decrypted('webdav_backup_password', '')
+    settings['webdav_backup_password_configured'] = bool(webdav_backup_password_plain)
     settings['webdav_backup_cron'] = get_setting('webdav_backup_cron', '0 3 * * *')
     settings['webdav_backup_last_run_at'] = get_setting('webdav_backup_last_run_at', '')
     settings['webdav_backup_last_status'] = get_setting('webdav_backup_last_status', '')
@@ -698,18 +760,52 @@ def api_get_settings():
     return jsonify({'success': True, 'settings': settings})
 
 
+def _setting_text(value: Any, label: str, errors: List[str]) -> Optional[str]:
+    if value is None:
+        return ''
+    if isinstance(value, (dict, list, tuple, set)):
+        errors.append(f'{label}必须为文本')
+        return None
+    return str(value).strip()
+
+
+def _setting_int(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError('boolean is not valid int')
+    return int(value)
+
+
 @app.route('/api/settings', methods=['PUT'])
 @login_required
 def api_update_settings():
-    """更新设置"""
-    data = dict(request.json or {})
-    updated = []
-    errors = []
-    requested_legacy_enabled = str(data.get('enable_scheduled_refresh', '')).lower()
-    enforce_legacy_refresh_retirement()
+    """更新设置（先全量校验，再单事务原子写入并重载调度器）"""
+    data = get_request_json_dict()
+    if data is None:
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
+    data = dict(data)
+    updated: List[str] = []
+    errors: List[str] = []
+    staged_settings: List[tuple[str, str]] = []
+    pending_retention_cache_value: Optional[str] = None
+    pending_skin_id: Optional[str] = None
+    pending_new_session_version: Optional[str] = None
+
+    def stage_plain(key: str, value: str) -> None:
+        staged_settings.append((key, str(value)))
+
+    def stage_encrypted(key: str, value: str) -> None:
+        normalized = value.strip() if isinstance(value, str) else str(value or '')
+        staged_settings.append((key, encrypt_data(normalized) if normalized else ''))
+
+    requested_legacy_enabled = str(data.get('enable_scheduled_refresh', '')).strip().lower()
     stored_refresh_mode = str(get_setting('refresh_strategy_mode', '') or '').strip().lower()
-    retire_legacy_after_save = False
-    if requested_legacy_enabled == 'true' and not is_legacy_refresh_strategy_available():
+    already_retired = (
+        get_setting(REFRESH_LEGACY_RETIRED_SETTING, 'false').lower() == 'true'
+        or stored_refresh_mode in ('expiry', 'disabled')
+        or get_setting('enable_scheduled_refresh', 'true').lower() != 'true'
+    )
+    retire_legacy_after_save = already_retired
+    if requested_legacy_enabled == 'true' and already_retired:
         return jsonify({'success': False, 'error': '旧刷新策略已关闭，不能重新启用'}), 400
     if stored_refresh_mode in ('expiry', 'disabled'):
         data['enable_scheduled_refresh'] = 'false'
@@ -722,8 +818,10 @@ def api_update_settings():
         'feishu_webhook_url': 'webhook_url',
         'feishu_sign_secret': 'sign_secret',
         'feishu_clear_sign_secret': 'clear_sign_secret',
+        'feishu_clear_webhook': 'clear_webhook',
     }
     feishu_draft = {field: data[key] for key, field in feishu_fields.items() if key in data}
+    feishu_config: Dict[str, str] = {}
     if feishu_draft or 'forward_channels' in data:
         channels = (
             normalize_forward_channel_settings(data['forward_channels'])
@@ -738,7 +836,7 @@ def api_update_settings():
 
     webdav_backup_changed = has_webdav_backup_setting_changes(data)
     if webdav_backup_changed:
-        confirm_password = str(data.get('webdav_backup_verify_password', ''))
+        confirm_password = str(data.get('webdav_backup_verify_password') or '')
         if not confirm_password:
             return jsonify({'success': False, 'error': '修改 WebDAV 备份设置需要验证登录密码'})
         if not verify_login_password(confirm_password):
@@ -768,100 +866,98 @@ def api_update_settings():
 
     # 更新登录密码：必须验证当前密码；成功后轮换会话版本，使其他已登录会话失效
     if 'login_password' in data:
-        new_password = str(data.get('login_password') or '').strip()
+        new_password = _setting_text(data.get('login_password'), '登录密码', errors)
         if new_password:
-            if len(new_password) < 8:
-                return jsonify({'success': False, 'error': '密码长度至少为 8 位'})
+            password_error = validate_login_password_input(new_password)
+            if password_error:
+                return jsonify({'success': False, 'error': password_error})
             current_password = str(data.get('current_login_password') or '')
             if not current_password:
                 return jsonify({'success': False, 'error': '修改登录密码需要验证当前密码'})
             if not verify_login_password(current_password):
                 return jsonify({'success': False, 'error': '当前登录密码错误'})
             hashed_password = hash_password(new_password)
-            if not set_setting('login_password', hashed_password):
-                return jsonify({'success': False, 'error': '更新登录密码失败'})
-            new_session_version = rotate_login_session_version()
-            # 当前改密会话继续有效，其余旧会话在下次请求时失效
-            session['logged_in'] = True
-            session.permanent = True
-            bind_login_session_version(new_session_version)
+            stage_plain('login_password', hashed_password)
+            pending_new_session_version = secrets.token_hex(16)
+            stage_plain(LOGIN_SESSION_VERSION_SETTING_KEY, pending_new_session_version)
             updated.append('登录密码')
 
-    # 更新 GPTMail API Key
+    # 更新 GPTMail API Key（允许留空清空）
     if 'gptmail_api_key' in data:
-        new_api_key = data['gptmail_api_key'].strip()
-        if new_api_key:
-            if set_setting('gptmail_api_key', new_api_key):
-                updated.append('GPTMail API Key')
-            else:
-                errors.append('更新 GPTMail API Key 失败')
+        new_api_key = _setting_text(data['gptmail_api_key'], 'GPTMail API Key', errors)
+        if new_api_key is not None:
+            stage_plain('gptmail_api_key', new_api_key)
+            updated.append('GPTMail API Key' if new_api_key else 'GPTMail API Key（已清空）')
 
     # 更新刷新周期
     if 'refresh_interval_days' in data:
         try:
-            days = int(data['refresh_interval_days'])
+            days = _setting_int(data['refresh_interval_days'])
             if days < 1 or days > 90:
                 errors.append('刷新周期必须在 1-90 天之间')
-            elif set_setting('refresh_interval_days', str(days)):
-                updated.append('刷新周期')
             else:
-                errors.append('更新刷新周期失败')
-        except ValueError:
+                stage_plain('refresh_interval_days', str(days))
+                updated.append('刷新周期')
+        except (TypeError, ValueError):
             errors.append('刷新周期必须是数字')
 
-    for setting_key, label, default_value in (
+    for setting_key, label, _default_value in (
         ('refresh_token_expires_within_days', 'RT 提前刷新天数', 7),
         ('refresh_token_default_lifetime_days', 'RT 默认寿命', 90),
     ):
         if setting_key not in data:
             continue
         try:
-            days = int(data[setting_key])
+            days = _setting_int(data[setting_key])
         except (TypeError, ValueError):
             errors.append(f'{label}必须是数字')
             continue
         if days < 1 or days > 3650:
             errors.append(f'{label}必须在 1-3650 天之间')
-        elif set_setting(setting_key, str(days)):
-            updated.append(label)
         else:
-            errors.append(f'更新{label}失败')
+            stage_plain(setting_key, str(days))
+            updated.append(label)
 
     if 'refresh_token_include_missing_anchor' in data:
-        include_missing = str(data['refresh_token_include_missing_anchor']).lower()
+        include_missing = str(data['refresh_token_include_missing_anchor']).strip().lower()
         if include_missing in ('true', 'false'):
-            if set_setting('refresh_token_include_missing_anchor', include_missing):
-                updated.append('未知 RT 到期账号纳入策略')
-            else:
-                errors.append('更新未知 RT 到期账号纳入策略失败')
+            stage_plain('refresh_token_include_missing_anchor', include_missing)
+            updated.append('未知 RT 到期账号纳入策略')
         else:
             errors.append('未知 RT 到期账号纳入策略必须是 true 或 false')
 
     # 更新刷新间隔
     if 'refresh_delay_seconds' in data:
         try:
-            seconds = int(data['refresh_delay_seconds'])
+            seconds = _setting_int(data['refresh_delay_seconds'])
             if seconds < 0 or seconds > 60:
                 errors.append('刷新间隔必须在 0-60 秒之间')
-            elif set_setting('refresh_delay_seconds', str(seconds)):
-                updated.append('刷新间隔')
             else:
-                errors.append('更新刷新间隔失败')
-        except ValueError:
+                stage_plain('refresh_delay_seconds', str(seconds))
+                updated.append('刷新间隔')
+        except (TypeError, ValueError):
             errors.append('刷新间隔必须是数字')
+
+    # 更新刷新并发线程数
+    if 'refresh_parallel_workers' in data:
+        try:
+            workers = parse_refresh_parallel_workers_input(data['refresh_parallel_workers'])
+        except ValueError as exc:
+            errors.append(str(exc))
+        else:
+            stage_plain('refresh_parallel_workers', str(workers))
+            updated.append('刷新并发数')
 
     # 更新 Cron 表达式
     if 'refresh_cron' in data:
-        cron_expr = data['refresh_cron'].strip()
+        cron_expr = _setting_text(data['refresh_cron'], 'Cron 表达式', errors)
         if cron_expr:
             try:
                 from croniter import croniter
                 from datetime import datetime
-                croniter(cron_expr, datetime.now())
-                if set_setting('refresh_cron', cron_expr):
-                    updated.append('Cron 表达式')
-                else:
-                    errors.append('更新 Cron 表达式失败')
+                croniter(cron_expr, datetime.now(get_app_timezone_info()))
+                stage_plain('refresh_cron', cron_expr)
+                updated.append('Cron 表达式')
             except ImportError:
                 errors.append('croniter 库未安装')
             except Exception as e:
@@ -869,34 +965,30 @@ def api_update_settings():
 
     # 更新刷新策略
     if 'use_cron_schedule' in data:
-        use_cron = str(data['use_cron_schedule']).lower()
+        use_cron = str(data['use_cron_schedule']).strip().lower()
         if use_cron in ('true', 'false'):
-            if set_setting('use_cron_schedule', use_cron):
-                updated.append('刷新策略')
-            else:
-                errors.append('更新刷新策略失败')
+            stage_plain('use_cron_schedule', use_cron)
+            updated.append('刷新策略')
         else:
             errors.append('刷新策略必须是 true 或 false')
 
     # 更新定时刷新开关
     if 'enable_scheduled_refresh' in data:
-        enable = str(data['enable_scheduled_refresh']).lower()
+        enable = str(data['enable_scheduled_refresh']).strip().lower()
         if enable in ('true', 'false'):
-            if set_setting('enable_scheduled_refresh', enable):
-                updated.append('定时刷新开关')
-            else:
-                errors.append('更新定时刷新开关失败')
+            stage_plain('enable_scheduled_refresh', enable)
+            updated.append('定时刷新开关')
         else:
             errors.append('定时刷新开关必须是 true 或 false')
 
     if 'app_timezone' in data:
-        app_timezone = str(data['app_timezone']).strip()
-        if not is_valid_app_timezone_name(app_timezone):
-            errors.append('Invalid time zone')
-        elif set_setting('app_timezone', app_timezone):
-            updated.append('Time zone')
-        else:
-            errors.append('Failed to save time zone')
+        app_timezone = _setting_text(data['app_timezone'], '时区', errors)
+        if app_timezone is not None:
+            if not is_valid_app_timezone_name(app_timezone):
+                errors.append('Invalid time zone')
+            else:
+                stage_plain('app_timezone', app_timezone)
+                updated.append('Time zone')
 
     if 'email_share_public_base_url' in data:
         public_base_url, error = normalize_email_share_public_base_url(
@@ -904,216 +996,181 @@ def api_update_settings():
         )
         if error:
             errors.append(error)
-        elif set_setting('email_share_public_base_url', public_base_url):
+        else:
+            stage_plain('email_share_public_base_url', public_base_url)
             updated.append('分享链接公网地址')
-        else:
-            errors.append('保存分享链接公网地址失败')
 
-    if 'show_account_created_at' in data:
-        show_created_at = str(data['show_account_created_at']).lower()
-        if show_created_at in ('true', 'false'):
-            if set_setting('show_account_created_at', show_created_at):
-                updated.append('创建时间展示')
+    for bool_key, bool_label in (
+        ('show_account_created_at', '创建时间展示'),
+        ('show_account_sort_order', '排序值展示'),
+        ('show_group_id', '组ID展示'),
+        ('show_project_management', '项目管理入口展示'),
+    ):
+        if bool_key in data:
+            val = str(data[bool_key]).strip().lower()
+            if val in ('true', 'false'):
+                stage_plain(bool_key, val)
+                updated.append(bool_label)
             else:
-                errors.append('更新创建时间展示失败')
-        else:
-            errors.append('创建时间展示必须是 true 或 false')
-
-    if 'show_account_sort_order' in data:
-        show_sort_order = str(data['show_account_sort_order']).lower()
-        if show_sort_order in ('true', 'false'):
-            if set_setting('show_account_sort_order', show_sort_order):
-                updated.append('排序值展示')
-            else:
-                errors.append('更新排序值展示失败')
-        else:
-            errors.append('排序值展示必须是 true 或 false')
-
-    if 'show_group_id' in data:
-        show_group_id = str(data['show_group_id']).lower()
-        if show_group_id in ('true', 'false'):
-            if set_setting('show_group_id', show_group_id):
-                updated.append('组ID展示')
-            else:
-                errors.append('更新组ID展示失败')
-        else:
-            errors.append('组ID展示必须是 true 或 false')
-
-    if 'show_project_management' in data:
-        show_project_management = str(data['show_project_management']).lower()
-        if show_project_management in ('true', 'false'):
-            if set_setting('show_project_management', show_project_management):
-                updated.append('项目管理入口展示')
-            else:
-                errors.append('更新项目管理入口展示失败')
-        else:
-            errors.append('项目管理入口展示必须是 true 或 false')
+                errors.append(f'{bool_label}必须是 true 或 false')
 
     if 'normal_mail_local_retention_enabled' in data:
         retention_enabled = str(data['normal_mail_local_retention_enabled']).strip().lower()
         if retention_enabled in ('true', 'false'):
             normalized_retention_enabled = normalize_bool_setting_value(retention_enabled)
-            if set_setting(
-                'normal_mail_local_retention_enabled',
-                normalized_retention_enabled,
-            ):
-                set_normal_mail_local_retention_enabled_cache(normalized_retention_enabled)
-                updated.append('普通邮箱本地保留开关')
-            else:
-                errors.append('更新普通邮箱本地保留开关失败')
+            stage_plain('normal_mail_local_retention_enabled', normalized_retention_enabled)
+            pending_retention_cache_value = normalized_retention_enabled
+            updated.append('普通邮箱本地保留开关')
         else:
             errors.append('普通邮箱本地保留开关必须是 true 或 false')
 
     if 'active_skin_id' in data:
-        success, error, _skin = set_active_skin(data.get('active_skin_id'))
-        if success:
-            updated.append('当前皮肤')
+        candidate_skin_id = normalize_skin_id(data.get('active_skin_id'))
+        if not candidate_skin_id:
+            errors.append('皮肤 ID 无效')
         else:
-            errors.append(error or '保存当前皮肤失败')
+            skin_record = get_skin_record_by_id(candidate_skin_id)
+            if not skin_record:
+                errors.append('皮肤不存在')
+            elif skin_record.get('status') != 'ok':
+                errors.append(skin_record.get('last_error') or '皮肤不可用')
+            else:
+                stage_plain('active_skin_id', candidate_skin_id)
+                pending_skin_id = candidate_skin_id
+                updated.append('当前皮肤')
 
     # 更新对外 API Key
     if 'external_api_key' in data:
-        new_ext_key = data['external_api_key'].strip()
-        if new_ext_key:
-            if set_setting('external_api_key', new_ext_key):
-                updated.append('对外 API Key')
-            else:
-                errors.append('更新对外 API Key 失败')
-        else:
-            if set_setting('external_api_key', ''):
-                updated.append('对外 API Key（已清空）')
+        new_ext_key = _setting_text(data['external_api_key'], '对外 API Key', errors)
+        if new_ext_key is not None:
+            stage_plain('external_api_key', new_ext_key)
+            updated.append('对外 API Key' if new_ext_key else '对外 API Key（已清空）')
 
     # 更新对外 API Key 权限
     if 'external_api_key_permission' in data:
         new_permission = str(data.get('external_api_key_permission') or '').strip().lower()
         if new_permission not in EXTERNAL_API_KEY_PERMISSIONS:
             return jsonify({'success': False, 'error': '对外 API Key 权限必须是 readonly 或 readwrite'}), 400
-        if set_setting('external_api_key_permission', new_permission):
-            updated.append('对外 API Key 权限')
-        else:
-            errors.append('更新对外 API Key 权限失败')
+        stage_plain('external_api_key_permission', new_permission)
+        updated.append('对外 API Key 权限')
 
     # 更新 DuckMail 设置
     if 'duckmail_base_url' in data:
-        new_url = data['duckmail_base_url'].strip()
-        if set_setting('duckmail_base_url', new_url):
+        new_url = _setting_text(data['duckmail_base_url'], 'DuckMail API 地址', errors)
+        if new_url is not None:
+            stage_plain('duckmail_base_url', new_url)
             updated.append('DuckMail API 地址')
-        else:
-            errors.append('更新 DuckMail API 地址失败')
 
     if 'duckmail_api_key' in data:
-        new_dk_key = data['duckmail_api_key'].strip()
-        if set_setting('duckmail_api_key', new_dk_key):
+        new_dk_key = _setting_text(data['duckmail_api_key'], 'DuckMail API Key', errors)
+        if new_dk_key is not None:
+            stage_plain('duckmail_api_key', new_dk_key)
             updated.append('DuckMail API Key')
-        else:
-            errors.append('更新 DuckMail API Key 失败')
 
     if 'cloudflare_worker_domain' in data:
-        new_domain = data['cloudflare_worker_domain'].strip()
-        if set_setting('cloudflare_worker_domain', new_domain):
-            updated.append('Cloudflare Worker 域名')
-        else:
-            errors.append('更新 Cloudflare Worker 域名失败')
+        new_domain = _setting_text(data['cloudflare_worker_domain'], 'Cloudflare Worker 域名', errors)
+        if new_domain is not None:
+            if new_domain:
+                normalized_cf_domain, cf_domain_error = normalize_cloudflare_worker_domain(new_domain)
+                if cf_domain_error:
+                    errors.append(cf_domain_error)
+                else:
+                    stage_plain('cloudflare_worker_domain', normalized_cf_domain)
+                    updated.append('Cloudflare Worker 域名')
+            else:
+                stage_plain('cloudflare_worker_domain', '')
+                updated.append('Cloudflare Worker 域名')
 
     if 'cloudflare_email_domains' in data:
-        new_domains = data['cloudflare_email_domains'].strip()
-        if set_setting('cloudflare_email_domains', new_domains):
+        new_domains = _setting_text(data['cloudflare_email_domains'], 'Cloudflare 邮箱域名', errors)
+        if new_domains is not None:
+            stage_plain('cloudflare_email_domains', new_domains)
             updated.append('Cloudflare 邮箱域名')
-        else:
-            errors.append('更新 Cloudflare 邮箱域名失败')
 
     if 'cloudflare_admin_password' in data:
-        new_password = data['cloudflare_admin_password'].strip()
-        if set_setting('cloudflare_admin_password', new_password):
+        new_password = _setting_text(data['cloudflare_admin_password'], 'Cloudflare 管理密码', errors)
+        if new_password is not None:
+            stage_plain('cloudflare_admin_password', new_password)
             updated.append('Cloudflare 管理密码')
-        else:
-            errors.append('更新 Cloudflare 管理密码失败')
 
     if 'cloudflare_ai_username_enabled' in data:
         enabled = normalize_bool_setting_value(data['cloudflare_ai_username_enabled'])
-        if set_setting('cloudflare_ai_username_enabled', enabled):
-            updated.append('Cloudflare AI 用户名开关')
-        else:
-            errors.append('保存 Cloudflare AI 用户名开关失败')
+        stage_plain('cloudflare_ai_username_enabled', enabled)
+        updated.append('Cloudflare AI 用户名开关')
 
     if 'cloudflare_ai_username_api_url' in data:
-        if set_setting('cloudflare_ai_username_api_url', str(data['cloudflare_ai_username_api_url']).strip()):
-            updated.append('Cloudflare AI API 地址')
-        else:
-            errors.append('保存 Cloudflare AI API 地址失败')
+        ai_url_text = _setting_text(data['cloudflare_ai_username_api_url'], 'Cloudflare AI API 地址', errors)
+        if ai_url_text is not None:
+            if ai_url_text:
+                ai_url_err = validate_cloudflare_ai_api_url(ai_url_text)
+                if ai_url_err:
+                    errors.append(ai_url_err)
+                else:
+                    stage_plain('cloudflare_ai_username_api_url', ai_url_text)
+                    updated.append('Cloudflare AI API 地址')
+            else:
+                stage_plain('cloudflare_ai_username_api_url', '')
+                updated.append('Cloudflare AI API 地址')
 
     if 'cloudflare_ai_username_model' in data:
-        if set_setting('cloudflare_ai_username_model', str(data['cloudflare_ai_username_model']).strip()):
+        ai_model_text = _setting_text(data['cloudflare_ai_username_model'], 'Cloudflare AI 模型', errors)
+        if ai_model_text is not None:
+            stage_plain('cloudflare_ai_username_model', ai_model_text)
             updated.append('Cloudflare AI 模型')
-        else:
-            errors.append('保存 Cloudflare AI 模型失败')
 
     if 'cloudflare_ai_username_prompt' in data:
-        prompt = str(data['cloudflare_ai_username_prompt'] or '').strip() or CLOUDFLARE_AI_USERNAME_DEFAULT_PROMPT
-        if set_setting('cloudflare_ai_username_prompt', prompt):
+        prompt_text = _setting_text(data['cloudflare_ai_username_prompt'], 'Cloudflare AI 提示词', errors)
+        if prompt_text is not None:
+            stage_plain('cloudflare_ai_username_prompt', prompt_text or CLOUDFLARE_AI_USERNAME_DEFAULT_PROMPT)
             updated.append('Cloudflare AI 提示词')
-        else:
-            errors.append('保存 Cloudflare AI 提示词失败')
 
     if data.get('cloudflare_ai_username_clear_api_key'):
-        if set_setting_encrypted('cloudflare_ai_username_api_key', ''):
-            updated.append('Cloudflare AI API Key（已清空）')
-        else:
-            errors.append('清空 Cloudflare AI API Key 失败')
+        stage_encrypted('cloudflare_ai_username_api_key', '')
+        updated.append('Cloudflare AI API Key（已清空）')
     elif 'cloudflare_ai_username_api_key' in data:
-        ai_api_key = str(data['cloudflare_ai_username_api_key'] or '').strip()
+        ai_api_key = _setting_text(data['cloudflare_ai_username_api_key'], 'Cloudflare AI API Key', errors)
         if ai_api_key:
-            if set_setting_encrypted('cloudflare_ai_username_api_key', ai_api_key):
-                updated.append('Cloudflare AI API Key')
-            else:
-                errors.append('保存 Cloudflare AI API Key 失败')
+            stage_encrypted('cloudflare_ai_username_api_key', ai_api_key)
+            updated.append('Cloudflare AI API Key')
 
     forward_execution_mode_for_delay = normalize_forward_execution_mode()
     forward_account_delay_updated = False
 
     if 'forward_check_interval_minutes' in data:
         try:
-            minutes = int(data['forward_check_interval_minutes'])
+            minutes = _setting_int(data['forward_check_interval_minutes'])
             if minutes < 1 or minutes > 60:
                 errors.append('转发检查间隔必须在 1-60 分钟之间')
-            elif set_setting('forward_check_interval_minutes', str(minutes)):
+            else:
+                stage_plain('forward_check_interval_minutes', str(minutes))
                 updated.append('转发检查间隔')
                 if 'forward_check_interval_seconds' not in data:
-                    if not set_setting('forward_check_interval_seconds', str(minutes * 60)):
-                        errors.append('保存转发秒级轮询间隔失败')
-            else:
-                errors.append('保存转发检查间隔失败')
-        except ValueError:
+                    stage_plain('forward_check_interval_seconds', str(minutes * 60))
+        except (TypeError, ValueError):
             errors.append('转发检查间隔必须是数字')
 
     if 'forward_check_interval_seconds' in data:
         try:
             seconds = parse_forward_check_interval_seconds_input(data['forward_check_interval_seconds'])
-            if set_setting('forward_check_interval_seconds', str(seconds)):
-                updated.append('转发秒级轮询间隔')
-            else:
-                errors.append('保存转发秒级轮询间隔失败')
+            stage_plain('forward_check_interval_seconds', str(seconds))
+            updated.append('转发秒级轮询间隔')
         except ValueError as exc:
             errors.append(str(exc))
 
     if 'forward_execution_mode' in data:
         try:
             execution_mode = parse_forward_execution_mode_input(data['forward_execution_mode'])
-            if set_setting('forward_execution_mode', execution_mode):
-                updated.append('转发执行模式')
-                forward_execution_mode_for_delay = execution_mode
-            else:
-                errors.append('保存转发执行模式失败')
+            stage_plain('forward_execution_mode', execution_mode)
+            updated.append('转发执行模式')
+            forward_execution_mode_for_delay = execution_mode
         except ValueError as exc:
             errors.append(str(exc))
 
     if 'forward_parallel_workers' in data:
         try:
             workers = parse_forward_parallel_workers_input(data['forward_parallel_workers'])
-            if set_setting('forward_parallel_workers', str(workers)):
-                updated.append('转发并行 worker 数')
-            else:
-                errors.append('保存转发并行 worker 数失败')
+            stage_plain('forward_parallel_workers', str(workers))
+            updated.append('转发并行 worker 数')
         except ValueError as exc:
             errors.append(str(exc))
 
@@ -1121,15 +1178,14 @@ def api_update_settings():
         try:
             seconds = (
                 0 if forward_execution_mode_for_delay == 'parallel'
-                else int(data['forward_account_delay_seconds'])
+                else _setting_int(data['forward_account_delay_seconds'])
             )
             if seconds < 0 or seconds > 60:
                 errors.append('账号间拉取间隔必须在 0-60 秒之间')
-            elif set_setting('forward_account_delay_seconds', str(seconds)):
+            else:
+                stage_plain('forward_account_delay_seconds', str(seconds))
                 updated.append('账号间拉取间隔')
                 forward_account_delay_updated = True
-            else:
-                errors.append('保存账号间拉取间隔失败')
         except (TypeError, ValueError):
             errors.append('账号间拉取间隔必须是数字')
 
@@ -1138,38 +1194,32 @@ def api_update_settings():
         and forward_execution_mode_for_delay == 'parallel'
         and not forward_account_delay_updated
     ):
-        if set_setting('forward_account_delay_seconds', '0'):
-            updated.append('账号间拉取间隔')
-        else:
-            errors.append('保存账号间拉取间隔失败')
+        stage_plain('forward_account_delay_seconds', '0')
+        updated.append('账号间拉取间隔')
 
     if 'forward_email_window_minutes' in data:
         try:
-            minutes = int(data['forward_email_window_minutes'])
+            minutes = _setting_int(data['forward_email_window_minutes'])
             if minutes < 0 or minutes > 10080:
                 errors.append('转发邮件时间范围必须在 0-10080 分钟之间')
-            elif set_setting('forward_email_window_minutes', str(minutes)):
-                updated.append('转发邮件时间范围')
             else:
-                errors.append('保存转发邮件时间范围失败')
-        except ValueError:
+                stage_plain('forward_email_window_minutes', str(minutes))
+                updated.append('转发邮件时间范围')
+        except (TypeError, ValueError):
             errors.append('转发邮件时间范围必须是数字')
 
     if 'forward_keywords' in data:
         if not isinstance(data['forward_keywords'], str):
             errors.append('转发关键词必须为文本，每行一个关键词')
-        elif set_setting('forward_keywords', '\n'.join(normalize_forward_keywords(data['forward_keywords']))):
-            updated.append('转发关键词筛选')
         else:
-            errors.append('保存转发关键词筛选失败')
+            stage_plain('forward_keywords', '\n'.join(normalize_forward_keywords(data['forward_keywords'])))
+            updated.append('转发关键词筛选')
 
     if 'forward_include_junkemail' in data:
-        include_junk = str(data['forward_include_junkemail']).lower()
+        include_junk = str(data['forward_include_junkemail']).strip().lower()
         if include_junk in ('true', 'false'):
-            if set_setting('forward_include_junkemail', include_junk):
-                updated.append('转发垃圾箱邮件')
-            else:
-                errors.append('保存转发垃圾箱邮件失败')
+            stage_plain('forward_include_junkemail', include_junk)
+            updated.append('转发垃圾箱邮件')
         else:
             errors.append('转发垃圾箱邮件必须是 true 或 false')
 
@@ -1179,177 +1229,163 @@ def api_update_settings():
             errors.append(
                 f'邮件获取超时必须在 {MAIL_FETCH_TIMEOUT_MIN_SECONDS}-{MAIL_FETCH_TIMEOUT_MAX_SECONDS} 秒之间'
             )
-        elif set_setting(MAIL_FETCH_TIMEOUT_SETTING_KEY, str(mail_fetch_timeout_seconds)):
-            updated.append('邮件获取超时')
         else:
-            errors.append('保存邮件获取超时失败')
+            stage_plain(MAIL_FETCH_TIMEOUT_SETTING_KEY, str(mail_fetch_timeout_seconds))
+            updated.append('邮件获取超时')
 
     if 'forward_channels' in data:
         forward_channels = normalize_forward_channel_settings(data['forward_channels'])
         stored_value = ','.join(forward_channels) if forward_channels else 'none'
-        if set_setting('forward_channels', stored_value):
-            updated.append('转发渠道')
-        else:
-            errors.append('保存转发渠道失败')
+        stage_plain('forward_channels', stored_value)
+        updated.append('转发渠道')
 
-    if 'email_forward_recipient' in data:
-        if set_setting('email_forward_recipient', data['email_forward_recipient'].strip()):
-            updated.append('邮件转发收件箱')
-        else:
-            errors.append('保存邮件转发收件箱失败')
-
-    if 'smtp_host' in data:
-        if set_setting('smtp_host', data['smtp_host'].strip()):
-            updated.append('SMTP 主机')
-        else:
-            errors.append('保存 SMTP 主机失败')
+    for plain_key, plain_label in (
+        ('email_forward_recipient', '邮件转发收件箱'),
+        ('smtp_host', 'SMTP 主机'),
+        ('smtp_username', 'SMTP 用户名'),
+        ('smtp_from_email', 'SMTP 发件人'),
+        ('telegram_chat_id', 'Telegram Chat ID'),
+        ('telegram_topic_id', 'Telegram Topic ID'),
+        ('telegram_proxy_url', 'Telegram 代理'),
+    ):
+        if plain_key in data:
+            val_text = _setting_text(data[plain_key], plain_label, errors)
+            if val_text is not None:
+                stage_plain(plain_key, val_text)
+                updated.append(plain_label)
 
     if 'smtp_port' in data:
         try:
-            smtp_port = int(data['smtp_port'])
+            smtp_port = _setting_int(data['smtp_port'])
             if smtp_port <= 0 or smtp_port > 65535:
                 errors.append('SMTP 端口无效')
-            elif set_setting('smtp_port', str(smtp_port)):
-                updated.append('SMTP 端口')
             else:
-                errors.append('保存 SMTP 端口失败')
-        except ValueError:
+                stage_plain('smtp_port', str(smtp_port))
+                updated.append('SMTP 端口')
+        except (TypeError, ValueError):
             errors.append('SMTP 端口必须是数字')
 
-    if 'smtp_username' in data:
-        if set_setting('smtp_username', data['smtp_username'].strip()):
-            updated.append('SMTP 用户名')
-        else:
-            errors.append('保存 SMTP 用户名失败')
-
-    if 'smtp_password' in data:
-        if set_setting_encrypted('smtp_password', data['smtp_password'].strip()):
-            updated.append('SMTP 密码')
-        else:
-            errors.append('保存 SMTP 密码失败')
-
-    if 'smtp_from_email' in data:
-        if set_setting('smtp_from_email', data['smtp_from_email'].strip()):
-            updated.append('SMTP 发件人')
-        else:
-            errors.append('保存 SMTP 发件人失败')
+    for enc_key, enc_label in (
+        ('smtp_password', 'SMTP 密码'),
+        ('telegram_bot_token', 'Telegram Bot Token'),
+        ('wecom_webhook_url', '企业微信 Webhook'),
+    ):
+        if enc_key in data:
+            val_text = _setting_text(data[enc_key], enc_label, errors)
+            if val_text is not None:
+                stage_encrypted(enc_key, val_text)
+                updated.append(enc_label)
 
     if 'smtp_provider' in data:
-        smtp_provider = normalize_smtp_forward_provider(data['smtp_provider'])
-        if str(data['smtp_provider']).strip().lower() not in SMTP_FORWARD_PROVIDERS:
-            errors.append('SMTP 邮箱类型无效')
-        elif set_setting('smtp_provider', smtp_provider):
-            updated.append('SMTP 邮箱类型')
-        else:
-            errors.append('保存 SMTP 邮箱类型失败')
+        raw_smtp_provider = _setting_text(data['smtp_provider'], 'SMTP 邮箱类型', errors)
+        if raw_smtp_provider is not None:
+            smtp_provider = normalize_smtp_forward_provider(raw_smtp_provider)
+            if raw_smtp_provider.lower() not in SMTP_FORWARD_PROVIDERS:
+                errors.append('SMTP 邮箱类型无效')
+            else:
+                stage_plain('smtp_provider', smtp_provider)
+                updated.append('SMTP 邮箱类型')
 
     if 'smtp_use_tls' in data:
-        if set_setting('smtp_use_tls', str(data['smtp_use_tls']).lower()):
-            updated.append('SMTP TLS')
-        else:
-            errors.append('保存 SMTP TLS 失败')
+        stage_plain('smtp_use_tls', normalize_bool_setting_value(data['smtp_use_tls']))
+        updated.append('SMTP TLS')
 
     if 'smtp_use_ssl' in data:
-        if set_setting('smtp_use_ssl', str(data['smtp_use_ssl']).lower()):
-            updated.append('SMTP SSL')
-        else:
-            errors.append('保存 SMTP SSL 失败')
-
-    if 'telegram_bot_token' in data:
-        if set_setting_encrypted('telegram_bot_token', data['telegram_bot_token'].strip()):
-            updated.append('Telegram Bot Token')
-        else:
-            errors.append('保存 Telegram Bot Token 失败')
-
-    if 'telegram_chat_id' in data:
-        if set_setting('telegram_chat_id', data['telegram_chat_id'].strip()):
-            updated.append('Telegram Chat ID')
-        else:
-            errors.append('保存 Telegram Chat ID 失败')
-
-    if 'telegram_topic_id' in data:
-        if set_setting('telegram_topic_id', data['telegram_topic_id'].strip()):
-            updated.append('Telegram Topic ID')
-        else:
-            errors.append('保存 Telegram Topic ID 失败')
-
-    if 'telegram_proxy_url' in data:
-        if set_setting('telegram_proxy_url', data['telegram_proxy_url'].strip()):
-            updated.append('Telegram 代理')
-        else:
-            errors.append('保存 Telegram 代理失败')
-
-    if 'wecom_webhook_url' in data:
-        if set_setting_encrypted('wecom_webhook_url', data['wecom_webhook_url'].strip()):
-            updated.append('企业微信 Webhook')
-        else:
-            errors.append('保存企业微信 Webhook 失败')
+        stage_plain('smtp_use_ssl', normalize_bool_setting_value(data['smtp_use_ssl']))
+        updated.append('SMTP SSL')
 
     if feishu_draft:
-        for key, field in feishu_fields.items():
-            if field == 'clear_sign_secret':
-                continue
-            if feishu_draft.get(field) or (field == 'sign_secret' and feishu_draft.get('clear_sign_secret')):
-                if not set_setting_encrypted(key, feishu_config[field]):
-                    errors.append('保存飞书配置失败')
+        if 'webhook_url' in feishu_draft or feishu_draft.get('clear_webhook'):
+            stage_encrypted('feishu_webhook_url', feishu_config.get('webhook_url', ''))
+        if feishu_draft.get('sign_secret') or feishu_draft.get('clear_sign_secret'):
+            stage_encrypted('feishu_sign_secret', feishu_config.get('sign_secret', ''))
         updated.append('飞书配置')
 
     if 'webdav_backup_enabled' in data:
         enabled = normalize_bool_setting_value(data['webdav_backup_enabled'])
-        if set_setting('webdav_backup_enabled', enabled):
-            updated.append('WebDAV 备份开关')
-        else:
-            errors.append('保存 WebDAV 备份开关失败')
+        stage_plain('webdav_backup_enabled', enabled)
+        updated.append('WebDAV 备份开关')
 
     if 'webdav_backup_url' in data:
-        if set_setting('webdav_backup_url', str(data['webdav_backup_url']).strip()):
+        webdav_url = _setting_text(data['webdav_backup_url'], 'WebDAV 目录 URL', errors)
+        if webdav_url is not None:
+            stage_plain('webdav_backup_url', webdav_url)
             updated.append('WebDAV 目录 URL')
-        else:
-            errors.append('保存 WebDAV 目录 URL 失败')
 
     if 'webdav_backup_username' in data:
-        if set_setting('webdav_backup_username', str(data['webdav_backup_username']).strip()):
+        webdav_user = _setting_text(data['webdav_backup_username'], 'WebDAV 用户名', errors)
+        if webdav_user is not None:
+            stage_plain('webdav_backup_username', webdav_user)
             updated.append('WebDAV 用户名')
-        else:
-            errors.append('保存 WebDAV 用户名失败')
 
-    if 'webdav_backup_password' in data:
-        if set_setting_encrypted('webdav_backup_password', str(data['webdav_backup_password']).strip()):
+    if data.get('webdav_backup_clear_password'):
+        stage_encrypted('webdav_backup_password', '')
+        updated.append('WebDAV 密码')
+    elif 'webdav_backup_password' in data:
+        incoming_webdav_password = _setting_text(data['webdav_backup_password'], 'WebDAV 密码', errors)
+        if incoming_webdav_password:
+            stage_encrypted('webdav_backup_password', incoming_webdav_password)
             updated.append('WebDAV 密码')
-        else:
-            errors.append('保存 WebDAV 密码失败')
 
     if 'webdav_backup_cron' in data:
-        cron_expr = str(data['webdav_backup_cron']).strip()
-        backup_timezone = normalize_app_timezone_name(str(data.get('app_timezone') or get_app_timezone()).strip(), get_app_timezone())
-        cron_error = validate_five_field_cron_expression_for_timezone(cron_expr, backup_timezone)
-        if cron_error:
-            errors.append(cron_error)
-        elif set_setting('webdav_backup_cron', cron_expr):
-            updated.append('WebDAV 备份 Cron')
-        else:
-            errors.append('保存 WebDAV 备份 Cron 失败')
+        cron_expr = _setting_text(data['webdav_backup_cron'], 'WebDAV 备份 Cron', errors)
+        if cron_expr is not None:
+            backup_timezone = normalize_app_timezone_name(str(data.get('app_timezone') or get_app_timezone()).strip(), get_app_timezone())
+            cron_error = validate_five_field_cron_expression_for_timezone(cron_expr, backup_timezone)
+            if cron_error:
+                errors.append(cron_error)
+            else:
+                stage_plain('webdav_backup_cron', cron_expr)
+                updated.append('WebDAV 备份 Cron')
 
     if errors:
         return jsonify({'success': False, 'error': '；'.join(errors)})
 
     if retire_legacy_after_save:
-        legacy_retirement_updates = [
-            ('enable_scheduled_refresh', 'false'),
-            (REFRESH_LEGACY_RETIRED_SETTING, 'true'),
-        ]
+        stage_plain('enable_scheduled_refresh', 'false')
+        stage_plain(REFRESH_LEGACY_RETIRED_SETTING, 'true')
         if stored_refresh_mode == 'legacy':
-            legacy_retirement_updates.append(('refresh_strategy_mode', 'disabled'))
-        for key, value in legacy_retirement_updates:
-            if not set_setting(key, value):
-                return jsonify({'success': False, 'error': '关闭旧刷新策略失败'}), 500
-        updated.append('旧刷新策略已关闭')
+            stage_plain('refresh_strategy_mode', 'disabled')
+        if not already_retired:
+            updated.append('旧刷新策略已关闭')
 
-    forwarding_keys = {'forward_channels', 'forward_keywords', 'feishu_clear_sign_secret'} | {
+    if not staged_settings and not updated:
+        return jsonify({'success': False, 'error': '没有需要更新的设置'})
+
+    db = get_db()
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        for key, value in staged_settings:
+            db.execute(
+                'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)',
+                (key, value),
+            )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        return jsonify({'success': False, 'error': f'保存设置失败：{str(exc)}'}), 500
+
+    if pending_retention_cache_value is not None:
+        set_normal_mail_local_retention_enabled_cache(pending_retention_cache_value)
+    if pending_skin_id:
+        clear_skin_error(pending_skin_id)
+    if pending_new_session_version:
+        session['logged_in'] = True
+        session.permanent = True
+        bind_login_session_version(pending_new_session_version)
+
+    forwarding_keys = {'forward_channels', 'forward_keywords', 'feishu_clear_sign_secret', 'feishu_clear_webhook'} | {
         key for mapping in forwarding_store.LEGACY_FIELDS.values() for key in mapping.values()
     }
     if forwarding_keys.intersection(data):
         sync_legacy_forwarding()
+
+    if (forwarding_keys | {
+        'forward_check_interval_seconds',
+        'forward_check_interval_minutes',
+        'app_timezone',
+    }).intersection(data):
+        reload_forwarding_job()
 
     if {
         'refresh_interval_days', 'refresh_cron', 'use_cron_schedule',
@@ -1357,10 +1393,15 @@ def api_update_settings():
     }.intersection(data):
         reload_token_refresh_job()
 
+    if {
+        'webdav_backup_enabled', 'webdav_backup_url', 'webdav_backup_username',
+        'webdav_backup_password', 'webdav_backup_clear_password', 'webdav_backup_cron', 'app_timezone',
+    }.intersection(data):
+        reload_webdav_backup_job()
+
     if updated:
         return jsonify({'success': True, 'message': f'已更新：{", ".join(updated)}'})
-    else:
-        return jsonify({'success': False, 'error': '没有需要更新的设置'})
+    return jsonify({'success': False, 'error': '没有需要更新的设置'})
 
 
 # ==================== 皮肤管理 API ====================
@@ -1464,7 +1505,7 @@ def api_external_get_emails():
     email_addr = get_query_arg_preserve_plus('email', '').strip()
     folder = request.args.get('folder', 'inbox').strip().lower()
     skip = parse_non_negative_int(request.args.get('skip', 0), 0)
-    top = parse_non_negative_int(request.args.get('top', 20), 20, 50)
+    top = min(parse_non_negative_int(request.args.get('top', 20), 20), 50)
 
     if not email_addr:
         return jsonify({'success': False, 'error': '缺少 email 参数'}), 400
@@ -1503,7 +1544,7 @@ def api_external_get_emails():
             'success': True,
             'emails': formatted,
             'method': 'Graph API',
-            'has_more': len(formatted) >= top
+            'has_more': bool(top > 0 and len(formatted) >= top)
         })
     else:
         graph_error = graph_result.get('error')
@@ -1548,7 +1589,7 @@ def api_external_get_emails():
 
 @app.route('/api/external/outlook/upload', methods=['POST'])
 @csrf_exempt
-@api_key_required
+@api_key_write_required
 def api_external_upload_outlook():
     """对外 API：上传 Outlook 邮箱账号密码到上传表（默认未授权）。
 
@@ -1584,8 +1625,8 @@ def api_external_upload_outlook():
 @login_required
 def api_list_outlook_upload_accounts():
     """分页查询外部上传的 Outlook 账号，供前端弹框表格展示。"""
-    page = parse_non_negative_int(request.args.get('page', 1), 1) or 1
-    page_size = parse_non_negative_int(
+    page = parse_positive_int(request.args.get('page', 1), 1)
+    page_size = parse_positive_int(
         request.args.get('page_size', UPLOAD_ACCOUNTS_API_DEFAULT_PAGE_SIZE),
         UPLOAD_ACCOUNTS_API_DEFAULT_PAGE_SIZE,
         UPLOAD_ACCOUNTS_MAX_PAGE_SIZE,
@@ -1711,39 +1752,45 @@ def api_batch_delete_outlook_upload_accounts():
 @login_required
 def api_export_selected_upload_accounts():
     """导出选中的 Outlook 上传账号为 TXT 文件（需要二次验证）"""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     account_ids = normalize_account_ids(data.get('account_ids') or [])
-    verify_token = data.get('verify_token')
+    verify_token = str(data.get('verify_token') or '').strip()
 
-    # 检查二次验证token（使用内存存储）
-    if not verify_token or verify_token not in export_verify_tokens:
+    # 检查二次验证token（加锁原子消费）
+    now = time.time()
+    with export_verify_tokens_lock:
+        expired_keys = [k for k, v in export_verify_tokens.items() if v.get('expires', 0) < now]
+        for expired_key in expired_keys:
+            export_verify_tokens.pop(expired_key, None)
+        token_data = export_verify_tokens.pop(verify_token, None) if verify_token else None
+
+    if not token_data:
         return jsonify({'success': False, 'error': '需要二次验证', 'need_verify': True}), 401
 
-    token_data = export_verify_tokens[verify_token]
-
-    # 检查是否过期
-    if token_data['expires'] < time.time():
-        del export_verify_tokens[verify_token]
+    if token_data['expires'] < now:
         return jsonify({'success': False, 'error': '验证已过期，请重新验证', 'need_verify': True}), 401
-
-    # 清除验证token（一次性使用）
-    del export_verify_tokens[verify_token]
 
     if not account_ids:
         return jsonify({'success': False, 'error': '请选择要导出的账号'}), 400
 
-    # 查询上传账号
+    # 查询上传账号（按 500 分片防止超出 SQLite 变量上限）
     db = get_db()
-    placeholders = ','.join('?' * len(account_ids))
-    rows = db.execute(
-        f'''SELECT u.id, u.email, u.password,
-                   COALESCE(a.client_id, '') AS client_id,
-                   COALESCE(a.refresh_token, '') AS refresh_token
-            FROM outlook_upload_accounts u
-            LEFT JOIN accounts a ON a.email = u.email AND a.account_type = 'outlook'
-            WHERE u.id IN ({placeholders})''',
-        account_ids
-    ).fetchall()
+    rows = []
+    for chunk_ids in chunk_account_ids(account_ids, 500):
+        placeholders = ','.join('?' * len(chunk_ids))
+        rows.extend(
+            db.execute(
+                f'''SELECT u.id, u.email, u.password,
+                           COALESCE(a.client_id, '') AS client_id,
+                           COALESCE(a.refresh_token, '') AS refresh_token
+                    FROM outlook_upload_accounts u
+                    LEFT JOIN accounts a ON LOWER(a.email) = LOWER(u.email) AND a.account_type = 'outlook'
+                    WHERE u.id IN ({placeholders})''',
+                chunk_ids,
+            ).fetchall()
+        )
 
     if not rows:
         return jsonify({'success': False, 'error': '选中的账号不存在或没有可导出的上传账号'})
@@ -1809,8 +1856,9 @@ def _queue_formal_account_for_auto_auth(account_id: int) -> Dict[str, Any]:
         }
 
     email = str(account.get('email') or '').strip()
-    password = str(account.get('password') or '').strip()
-    if not email or not password:
+    raw_password = account.get('password')
+    password = str(raw_password) if raw_password is not None else ''
+    if not email or not password or password.startswith('enc:'):
         return {
             'success': False,
             'account_id': account_id,

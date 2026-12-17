@@ -336,5 +336,12 @@ assert.equal(currentEmails[0].is_read, true);
 assert.equal(requests.length, 0);
 console.log(JSON.stringify({rows: currentEmails.length, requests: requests.length}));
 """
-    result = subprocess.run(['node', '-e', script], capture_output=True, text=True, check=True)
+    result = subprocess.run(
+        ['node', '-'],
+        input=script,
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        check=True,
+    )
     assert json.loads(result.stdout) == {'rows': 2, 'requests': 0}

@@ -20,8 +20,13 @@ datas = [
 
 def collect_segment_hiddenimports():
     hidden = set()
-    for segment_path in segments_root.glob("*.py"):
-        tree = ast.parse(segment_path.read_text(encoding="utf-8"), filename=str(segment_path))
+    package_root = project_root / "outlook_web"
+    for py_file in package_root.glob("*.py"):
+        if py_file.stem != "__init__":
+            hidden.add(f"outlook_web.{py_file.stem}")
+    scan_files = list(segments_root.glob("*.py")) + list(package_root.glob("*.py"))
+    for source_path in scan_files:
+        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -33,8 +38,13 @@ def collect_segment_hiddenimports():
                 if node.module == "web_outlook_app":
                     continue
                 hidden.add(node.module)
+                if node.module == "outlook_web":
+                    for alias in node.names:
+                        if alias.name != "*":
+                            hidden.add(f"outlook_web.{alias.name}")
     hidden.add("outlook_web.runtime")
     hidden.add("outlook_web.windows_tray")
+    hidden.add("tzdata")
     return sorted(hidden)
 
 

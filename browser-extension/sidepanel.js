@@ -22,6 +22,8 @@
     cloudflareHasMore: false,
     cloudflareEmails: [],
     oauthPreview: null,
+    lastLoadedSettings: null,
+    refreshStrategy: null,
   };
 
   const viewTitles = {
@@ -541,17 +543,20 @@
 
   async function moveSelectedGroup(config, delta) {
     const group = getSelectedMailGroup();
-    if (!group || isTempEmailGroup(group)) return;
-    const movable = mailState.groups.filter((item) => !isTempEmailGroup(item));
+    if (!group || isSystemGroup(group) || Number(group.id) === 1) return;
+    const parentId = normalizeGroupParentId(group.parent_id);
+    const movable = (mailState.groups || [])
+      .filter((item) => !isSystemGroup(item) && Number(item.id) !== 1 && normalizeGroupParentId(item.parent_id) === parentId)
+      .sort(sortGroupsForTree);
     const index = movable.findIndex((item) => String(item.id) === String(group.id));
     const nextIndex = index + delta;
     if (index < 0 || nextIndex < 0 || nextIndex >= movable.length) return;
-    const ids = movable.map((item) => item.id);
+    const ids = movable.map((item) => Number(item.id));
     [ids[index], ids[nextIndex]] = [ids[nextIndex], ids[index]];
     await runAction(config, async () => {
       await Api.apiRequest(config, '/api/groups/reorder', {
         method: 'PUT',
-        body: { group_ids: ids.map((item) => Number(item)) },
+        body: { group_ids: ids, parent_id: parentId },
       });
       await renderMailView();
     }, '正在调整分组...');
@@ -710,7 +715,7 @@
         <div class="card">
           <div class="item-title">编辑账号</div>
           <label><span>邮箱</span><input id="editEmail" value="${escapeHtml(account.email || '')}"></label>
-          <label><span>账号密码</span><input id="editPassword" value="${escapeHtml(account.password || '')}" placeholder="可选"></label>
+          <label><span>账号密码</span><input id="editPassword" type="password" value="${escapeHtml(account.password || '')}" placeholder="可选"></label>
           <div class="row">
             <label><span>类型</span><select id="editProvider">${renderOptions(normalProviders, provider)}</select></label>
             <label><span>分组</span><select id="editGroup">${groupOptions(groups, account.group_id, false)}</select></label>
@@ -722,7 +727,7 @@
               <label><span>IMAP 主机</span><input id="editImapHost" value="${escapeHtml(account.imap_host || '')}"></label>
               <label><span>IMAP 端口</span><input id="editImapPort" type="number" value="${escapeHtml(account.imap_port || 993)}"></label>
             </div>
-            <label><span>IMAP 密码</span><input id="editImapPassword" value="${escapeHtml(account.imap_password || '')}" placeholder="可选"></label>
+            <label><span>IMAP 密码</span><input id="editImapPassword" type="password" value="${escapeHtml(account.imap_password || '')}" placeholder="可选"></label>
           </div>
           <div class="row">
             <label><span>状态</span><select id="editStatus">${renderOptions([['active', 'active'], ['inactive', 'inactive']], account.status || 'active')}</select></label>
@@ -1218,11 +1223,12 @@
 
   function renderEmailDetail(config, targetId, context, email) {
     const target = getEl(targetId);
-    const attachmentLinks = Array.isArray(email.attachments) && email.attachments.length
+    const emailIdMode = email?.id_mode || context.item?.id_mode || '';
+    const attachmentLinks = context.type === 'normal' && context.email && Array.isArray(email.attachments) && email.attachments.length
       ? email.attachments.map((attachment) => {
         const folder = context.folder || 'inbox';
         const method = context.method || 'graph';
-        const href = `${Api.trimUrl(config.serverUrl)}/api/email/${encodePath(context.email)}/${encodePath(email.id || context.item?.id)}/attachments/${encodePath(attachment.id)}?${queryString({ folder, method })}`;
+        const href = `${Api.trimUrl(config.serverUrl)}/api/email/${encodePath(context.email)}/${encodePath(email.id || context.item?.id)}/attachments/${encodePath(attachment.id)}?${queryString({ folder, method, id_mode: emailIdMode })}`;
         return `<a class="small-btn attachment-link" href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${escapeHtml(attachment.name || '附件')} ${escapeHtml(formatBytes(attachment.size))}</a>`;
       }).join('')
       : '';
@@ -1247,9 +1253,13 @@
     `;
     renderBodyContent(`${targetId}Body`, email.body || '', email.body_type || (email.has_html ? 'html' : 'text'));
     if (context.type === 'normal') {
+      const resolvedContext = {
+        ...context,
+        id_mode: emailIdMode,
+      };
       getEl(`${targetId}MarkRead`).addEventListener('click', () => markNormalMailRead(config, context.email, context.item, context.folder || 'inbox'));
-      getEl(`${targetId}Delete`).addEventListener('click', () => deleteNormalMail(config, context.email, context.item));
-      getEl(`${targetId}Raw`).addEventListener('click', () => loadRawEmail(config, targetId, context));
+      getEl(`${targetId}Delete`).addEventListener('click', () => deleteNormalMail(config, context.email, context.item, context.folder || 'inbox'));
+      getEl(`${targetId}Raw`).addEventListener('click', () => loadRawEmail(config, targetId, resolvedContext));
     }
   }
 
@@ -1273,11 +1283,12 @@
 
   async function loadRawEmail(config, targetId, context) {
     await runAction(config, async () => {
-      const text = await Api.apiTextRequest(config, pathWithQuery(`/api/email/${encodePath(context.email)}/${encodePath(context.item.id)}/raw`, {
+      const payload = await Api.apiRequest(config, pathWithQuery(`/api/email/${encodePath(context.email)}/${encodePath(context.item.id)}/raw`, {
         folder: context.folder || 'inbox',
         method: context.method || 'graph',
+        id_mode: context.id_mode || context.item?.id_mode || '',
       }), { timeoutMs: 70000 });
-      renderBodyContent(`${targetId}Body`, text, 'text');
+      renderBodyContent(`${targetId}Body`, payload.raw || '', 'text');
     }, '正在加载源码...');
   }
 
@@ -1584,7 +1595,7 @@
       getEl('btnCopyAuthUrl').addEventListener('click', () => copyText(getEl('authUrlText').value));
       getEl('btnExchangeToken').addEventListener('click', () => exchangeToken(config));
       getEl('btnSaveTokenAccount').addEventListener('click', () => saveTokenAccount(config));
-      ['oauthEmailInput', 'oauthPasswordInput', 'tokenSaveGroup', 'oauthForwardEnabled', 'redirectedUrl'].forEach((id) => {
+      ['redirectedUrl'].forEach((id) => {
         const el = getEl(id);
         el?.addEventListener('input', () => { mailState.oauthPreview = null; });
         el?.addEventListener('change', () => { mailState.oauthPreview = null; });
@@ -1607,7 +1618,7 @@
     if (tokenPayload.success) {
       mailState.oauthPreview = {
         email: valueOf('oauthEmailInput'),
-        password: valueOf('oauthPasswordInput'),
+        password: getEl('oauthPasswordInput')?.value ?? '',
         client_id: tokenPayload.client_id,
         refresh_token: tokenPayload.refresh_token,
         group_id: Number(valueOf('tokenSaveGroup')),
@@ -1620,21 +1631,31 @@
 
   async function saveTokenAccount(config) {
     await runAction(config, async () => {
+      const email = valueOf('oauthEmailInput');
+      const password = getEl('oauthPasswordInput')?.value ?? '';
+      const groupId = Number(valueOf('tokenSaveGroup'));
+      const forwardEnabled = checked('oauthForwardEnabled');
+      if (!email) {
+        throw new Error('保存账号前需要填写邮箱');
+      }
+      if (!groupId) {
+        throw new Error('保存账号前请选择目标分组');
+      }
       if (!mailState.oauthPreview) {
         await exchangeTokenPayload(config);
       }
       const preview = mailState.oauthPreview;
-      if (!preview || !preview.email || !preview.password || !preview.client_id || !preview.refresh_token) {
-        throw new Error('保存账号前需要填写邮箱、密码并成功换取 Token');
+      if (!preview || !preview.client_id || !preview.refresh_token) {
+        throw new Error('请先成功换取 Token');
       }
-      const accountString = [preview.email, preview.password, preview.client_id, preview.refresh_token].join('----');
+      const accountString = [email, password, preview.client_id, preview.refresh_token].join('----');
       const payload = await Api.apiRequest(config, '/api/accounts', {
         method: 'POST',
         body: {
           account_string: accountString,
-          group_id: preview.group_id,
+          group_id: groupId,
           provider: 'outlook',
-          forward_enabled: preview.forward_enabled,
+          forward_enabled: forwardEnabled,
         },
         timeoutMs: 70000,
       });
@@ -1866,27 +1887,38 @@
   async function renderSettingsView() {
     setContent('<div class="card muted">正在加载设置...</div>');
     await withSession(async (config) => {
-      const payload = await Api.apiRequest(config, '/api/settings');
+      const [payload, strategyPayload] = await Promise.all([
+        Api.apiRequest(config, '/api/settings'),
+        Api.apiRequest(config, '/api/refresh-strategy').catch(() => null),
+      ]);
       const settings = payload.settings || {};
+      mailState.lastLoadedSettings = settings;
+      mailState.refreshStrategy = strategyPayload?.strategy || null;
+      const legacyRefreshRetired = mailState.refreshStrategy?.legacy_retired === true;
       const forwardIntervalSeconds = settings.forward_check_interval_seconds
         || String((toInt(settings.forward_check_interval_minutes || '5', 5) || 5) * 60);
       const forwardExecutionMode = settings.forward_execution_mode === 'parallel' ? 'parallel' : 'serial';
       const forwardAccountDelaySeconds = forwardExecutionMode === 'parallel'
         ? '0'
         : (settings.forward_account_delay_seconds || '0');
+      const webdavPasswordPlaceholder = settings.webdav_backup_password_configured ? '已配置，留空保持不变' : '';
       setContent(`
         <div class="card">
           <div class="item-title">基础与刷新</div>
           <div class="row">
             <label><span>应用时区</span><input id="settingTimezone" value="${escapeHtml(settings.app_timezone || 'Asia/Shanghai')}"></label>
-            <label><span>刷新周期（天）</span><input id="settingRefreshDays" type="number" min="1" max="90" value="${escapeHtml(settings.refresh_interval_days || '30')}"></label>
-          </div>
-          <div class="row">
             <label><span>刷新间隔（秒）</span><input id="settingRefreshDelay" type="number" min="0" max="60" value="${escapeHtml(settings.refresh_delay_seconds || '0')}"></label>
-            <label><span>Cron</span><input id="settingRefreshCron" value="${escapeHtml(settings.refresh_cron || '0 0 */15 * *')}"></label>
           </div>
-          <label class="check-row"><input id="settingUseCron" type="checkbox" ${boolSetting(settings.use_cron_schedule) ? 'checked' : ''}><span>使用 Cron 调度</span></label>
-          <label class="check-row"><input id="settingScheduledRefresh" type="checkbox" ${boolSetting(settings.enable_scheduled_refresh) ? 'checked' : ''}><span>开启定时刷新</span></label>
+          ${legacyRefreshRetired ? `
+            <div class="item-meta">旧版定时刷新策略已退役，请在 Web 端「Token 刷新策略」页面管理自动刷新规则。</div>
+          ` : `
+            <div class="row">
+              <label><span>刷新周期（天）</span><input id="settingRefreshDays" type="number" min="1" max="90" value="${escapeHtml(settings.refresh_interval_days || '30')}"></label>
+              <label><span>Cron</span><input id="settingRefreshCron" value="${escapeHtml(settings.refresh_cron || '0 0 */15 * *')}"></label>
+            </div>
+            <label class="check-row"><input id="settingUseCron" type="checkbox" ${boolSetting(settings.use_cron_schedule) ? 'checked' : ''}><span>使用 Cron 调度</span></label>
+            <label class="check-row"><input id="settingScheduledRefresh" type="checkbox" ${boolSetting(settings.enable_scheduled_refresh) ? 'checked' : ''}><span>开启定时刷新</span></label>
+          `}
           <label class="check-row"><input id="settingShowCreated" type="checkbox" ${boolSetting(settings.show_account_created_at, true) ? 'checked' : ''}><span>显示账号创建时间</span></label>
           <label class="check-row"><input id="settingShowSort" type="checkbox" ${boolSetting(settings.show_account_sort_order) ? 'checked' : ''}><span>显示账号排序值</span></label>
           <label class="check-row"><input id="settingShowGroupId" type="checkbox" ${boolSetting(settings.show_group_id, true) ? 'checked' : ''}><span>显示分组 ID</span></label>
@@ -1906,6 +1938,7 @@
             <label class="check-row"><input name="settingForwardChannel" value="smtp" type="checkbox" ${Array.isArray(settings.forward_channels) && settings.forward_channels.includes('smtp') ? 'checked' : ''}><span>SMTP</span></label>
             <label class="check-row"><input name="settingForwardChannel" value="telegram" type="checkbox" ${Array.isArray(settings.forward_channels) && settings.forward_channels.includes('telegram') ? 'checked' : ''}><span>Telegram</span></label>
             <label class="check-row"><input name="settingForwardChannel" value="wecom" type="checkbox" ${Array.isArray(settings.forward_channels) && settings.forward_channels.includes('wecom') ? 'checked' : ''}><span>企业微信</span></label>
+            <label class="check-row"><input name="settingForwardChannel" value="feishu" type="checkbox" ${Array.isArray(settings.forward_channels) && settings.forward_channels.includes('feishu') ? 'checked' : ''}><span>飞书</span></label>
           </div>
           <div class="row">
             <label><span>检查间隔（秒）</span><input id="settingForwardCheckIntervalSeconds" type="number" min="20" max="3600" value="${escapeHtml(forwardIntervalSeconds)}"></label>
@@ -1931,16 +1964,20 @@
           <label class="check-row"><input id="settingSmtpTls" type="checkbox" ${boolSetting(settings.smtp_use_tls) ? 'checked' : ''}><span>SMTP TLS</span></label>
           <label class="check-row"><input id="settingSmtpSsl" type="checkbox" ${boolSetting(settings.smtp_use_ssl, true) ? 'checked' : ''}><span>SMTP SSL</span></label>
           <label><span>Telegram Bot Token</span><input id="settingTelegramBotToken" type="password" value="${escapeHtml(settings.telegram_bot_token || '')}"></label>
-          <label><span>Telegram Chat ID</span><input id="settingTelegramChatId" value="${escapeHtml(settings.telegram_chat_id || '')}"></label>
+          <div class="row">
+            <label><span>Telegram Chat ID</span><input id="settingTelegramChatId" value="${escapeHtml(settings.telegram_chat_id || '')}"></label>
+            <label><span>Telegram Topic ID</span><input id="settingTelegramTopicId" value="${escapeHtml(settings.telegram_topic_id || '')}" placeholder="可选"></label>
+          </div>
           <label><span>Telegram 代理</span><input id="settingTelegramProxyUrl" value="${escapeHtml(settings.telegram_proxy_url || '')}"></label>
           <label><span>企业微信 Webhook</span><input id="settingWecomWebhookUrl" type="password" value="${escapeHtml(settings.wecom_webhook_url || '')}"></label>
+          <label><span>飞书 Webhook</span><input id="settingFeishuWebhookUrl" type="password" value="${escapeHtml(settings.feishu_webhook_url || '')}"></label>
         </div>
         <div class="card">
           <div class="item-title">WebDAV 备份</div>
           <label class="check-row"><input id="settingWebdavEnabled" type="checkbox" ${boolSetting(settings.webdav_backup_enabled) ? 'checked' : ''}><span>启用 WebDAV 备份</span></label>
           <label><span>WebDAV 目录 URL</span><input id="settingWebdavUrl" value="${escapeHtml(settings.webdav_backup_url || '')}"></label>
           <label><span>WebDAV 用户名</span><input id="settingWebdavUsername" value="${escapeHtml(settings.webdav_backup_username || '')}"></label>
-          <label><span>WebDAV 密码</span><input id="settingWebdavPassword" type="password" value="${escapeHtml(settings.webdav_backup_password || '')}"></label>
+          <label><span>WebDAV 密码</span><input id="settingWebdavPassword" type="password" value="" placeholder="${escapeHtml(webdavPasswordPlaceholder)}"></label>
           <label><span>WebDAV Cron</span><input id="settingWebdavCron" value="${escapeHtml(settings.webdav_backup_cron || '0 3 * * *')}"></label>
           <label><span>修改/上传验证密码</span><input id="settingWebdavVerifyPassword" type="password"></label>
           <div class="item-meta">上次：${escapeHtml(settings.webdav_backup_last_status || '')} ${escapeHtml(settings.webdav_backup_last_message || '')}</div>
@@ -1949,10 +1986,11 @@
           <label><span>对外 API Key</span><input id="settingExternalKey" value="${escapeHtml(settings.external_api_key || '')}"></label>
           <div class="toolbar wrap">
             <button id="btnSaveSettings" class="primary-btn" type="button">保存设置</button>
-            <button id="btnValidateRefreshCron" class="secondary-btn" type="button">校验刷新 Cron</button>
+            ${legacyRefreshRetired ? '' : '<button id="btnValidateRefreshCron" class="secondary-btn" type="button">校验刷新 Cron</button>'}
             <button id="btnTestSmtp" class="secondary-btn" type="button">测试 SMTP</button>
             <button id="btnTestTelegram" class="secondary-btn" type="button">测试 Telegram</button>
             <button id="btnTestWecom" class="secondary-btn" type="button">测试企业微信</button>
+            <button id="btnTestFeishu" class="secondary-btn" type="button">测试飞书</button>
             <button id="btnTestWebdav" class="secondary-btn" type="button">测试 WebDAV</button>
             <button id="btnUploadWebdav" class="secondary-btn" type="button">上传 WebDAV 备份</button>
           </div>
@@ -1960,10 +1998,11 @@
         <div id="settingsResult"></div>
       `);
       getEl('btnSaveSettings').addEventListener('click', () => saveSettings(config));
-      getEl('btnValidateRefreshCron').addEventListener('click', () => validateCron(config, valueOf('settingRefreshCron'), 5));
+      getEl('btnValidateRefreshCron')?.addEventListener('click', () => validateCron(config, valueOf('settingRefreshCron'), 5));
       getEl('btnTestSmtp').addEventListener('click', () => testForwardChannel(config, 'smtp'));
       getEl('btnTestTelegram').addEventListener('click', () => testForwardChannel(config, 'telegram'));
       getEl('btnTestWecom').addEventListener('click', () => testForwardChannel(config, 'wecom'));
+      getEl('btnTestFeishu').addEventListener('click', () => testForwardChannel(config, 'feishu'));
       getEl('btnTestWebdav').addEventListener('click', () => testWebdav(config));
       getEl('btnUploadWebdav').addEventListener('click', () => uploadWebdav(config));
       const syncForwardExecutionMode = () => {
@@ -1985,14 +2024,11 @@
     const forwardCheckIntervalSeconds = toInt(valueOf('settingForwardCheckIntervalSeconds'), 300);
     const forwardExecutionMode = valueOf('settingForwardExecutionMode') === 'parallel' ? 'parallel' : 'serial';
     const forwardAccountDelaySeconds = forwardExecutionMode === 'parallel' ? 0 : toInt(valueOf('settingForwardAccountDelay'), 0);
-    return {
+    const legacyRefreshRetired = mailState.refreshStrategy?.legacy_retired === true;
+    const payload = {
       gptmail_api_key: valueOf('settingGptmailKey'),
       app_timezone: valueOf('settingTimezone'),
-      refresh_interval_days: valueOf('settingRefreshDays'),
       refresh_delay_seconds: valueOf('settingRefreshDelay'),
-      refresh_cron: valueOf('settingRefreshCron'),
-      use_cron_schedule: checked('settingUseCron'),
-      enable_scheduled_refresh: checked('settingScheduledRefresh'),
       show_account_created_at: checked('settingShowCreated'),
       show_account_sort_order: checked('settingShowSort'),
       show_group_id: checked('settingShowGroupId'),
@@ -2021,15 +2057,27 @@
       smtp_use_ssl: checked('settingSmtpSsl'),
       telegram_bot_token: valueOf('settingTelegramBotToken'),
       telegram_chat_id: valueOf('settingTelegramChatId'),
+      telegram_topic_id: valueOf('settingTelegramTopicId'),
       telegram_proxy_url: valueOf('settingTelegramProxyUrl'),
       wecom_webhook_url: valueOf('settingWecomWebhookUrl'),
+      feishu_webhook_url: valueOf('settingFeishuWebhookUrl'),
       webdav_backup_enabled: checked('settingWebdavEnabled'),
       webdav_backup_url: valueOf('settingWebdavUrl'),
       webdav_backup_username: valueOf('settingWebdavUsername'),
-      webdav_backup_password: valueOf('settingWebdavPassword'),
       webdav_backup_cron: valueOf('settingWebdavCron'),
       webdav_backup_verify_password: valueOf('settingWebdavVerifyPassword'),
     };
+    const webdavPassword = getEl('settingWebdavPassword')?.value ?? '';
+    if (webdavPassword || !mailState.lastLoadedSettings?.webdav_backup_password_configured) {
+      payload.webdav_backup_password = webdavPassword;
+    }
+    if (!legacyRefreshRetired && getEl('settingScheduledRefresh')) {
+      payload.refresh_interval_days = valueOf('settingRefreshDays');
+      payload.refresh_cron = valueOf('settingRefreshCron');
+      payload.use_cron_schedule = checked('settingUseCron');
+      payload.enable_scheduled_refresh = checked('settingScheduledRefresh');
+    }
+    return payload;
   }
 
   async function saveSettings(config) {
@@ -2073,10 +2121,14 @@
       telegram: {
         bot_token: valueOf('settingTelegramBotToken'),
         chat_id: valueOf('settingTelegramChatId'),
+        topic_id: valueOf('settingTelegramTopicId'),
         proxy_url: valueOf('settingTelegramProxyUrl'),
       },
       wecom: {
         webhook_url: valueOf('settingWecomWebhookUrl'),
+      },
+      feishu: {
+        webhook_url: valueOf('settingFeishuWebhookUrl'),
       },
     };
   }
@@ -2129,6 +2181,53 @@
     getEl('configPanel').classList.toggle('collapsed');
   }
 
+  function resolveSidePanelTarget(path) {
+    const raw = String(path || '/').trim();
+    if (raw === '/logout') {
+      return { action: 'logout', view: 'mail' };
+    }
+    const hash = raw.includes('#') ? raw.split('#').pop().trim().toLowerCase() : '';
+    const map = {
+      import: 'import',
+      refresh: 'refresh',
+      oauth: 'token',
+      token: 'token',
+      export: 'export',
+      tags: 'tags',
+      settings: 'settings',
+    };
+    return { action: 'view', view: map[hash] || 'mail' };
+  }
+
+  async function applySidePanelPath(path, configOverride = null) {
+    const target = resolveSidePanelTarget(path);
+    await Storage.setSidePanelPath('/');
+    const config = configOverride || await Storage.getConfig();
+    if (target.action === 'logout') {
+      if (config.serverUrl) {
+        try {
+          await Api.logoutSession(config);
+        } catch {
+          // 忽略网络错误，清理界面状态
+        }
+      }
+      setActiveView('mail');
+      getEl('configPanel').classList.remove('collapsed');
+      getEl('panelStatus').textContent = '已退出登录';
+      showMessage('已退出 Web 登录会话');
+      setContent('<div class="card muted">已退出登录。如需继续使用，请点击「登录并连接」。</div>');
+      return;
+    }
+    currentView = target.view;
+    setActiveView(currentView);
+    if (config.serverUrl && config.password) {
+      getEl('configPanel').classList.add('collapsed');
+      await renderView(currentView);
+    } else {
+      setContent('<div class="card muted">填写服务地址和 Web 登录密码后，直接点击上方功能即可在侧边栏内操作。</div>');
+    }
+  }
+
   document.addEventListener('DOMContentLoaded', async () => {
     const config = await Storage.getConfig();
     getEl('serverUrl').value = config.serverUrl || '';
@@ -2146,12 +2245,16 @@
       button.addEventListener('click', () => renderView(button.dataset.view || 'mail'));
     });
 
-    setActiveView(currentView);
-    if (config.serverUrl && config.password) {
-      getEl('configPanel').classList.add('collapsed');
-      await renderView(currentView);
-    } else {
-      setContent('<div class="card muted">填写服务地址和 Web 登录密码后，直接点击上方功能即可在侧边栏内操作。</div>');
+    if (chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName !== 'local' || !changes.outlookEmailSidePanelPath) return;
+        const nextPath = changes.outlookEmailSidePanelPath.newValue;
+        if (!nextPath || nextPath === '/') return;
+        void applySidePanelPath(nextPath);
+      });
     }
+
+    const initialPath = await Storage.getSidePanelPath();
+    await applySidePanelPath(initialPath, config);
   });
 })();

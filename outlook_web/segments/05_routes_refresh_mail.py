@@ -1,7 +1,9 @@
 from __future__ import annotations
 from outlook_web.icloud_mail import belongs_to, recipient_addresses
 
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import contextlib
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import secrets
 import threading
@@ -26,10 +28,17 @@ LOG_PAGINATION_DEFAULT_LIMIT = 100
 LOG_PAGINATION_MAX_LIMIT = 1000
 DEFAULT_REFRESH_TOKEN_LIFETIME_DAYS = 90
 DEFAULT_REFRESH_TOKEN_EXPIRY_WINDOW_DAYS = 7
+REFRESH_PARALLEL_WORKERS_MIN = 1
+REFRESH_PARALLEL_WORKERS_MAX = 50
+REFRESH_PARALLEL_WORKERS_DEFAULT = 1
 OUTLOOK_REFRESH_TIMEZONE = timezone(timedelta(hours=8))
 token_refresh_stop_event = threading.Event()
 selected_refresh_tasks: Dict[str, Dict[str, Any]] = {}
 selected_refresh_tasks_lock = threading.Lock()
+disable_authorization_type_record_context: ContextVar[bool] = ContextVar(
+    'disable_authorization_type_record_context',
+    default=False,
+)
 
 
 def normalize_account_refresh_status_value(status: Any) -> str:
@@ -104,7 +113,6 @@ def ensure_token_refresh_state_row(db_conn=None) -> None:
 
 def get_token_refresh_snapshot(db_conn=None) -> Dict[str, Any]:
     db = db_conn or get_db()
-    ensure_token_refresh_state_row(db)
     row = db.execute(
         '''
         SELECT *
@@ -114,7 +122,20 @@ def get_token_refresh_snapshot(db_conn=None) -> Dict[str, Any]:
         ''',
         (TOKEN_REFRESH_SCOPE_KEY,)
     ).fetchone()
-    return dict(row) if row else {}
+    if row:
+        return dict(row)
+    return {
+        'scope_key': TOKEN_REFRESH_SCOPE_KEY,
+        'trigger_type': '',
+        'status': 'idle',
+        'started_at': None,
+        'finished_at': None,
+        'total_count': 0,
+        'success_count': 0,
+        'failed_count': 0,
+        'error_summary': None,
+        'updated_at': None,
+    }
 
 
 def mark_token_refresh_snapshot_running(trigger_type: str, total_count: int, db_conn=None) -> None:
@@ -225,8 +246,12 @@ def query_refreshable_accounts(db_conn=None, account_ids: Optional[List[int]] = 
             normalized_ids.append(normalized_id)
         if not normalized_ids:
             return {'items': [], 'total': 0, 'page': page, 'page_size': page_size}
-        where_clauses.append(f"a.id IN ({','.join('?' * len(normalized_ids))})")
-        params.extend(normalized_ids)
+        if len(normalized_ids) <= 500:
+            where_clauses.append(f"a.id IN ({','.join('?' * len(normalized_ids))})")
+            params.extend(normalized_ids)
+        else:
+            id_literals = ','.join(str(int(uid)) for uid in normalized_ids)
+            where_clauses.append(f"a.id IN ({id_literals})")
 
     where_sql = ' AND '.join(where_clauses)
     total_row = db.execute(
@@ -274,6 +299,45 @@ def query_refreshable_accounts(db_conn=None, account_ids: Optional[List[int]] = 
         'page': page,
         'page_size': page_size,
     }
+
+
+def recover_stale_running_token_refresh_snapshot(db_conn=None) -> bool:
+    """应用启动或无活跃刷新锁时，修复上次异常中断遗留的 status='running' 脏快照。"""
+    if token_refresh_run_lock.locked():
+        return False
+    db = db_conn or get_db()
+    row = db.execute(
+        '''
+        SELECT *
+        FROM token_refresh_state
+        WHERE scope_key = ?
+        LIMIT 1
+        ''',
+        (TOKEN_REFRESH_SCOPE_KEY,),
+    ).fetchone()
+    if not row:
+        return False
+    snapshot = dict(row)
+    if str(snapshot.get('status') or '').strip().lower() != 'running':
+        return False
+
+    total = max(0, int(snapshot.get('total_count') or 0))
+    success_count = max(0, int(snapshot.get('success_count') or 0))
+    failed_count = max(0, int(snapshot.get('failed_count') or 0))
+    final_status = 'partial_failed' if success_count > 0 else 'failed'
+    summary = str(snapshot.get('error_summary') or '').strip() or '上次刷新任务异常中断或连接已关闭'
+    mark_token_refresh_snapshot_finished(
+        str(snapshot.get('trigger_type') or 'manual'),
+        total,
+        success_count,
+        failed_count,
+        summary,
+        db,
+        status_override=final_status,
+    )
+    if db_conn is None:
+        db.commit()
+    return True
 
 
 def build_refresh_stats(db_conn=None) -> Dict[str, Any]:
@@ -396,7 +460,8 @@ def build_refresh_error_summary(failed_list: List[Dict[str, Any]], fallback_mess
 def finalize_stopped_full_refresh(conn, snapshot_trigger_type: str, total: int,
                                   success_count: int, failed_count: int,
                                   failed_list: List[Dict[str, Any]],
-                                  delay_seconds: int = 0) -> Dict[str, Any]:
+                                  delay_seconds: int = 0,
+                                  parallel_workers: int = REFRESH_PARALLEL_WORKERS_DEFAULT) -> Dict[str, Any]:
     processed_count = max(0, success_count + failed_count)
     if total <= 0:
         final_status = 'idle'
@@ -430,13 +495,15 @@ def finalize_stopped_full_refresh(conn, snapshot_trigger_type: str, total: int,
         failed_list,
         delay_seconds=delay_seconds,
         refresh_type=snapshot_trigger_type,
+        parallel_workers=parallel_workers,
     )
 
 
 def build_stopped_refresh_payload(total: int, success_count: int, failed_count: int,
                                   failed_list: List[Dict[str, Any]],
                                   delay_seconds: int = 0,
-                                  refresh_type: str = '') -> Dict[str, Any]:
+                                  refresh_type: str = '',
+                                  parallel_workers: int = REFRESH_PARALLEL_WORKERS_DEFAULT) -> Dict[str, Any]:
     processed_count = max(0, success_count + failed_count)
     return {
         'type': 'stopped',
@@ -447,6 +514,7 @@ def build_stopped_refresh_payload(total: int, success_count: int, failed_count: 
         'failed_count': failed_count,
         'failed_list': failed_list,
         'delay_seconds': max(0, int(delay_seconds or 0)),
+        'parallel_workers': max(REFRESH_PARALLEL_WORKERS_MIN, int(parallel_workers or REFRESH_PARALLEL_WORKERS_DEFAULT)),
         'refresh_type': refresh_type,
     }
 
@@ -784,7 +852,7 @@ def log_refresh_result(account_id: int, account_email: str, refresh_type: str, s
             db.commit()
         return True
     except Exception as e:
-        if should_commit or started_transaction:
+        if should_commit:
             try:
                 db.rollback()
             except Exception:
@@ -941,12 +1009,15 @@ def test_refresh_token(client_id: str, refresh_token: str, proxy_url: str = None
             except Exception as exc:
                 errors.append(f'Graph 刷新请求异常: {str(exc)}')
                 continue
-            if response.status_code == 200:
+            if response.status_code == 200 and response_has_graph_mail_scope(response):
                 return (
                     True, None, extract_refresh_token_from_response(response), 'graph',
                     extract_token_response_refresh_lifetime(response),
                 )
-            errors.append(f'Graph 刷新失败: {extract_token_response_error(response)}')
+            if response.status_code == 200:
+                errors.append('Graph 刷新返回的作用域不包含 Graph 邮件权限')
+            else:
+                errors.append(f'Graph 刷新失败: {extract_token_response_error(response)}')
             continue
 
         try:
@@ -1162,11 +1233,22 @@ def api_refresh_account(account_id):
 @login_required
 def api_refresh_selected_accounts():
     """刷新选中账号的 token。"""
-    data = request.get_json(silent=True) or {}
+    raw_payload = request.get_json(silent=True)
+    if raw_payload is not None and not isinstance(raw_payload, dict):
+        return jsonify({'success': False, 'error': '请求体必须是 JSON 对象'}), 400
+    data = raw_payload or {}
     raw_account_ids = data.get('account_ids') or []
+    raw_parallel_workers = data.get('parallel_workers')
 
     if not isinstance(raw_account_ids, list):
         return jsonify({'success': False, 'error': '账号列表格式错误'})
+
+    requested_workers = None
+    if raw_parallel_workers not in (None, ''):
+        try:
+            requested_workers = parse_refresh_parallel_workers_input(raw_parallel_workers)
+        except ValueError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 400
 
     account_ids = []
     seen_ids = set()
@@ -1185,15 +1267,18 @@ def api_refresh_selected_accounts():
 
     cleanup_refresh_logs()
     db = get_db()
-    placeholders = ','.join('?' * len(account_ids))
-    cursor = db.execute(f'''
-        SELECT id, email, client_id, refresh_token, group_id, account_type, provider, authorization_type,
-               proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
-        FROM accounts
-        WHERE id IN ({placeholders})
-        ORDER BY email COLLATE NOCASE ASC
-    ''', account_ids)
-    accounts = cursor.fetchall()
+    effective_workers = _resolve_batch_refresh_workers(requested_workers, db_conn=db)
+    accounts = []
+    for chunk_ids in chunk_account_ids(account_ids, 500):
+        placeholders = ','.join('?' * len(chunk_ids))
+        cursor = db.execute(f'''
+            SELECT id, email, client_id, refresh_token, group_id, account_type, provider, authorization_type,
+                   proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
+            FROM accounts
+            WHERE id IN ({placeholders})
+        ''', chunk_ids)
+        accounts.extend(cursor.fetchall())
+    accounts.sort(key=lambda row: (str(row['email'] or '').lower(), int(row['id'])))
 
     found_ids = {row['id'] for row in accounts}
     success_count = 0
@@ -1205,6 +1290,7 @@ def api_refresh_selected_accounts():
     warnings = []
     failed_list = []
     skipped_list = []
+    refreshable_accounts = []
 
     missing_ids = [account_id for account_id in account_ids if account_id not in found_ids]
     for missing_id in missing_ids:
@@ -1224,26 +1310,47 @@ def api_refresh_selected_accounts():
                 'reason': 'IMAP 账号无需刷新 Token'
             })
             continue
+        refreshable_accounts.append(account)
 
-        result = refresh_outlook_account_token(account, 'manual')
-        if result['success']:
-            success_count += 1
-            if result.get('token_rotated') is True:
-                rotated_count += 1
-            elif result.get('token_rotated') is False:
-                unrotated_count += 1
-            if result.get('warning'):
-                warning_count += 1
-                if len(warnings) < 50:
-                    warnings.append({'email': account['email'], 'warning': result['warning']})
-            continue
-
-        failed_count += 1
-        failed_list.append({
-            'id': account['id'],
-            'email': account['email'],
-            'error': result.get('error_message') or '未知错误'
-        })
+    if refreshable_accounts:
+        lock_acquired = False
+        try:
+            acquire_token_refresh_run_lock()
+            lock_acquired = True
+            with contextlib.closing(_iter_refresh_execution(
+                refreshable_accounts,
+                'manual',
+                conn=db,
+                delay_seconds=0,
+                parallel_workers=effective_workers,
+                allow_stop=False,
+            )) as steps:
+                for step in steps:
+                    if step['_kind'] != 'after_account':
+                        continue
+                    account = step['account']
+                    result = step['result']
+                    if result['success']:
+                        success_count += 1
+                        if result.get('token_rotated') is True:
+                            rotated_count += 1
+                        elif result.get('token_rotated') is False:
+                            unrotated_count += 1
+                        if result.get('warning'):
+                            warning_count += 1
+                            if len(warnings) < 50:
+                                warnings.append({'email': account['email'], 'warning': result['warning']})
+                    else:
+                        failed_count += 1
+                        failed_list.append({
+                            'id': account['id'],
+                            'email': account['email'],
+                            'error': result.get('error_message') or '未知错误'
+                        })
+        except TokenRefreshInProgressError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 409
+        finally:
+            release_token_refresh_run_lock(lock_acquired)
 
     requested_count = len(account_ids)
     processed_count = success_count + failed_count
@@ -1267,6 +1374,7 @@ def api_refresh_selected_accounts():
         'warnings': warnings,
         'failed_list': failed_list,
         'skipped_list': skipped_list,
+        'parallel_workers': effective_workers,
     })
 
 
@@ -1321,20 +1429,25 @@ def load_due_outlook_accounts_for_refresh(
 
 
 def load_selected_outlook_accounts_for_refresh(db_conn, account_ids: List[int]) -> List[sqlite3.Row]:
-    if not account_ids:
+    normalized_ids = normalize_account_ids(account_ids)
+    if not normalized_ids:
         return []
 
-    placeholders = ','.join('?' * len(account_ids))
-    rows = db_conn.execute(
-        f'''
-        SELECT id, email, client_id, refresh_token, group_id, status, account_type, provider, authorization_type,
-               proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
-        FROM accounts
-        WHERE id IN ({placeholders})
-        ''',
-        tuple(account_ids)
-    ).fetchall()
-    order_map = {account_id: index for index, account_id in enumerate(account_ids)}
+    rows: List[sqlite3.Row] = []
+    for chunk_ids in chunk_account_ids(normalized_ids, 500):
+        placeholders = ','.join('?' * len(chunk_ids))
+        rows.extend(
+            db_conn.execute(
+                f'''
+                SELECT id, email, client_id, refresh_token, group_id, status, account_type, provider, authorization_type,
+                       proxy_url, fallback_proxy_url_1, fallback_proxy_url_2
+                FROM accounts
+                WHERE id IN ({placeholders})
+                ''',
+                tuple(chunk_ids),
+            ).fetchall()
+        )
+    order_map = {account_id: index for index, account_id in enumerate(normalized_ids)}
     return sorted(
         [row for row in rows if is_outlook_refreshable_account(row)],
         key=lambda row: order_map.get(row['id'], len(order_map)),
@@ -1366,8 +1479,189 @@ def get_refresh_delay_seconds(db_conn) -> int:
         return 5
 
 
+def normalize_refresh_parallel_workers(value: Any = None, db_conn=None) -> int:
+    if value is None:
+        if db_conn is None:
+            raw_value = get_setting('refresh_parallel_workers', str(REFRESH_PARALLEL_WORKERS_DEFAULT))
+        else:
+            row = db_conn.execute(
+                "SELECT value FROM settings WHERE key = 'refresh_parallel_workers'"
+            ).fetchone()
+            raw_value = row['value'] if row and row['value'] is not None else REFRESH_PARALLEL_WORKERS_DEFAULT
+    else:
+        raw_value = value
+    try:
+        workers = int(raw_value)
+    except (TypeError, ValueError):
+        workers = REFRESH_PARALLEL_WORKERS_DEFAULT
+    return max(REFRESH_PARALLEL_WORKERS_MIN, min(REFRESH_PARALLEL_WORKERS_MAX, workers))
+
+
+def parse_refresh_parallel_workers_input(value: Any) -> int:
+    try:
+        workers = int(value)
+    except (TypeError, ValueError):
+        raise ValueError('刷新并发数必须是数字')
+    if workers < REFRESH_PARALLEL_WORKERS_MIN or workers > REFRESH_PARALLEL_WORKERS_MAX:
+        raise ValueError(
+            f'刷新并发数必须在 {REFRESH_PARALLEL_WORKERS_MIN}-{REFRESH_PARALLEL_WORKERS_MAX} 之间'
+        )
+    return workers
+
+
+SSE_RESPONSE_HEADERS = {
+    'Cache-Control': 'no-cache',
+    'X-Accel-Buffering': 'no',
+}
+
+
+def _parse_optional_refresh_parallel_workers(raw_workers: Any) -> Optional[int]:
+    if raw_workers in (None, ''):
+        return None
+    return parse_refresh_parallel_workers_input(raw_workers)
+
+
+def _resolve_batch_refresh_workers(raw_workers: Any = None, db_conn=None, *, force_serial: bool = False) -> int:
+    if force_serial:
+        return REFRESH_PARALLEL_WORKERS_DEFAULT
+    if raw_workers not in (None, ''):
+        return parse_refresh_parallel_workers_input(raw_workers)
+    return normalize_refresh_parallel_workers(None, db_conn=db_conn)
+
+
+def open_refresh_db_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DATABASE, timeout=30)
+    conn.execute('PRAGMA foreign_keys = ON')
+    conn.execute('PRAGMA busy_timeout = 10000')
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _refresh_account_with_worker_db(account: sqlite3.Row, log_refresh_type: str) -> Dict[str, Any]:
+    """在独立 SQLite 连接上执行单个账号的令牌刷新，供并发线程池使用。"""
+    worker_conn = open_refresh_db_connection()
+    try:
+        result = refresh_outlook_account_token(account, log_refresh_type, db_conn=worker_conn)
+        worker_conn.commit()
+        return result
+    except Exception as exc:
+        try:
+            worker_conn.rollback()
+        except Exception:
+            pass
+        failure_message = sanitize_error_details(str(exc)) or '未知错误'
+        account_id = get_account_field(account, 'id', 0)
+        account_email = get_account_field(account, 'email', '')
+        try:
+            if account_id:
+                log_refresh_result(
+                    account_id,
+                    account_email,
+                    log_refresh_type,
+                    'failed',
+                    failure_message,
+                    db_conn=worker_conn,
+                )
+                worker_conn.commit()
+        except Exception:
+            try:
+                worker_conn.rollback()
+            except Exception:
+                pass
+        return {
+            'id': account_id,
+            'email': account_email,
+            'success': False,
+            'error_message': failure_message,
+            'message': '',
+            'token_rotated': None,
+        }
+    finally:
+        worker_conn.close()
+
+
+def _iter_refresh_execution(
+    accounts: List[sqlite3.Row],
+    log_refresh_type: str,
+    *,
+    conn: sqlite3.Connection,
+    delay_seconds: int = 0,
+    parallel_workers: int = REFRESH_PARALLEL_WORKERS_DEFAULT,
+    allow_stop: bool = True,
+):
+    """按配置串行或使用 ThreadPoolExecutor 并发执行批量账号令牌刷新。"""
+    total = len(accounts)
+    if total <= 0:
+        return
+
+    effective_workers = max(REFRESH_PARALLEL_WORKERS_MIN, min(int(parallel_workers or 1), total))
+    if effective_workers <= 1:
+        for index, account in enumerate(accounts, 1):
+            if allow_stop and is_token_refresh_stop_requested():
+                yield {'_kind': 'stopped'}
+                return
+
+            yield {'_kind': 'before_account', 'account': account, 'current': index}
+            result = refresh_outlook_account_token(account, log_refresh_type, db_conn=conn)
+            conn.commit()
+            yield {'_kind': 'after_account', 'account': account, 'result': result, 'current': index}
+
+            if allow_stop and is_token_refresh_stop_requested():
+                yield {'_kind': 'stopped'}
+                return
+
+            if index < total and delay_seconds > 0:
+                yield {'_kind': 'delay', 'seconds': delay_seconds}
+                if not wait_refresh_delay(delay_seconds):
+                    yield {'_kind': 'stopped'}
+                    return
+        return
+
+    accounts_iter = iter(enumerate(accounts, 1))
+    in_flight: Dict[Any, tuple[int, sqlite3.Row]] = {}
+    completed_count = 0
+
+    executor = ThreadPoolExecutor(max_workers=effective_workers, thread_name_prefix='token-refresh')
+    try:
+        def submit_available():
+            while len(in_flight) < effective_workers:
+                if allow_stop and is_token_refresh_stop_requested():
+                    break
+                try:
+                    dispatch_index, next_account = next(accounts_iter)
+                except StopIteration:
+                    break
+                future = executor.submit(_refresh_account_with_worker_db, next_account, log_refresh_type)
+                in_flight[future] = (dispatch_index, next_account)
+                yield {'_kind': 'before_account', 'account': next_account, 'current': dispatch_index}
+
+        yield from submit_available()
+        while in_flight:
+            done, _ = wait(in_flight.keys(), timeout=0.25, return_when=FIRST_COMPLETED)
+            if not done:
+                continue
+            for future in done:
+                _dispatch_index, done_account = in_flight.pop(future)
+                yield {'_kind': 'in_flight_popped', 'account': done_account}
+                result = future.result()
+                completed_count += 1
+                yield {'_kind': 'after_account', 'account': done_account, 'result': result, 'current': completed_count}
+            if not (allow_stop and is_token_refresh_stop_requested()):
+                yield from submit_available()
+
+        if allow_stop and is_token_refresh_stop_requested():
+            yield {'_kind': 'stopped'}
+    except GeneratorExit:
+        request_token_refresh_stop()
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
 def build_refresh_account_result_event(account, result: Dict[str, Any], current: int, total: int,
-                                       success_count: int, failed_count: int) -> Dict[str, Any]:
+                                       success_count: int, failed_count: int,
+                                       parallel_workers: int = REFRESH_PARALLEL_WORKERS_DEFAULT) -> Dict[str, Any]:
     return {
         'type': 'account_result',
         'current': current,
@@ -1385,19 +1679,26 @@ def build_refresh_account_result_event(account, result: Dict[str, Any], current:
         'warning': result.get('warning') or '',
         'success_count': success_count,
         'failed_count': failed_count,
+        'parallel_workers': max(REFRESH_PARALLEL_WORKERS_MIN, int(parallel_workers or REFRESH_PARALLEL_WORKERS_DEFAULT)),
     }
 
 
 def run_full_refresh(snapshot_trigger_type: str, log_refresh_type: str,
                      progress_callback=None, db_conn=None, *,
-                     due_only: bool = False) -> Dict[str, Any]:
+                     due_only: bool = False,
+                     parallel_workers: Any = None) -> Dict[str, Any]:
     lock_acquired = False
     owns_connection = db_conn is None
-    conn = db_conn or sqlite3.connect(DATABASE)
-    conn.execute('PRAGMA foreign_keys = ON')
-    conn.row_factory = sqlite3.Row
+    requested_workers = (
+        _parse_optional_refresh_parallel_workers(parallel_workers)
+        if owns_connection
+        else None
+    )
+    conn = db_conn or open_refresh_db_connection()
     accounts: List[sqlite3.Row] = []
     delay_seconds = 0
+    effective_workers = REFRESH_PARALLEL_WORKERS_DEFAULT
+    effective_delay_seconds = 0
     total = 0
     success_count = 0
     failed_count = 0
@@ -1420,6 +1721,12 @@ def run_full_refresh(snapshot_trigger_type: str, log_refresh_type: str,
         else:
             accounts = load_active_outlook_accounts_for_refresh(conn)
         delay_seconds = get_refresh_delay_seconds(conn)
+        effective_workers = _resolve_batch_refresh_workers(
+            requested_workers,
+            db_conn=conn,
+            force_serial=not owns_connection,
+        )
+        effective_delay_seconds = 0 if effective_workers > 1 else delay_seconds
         total = len(accounts)
 
         mark_token_refresh_snapshot_running(snapshot_trigger_type, total, conn)
@@ -1429,81 +1736,76 @@ def run_full_refresh(snapshot_trigger_type: str, log_refresh_type: str,
             progress_callback({
                 'type': 'start',
                 'total': total,
-                'delay_seconds': delay_seconds,
+                'delay_seconds': effective_delay_seconds,
+                'parallel_workers': effective_workers,
                 'refresh_type': snapshot_trigger_type,
                 'due_only': due_only,
                 'unknown_anchor_count': unknown_anchor_count,
             })
 
-        for index, account in enumerate(accounts, 1):
-            if is_token_refresh_stop_requested():
-                stopped_payload = finalize_stopped_full_refresh(
-                    conn,
-                    snapshot_trigger_type,
-                    total,
-                    success_count,
-                    failed_count,
-                    failed_list,
-                    delay_seconds
-                )
-                if progress_callback:
-                    progress_callback(stopped_payload)
-                return stopped_payload
+        with contextlib.closing(_iter_refresh_execution(
+            accounts,
+            log_refresh_type,
+            conn=conn,
+            delay_seconds=effective_delay_seconds,
+            parallel_workers=effective_workers,
+            allow_stop=True,
+        )) as steps:
+            for step in steps:
+                kind = step['_kind']
+                if kind == 'before_account':
+                    current_account = step['account']
+                    current_account_counted = False
+                    if progress_callback:
+                        progress_callback({
+                            'type': 'progress',
+                            'current': step['current'],
+                            'completed': success_count + failed_count,
+                            'total': total,
+                            'account_id': current_account['id'],
+                            'email': current_account['email'],
+                            'success_count': success_count,
+                            'failed_count': failed_count,
+                            'parallel_workers': effective_workers,
+                        })
+                    continue
 
-            current_account = account
-            current_account_counted = False
-            if progress_callback:
-                progress_callback({
-                    'type': 'progress',
-                    'current': index,
-                    'total': total,
-                    'account_id': account['id'],
-                    'email': account['email'],
-                    'success_count': success_count,
-                    'failed_count': failed_count,
-                })
+                if kind == 'in_flight_popped':
+                    current_account = step['account']
+                    current_account_counted = False
+                    continue
 
-            result = refresh_outlook_account_token(account, log_refresh_type, db_conn=conn)
-            conn.commit()
+                if kind == 'after_account':
+                    account = step['account']
+                    result = step['result']
+                    if result.get('success'):
+                        success_count += 1
+                    else:
+                        failed_count += 1
+                        failed_list.append({
+                            'id': account['id'],
+                            'email': account['email'],
+                            'error': result.get('error_message') or '未知错误',
+                        })
+                    if result.get('warning'):
+                        warning_count += 1
+                        if len(warnings) < 50:
+                            warnings.append({'email': account['email'], 'warning': result['warning']})
+                    current_account_counted = True
+                    if progress_callback:
+                        progress_callback(build_refresh_account_result_event(
+                            account, result, step['current'], total, success_count, failed_count,
+                            parallel_workers=effective_workers,
+                        ))
+                    current_account = None
+                    continue
 
-            if result.get('success'):
-                success_count += 1
-            else:
-                failed_count += 1
-                failed_list.append({
-                    'id': account['id'],
-                    'email': account['email'],
-                    'error': result.get('error_message') or '未知错误',
-                })
-            if result.get('warning'):
-                warning_count += 1
-                if len(warnings) < 50:
-                    warnings.append({'email': account['email'], 'warning': result['warning']})
-            current_account_counted = True
-            if progress_callback:
-                progress_callback(build_refresh_account_result_event(
-                    account, result, index, total, success_count, failed_count,
-                ))
-            if is_token_refresh_stop_requested():
-                stopped_payload = finalize_stopped_full_refresh(
-                    conn,
-                    snapshot_trigger_type,
-                    total,
-                    success_count,
-                    failed_count,
-                    failed_list,
-                    delay_seconds
-                )
-                if progress_callback:
-                    progress_callback(stopped_payload)
-                return stopped_payload
+                if kind == 'delay':
+                    if progress_callback:
+                        progress_callback({'type': 'delay', 'seconds': step['seconds']})
+                    continue
 
-            current_account = None
-
-            if index < total and delay_seconds > 0:
-                if progress_callback:
-                    progress_callback({'type': 'delay', 'seconds': delay_seconds})
-                if not wait_refresh_delay(delay_seconds):
+                if kind == 'stopped':
                     stopped_payload = finalize_stopped_full_refresh(
                         conn,
                         snapshot_trigger_type,
@@ -1511,7 +1813,8 @@ def run_full_refresh(snapshot_trigger_type: str, log_refresh_type: str,
                         success_count,
                         failed_count,
                         failed_list,
-                        delay_seconds
+                        effective_delay_seconds,
+                        parallel_workers=effective_workers,
                     )
                     if progress_callback:
                         progress_callback(stopped_payload)
@@ -1534,7 +1837,8 @@ def run_full_refresh(snapshot_trigger_type: str, log_refresh_type: str,
             'success_count': success_count,
             'failed_count': failed_count,
             'failed_list': failed_list,
-            'delay_seconds': delay_seconds,
+            'delay_seconds': effective_delay_seconds,
+            'parallel_workers': effective_workers,
             'refresh_type': snapshot_trigger_type,
             'due_only': due_only,
             'unknown_anchor_count': unknown_anchor_count,
@@ -1565,17 +1869,22 @@ def run_full_refresh(snapshot_trigger_type: str, log_refresh_type: str,
     finally:
         if owns_connection:
             conn.close()
-        clear_token_refresh_stop_request()
+        if lock_acquired:
+            clear_token_refresh_stop_request()
         release_token_refresh_run_lock(lock_acquired)
 
 
-def stream_full_refresh_events(snapshot_trigger_type: str, log_refresh_type: str, *, due_only: bool = False):
+def stream_full_refresh_events(snapshot_trigger_type: str, log_refresh_type: str, *,
+                               due_only: bool = False,
+                               parallel_workers: Any = None):
     import json
 
     conn = None
     lock_acquired = False
     accounts: List[sqlite3.Row] = []
     delay_seconds = 0
+    effective_workers = REFRESH_PARALLEL_WORKERS_DEFAULT
+    effective_delay_seconds = 0
     total = 0
     success_count = 0
     failed_count = 0
@@ -1587,12 +1896,16 @@ def stream_full_refresh_events(snapshot_trigger_type: str, log_refresh_type: str
     current_account_counted = False
 
     try:
+        requested_workers = _parse_optional_refresh_parallel_workers(parallel_workers)
+    except ValueError as exc:
+        yield f"data: {json.dumps({'type': 'error', 'message': str(exc), 'refresh_type': snapshot_trigger_type})}\n\n"
+        return
+
+    try:
         acquire_token_refresh_run_lock()
         lock_acquired = True
         clear_token_refresh_stop_request()
-        conn = sqlite3.connect(DATABASE)
-        conn.execute('PRAGMA foreign_keys = ON')
-        conn.row_factory = sqlite3.Row
+        conn = open_refresh_db_connection()
 
         cleanup_refresh_logs(conn)
         conn.commit()
@@ -1602,67 +1915,65 @@ def stream_full_refresh_events(snapshot_trigger_type: str, log_refresh_type: str
         else:
             accounts = load_active_outlook_accounts_for_refresh(conn)
         delay_seconds = get_refresh_delay_seconds(conn)
+        effective_workers = _resolve_batch_refresh_workers(requested_workers, db_conn=conn)
+        effective_delay_seconds = 0 if effective_workers > 1 else delay_seconds
         total = len(accounts)
 
         mark_token_refresh_snapshot_running(snapshot_trigger_type, total, conn)
         conn.commit()
-        yield f"data: {json.dumps({'type': 'start', 'total': total, 'delay_seconds': delay_seconds, 'refresh_type': snapshot_trigger_type, 'due_only': due_only, 'unknown_anchor_count': unknown_anchor_count})}\n\n"
+        yield f"data: {json.dumps({'type': 'start', 'total': total, 'delay_seconds': effective_delay_seconds, 'parallel_workers': effective_workers, 'refresh_type': snapshot_trigger_type, 'due_only': due_only, 'unknown_anchor_count': unknown_anchor_count})}\n\n"
 
-        for index, account in enumerate(accounts, 1):
-            if is_token_refresh_stop_requested():
-                stopped_payload = finalize_stopped_full_refresh(
-                    conn,
-                    snapshot_trigger_type,
-                    total,
-                    success_count,
-                    failed_count,
-                    failed_list,
-                    delay_seconds
-                )
-                yield f"data: {json.dumps(stopped_payload)}\n\n"
-                return
+        with contextlib.closing(_iter_refresh_execution(
+            accounts,
+            log_refresh_type,
+            conn=conn,
+            delay_seconds=effective_delay_seconds,
+            parallel_workers=effective_workers,
+            allow_stop=True,
+        )) as steps:
+            for step in steps:
+                kind = step['_kind']
+                if kind == 'before_account':
+                    current_account = step['account']
+                    current_account_counted = False
+                    yield f"data: {json.dumps({'type': 'progress', 'current': step['current'], 'completed': success_count + failed_count, 'total': total, 'account_id': current_account['id'], 'email': current_account['email'], 'success_count': success_count, 'failed_count': failed_count, 'parallel_workers': effective_workers})}\n\n"
+                    continue
 
-            current_account = account
-            current_account_counted = False
-            yield f"data: {json.dumps({'type': 'progress', 'current': index, 'total': total, 'account_id': account['id'], 'email': account['email'], 'success_count': success_count, 'failed_count': failed_count})}\n\n"
+                if kind == 'in_flight_popped':
+                    current_account = step['account']
+                    current_account_counted = False
+                    continue
 
-            result = refresh_outlook_account_token(account, log_refresh_type, db_conn=conn)
-            conn.commit()
+                if kind == 'after_account':
+                    account = step['account']
+                    result = step['result']
+                    if result.get('success'):
+                        success_count += 1
+                    else:
+                        failed_count += 1
+                        failed_list.append({
+                            'id': account['id'],
+                            'email': account['email'],
+                            'error': result.get('error_message') or '未知错误',
+                        })
+                    if result.get('warning'):
+                        warning_count += 1
+                        if len(warnings) < 50:
+                            warnings.append({'email': account['email'], 'warning': result['warning']})
+                    current_account_counted = True
+                    event = build_refresh_account_result_event(
+                        account, result, step['current'], total, success_count, failed_count,
+                        parallel_workers=effective_workers,
+                    )
+                    yield f"data: {json.dumps(event)}\n\n"
+                    current_account = None
+                    continue
 
-            if result.get('success'):
-                success_count += 1
-            else:
-                failed_count += 1
-                failed_list.append({
-                    'id': account['id'],
-                    'email': account['email'],
-                    'error': result.get('error_message') or '未知错误',
-                })
-            if result.get('warning'):
-                warning_count += 1
-                if len(warnings) < 50:
-                    warnings.append({'email': account['email'], 'warning': result['warning']})
-            current_account_counted = True
-            event = build_refresh_account_result_event(account, result, index, total, success_count, failed_count)
-            yield f"data: {json.dumps(event)}\n\n"
-            if is_token_refresh_stop_requested():
-                stopped_payload = finalize_stopped_full_refresh(
-                    conn,
-                    snapshot_trigger_type,
-                    total,
-                    success_count,
-                    failed_count,
-                    failed_list,
-                    delay_seconds
-                )
-                yield f"data: {json.dumps(stopped_payload)}\n\n"
-                return
+                if kind == 'delay':
+                    yield f"data: {json.dumps({'type': 'delay', 'seconds': step['seconds']})}\n\n"
+                    continue
 
-            current_account = None
-
-            if index < total and delay_seconds > 0:
-                yield f"data: {json.dumps({'type': 'delay', 'seconds': delay_seconds})}\n\n"
-                if not wait_refresh_delay(delay_seconds):
+                if kind == 'stopped':
                     stopped_payload = finalize_stopped_full_refresh(
                         conn,
                         snapshot_trigger_type,
@@ -1670,7 +1981,8 @@ def stream_full_refresh_events(snapshot_trigger_type: str, log_refresh_type: str
                         success_count,
                         failed_count,
                         failed_list,
-                        delay_seconds
+                        effective_delay_seconds,
+                        parallel_workers=effective_workers,
                     )
                     yield f"data: {json.dumps(stopped_payload)}\n\n"
                     return
@@ -1685,7 +1997,27 @@ def stream_full_refresh_events(snapshot_trigger_type: str, log_refresh_type: str
             conn
         )
         conn.commit()
-        yield f"data: {json.dumps({'type': 'complete', 'total': total, 'success_count': success_count, 'failed_count': failed_count, 'failed_list': failed_list, 'delay_seconds': delay_seconds, 'refresh_type': snapshot_trigger_type, 'due_only': due_only, 'unknown_anchor_count': unknown_anchor_count, 'warning_count': warning_count, 'warnings': warnings})}\n\n"
+        yield f"data: {json.dumps({'type': 'complete', 'total': total, 'success_count': success_count, 'failed_count': failed_count, 'failed_list': failed_list, 'delay_seconds': effective_delay_seconds, 'parallel_workers': effective_workers, 'refresh_type': snapshot_trigger_type, 'due_only': due_only, 'unknown_anchor_count': unknown_anchor_count, 'warning_count': warning_count, 'warnings': warnings})}\n\n"
+    except GeneratorExit:
+        request_token_refresh_stop()
+        if conn is not None and lock_acquired:
+            try:
+                finalize_stopped_full_refresh(
+                    conn,
+                    snapshot_trigger_type,
+                    total,
+                    success_count,
+                    failed_count,
+                    failed_list,
+                    effective_delay_seconds,
+                    parallel_workers=effective_workers,
+                )
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        raise
     except TokenRefreshInProgressError as exc:
         yield f"data: {json.dumps({'type': 'conflict', 'message': str(exc), 'refresh_type': snapshot_trigger_type})}\n\n"
     except Exception as exc:
@@ -1709,17 +2041,20 @@ def stream_full_refresh_events(snapshot_trigger_type: str, log_refresh_type: str
     finally:
         if conn is not None:
             conn.close()
-        clear_token_refresh_stop_request()
+        if lock_acquired:
+            clear_token_refresh_stop_request()
         release_token_refresh_run_lock(lock_acquired)
 
 
-def stream_failed_refresh_events():
+def stream_failed_refresh_events(*, parallel_workers: Any = None):
     import json
 
     conn = None
     lock_acquired = False
     accounts: List[sqlite3.Row] = []
     delay_seconds = 0
+    effective_workers = REFRESH_PARALLEL_WORKERS_DEFAULT
+    effective_delay_seconds = 0
     total = 0
     success_count = 0
     failed_count = 0
@@ -1728,61 +2063,82 @@ def stream_failed_refresh_events():
     current_account_counted = False
 
     try:
+        requested_workers = _parse_optional_refresh_parallel_workers(parallel_workers)
+    except ValueError as exc:
+        yield f"data: {json.dumps({'type': 'error', 'message': str(exc), 'refresh_type': 'retry_failed'})}\n\n"
+        return
+
+    try:
         acquire_token_refresh_run_lock()
         lock_acquired = True
         clear_token_refresh_stop_request()
-        conn = sqlite3.connect(DATABASE)
-        conn.execute('PRAGMA foreign_keys = ON')
-        conn.row_factory = sqlite3.Row
+        conn = open_refresh_db_connection()
 
         cleanup_refresh_logs(conn)
         conn.commit()
 
         accounts = load_failed_outlook_accounts_for_refresh(conn)
         delay_seconds = get_refresh_delay_seconds(conn)
+        effective_workers = _resolve_batch_refresh_workers(requested_workers, db_conn=conn)
+        effective_delay_seconds = 0 if effective_workers > 1 else delay_seconds
         total = len(accounts)
 
-        yield f"data: {json.dumps({'type': 'start', 'total': total, 'delay_seconds': delay_seconds, 'refresh_type': 'retry_failed'})}\n\n"
+        yield f"data: {json.dumps({'type': 'start', 'total': total, 'delay_seconds': effective_delay_seconds, 'parallel_workers': effective_workers, 'refresh_type': 'retry_failed'})}\n\n"
 
-        for index, account in enumerate(accounts, 1):
-            if is_token_refresh_stop_requested():
-                yield f"data: {json.dumps(build_stopped_refresh_payload(total, success_count, failed_count, failed_list, delay_seconds=delay_seconds, refresh_type='retry_failed'))}\n\n"
-                return
+        with contextlib.closing(_iter_refresh_execution(
+            accounts,
+            'retry',
+            conn=conn,
+            delay_seconds=effective_delay_seconds,
+            parallel_workers=effective_workers,
+            allow_stop=True,
+        )) as steps:
+            for step in steps:
+                kind = step['_kind']
+                if kind == 'before_account':
+                    current_account = step['account']
+                    current_account_counted = False
+                    yield f"data: {json.dumps({'type': 'progress', 'current': step['current'], 'completed': success_count + failed_count, 'total': total, 'account_id': current_account['id'], 'email': current_account['email'], 'success_count': success_count, 'failed_count': failed_count, 'parallel_workers': effective_workers})}\n\n"
+                    continue
 
-            current_account = account
-            current_account_counted = False
-            yield f"data: {json.dumps({'type': 'progress', 'current': index, 'total': total, 'account_id': account['id'], 'email': account['email'], 'success_count': success_count, 'failed_count': failed_count})}\n\n"
+                if kind == 'in_flight_popped':
+                    current_account = step['account']
+                    current_account_counted = False
+                    continue
 
-            result = refresh_outlook_account_token(account, 'retry', db_conn=conn)
-            conn.commit()
+                if kind == 'after_account':
+                    account = step['account']
+                    result = step['result']
+                    if result.get('success'):
+                        success_count += 1
+                    else:
+                        failed_count += 1
+                        failed_list.append({
+                            'id': account['id'],
+                            'email': account['email'],
+                            'error': result.get('error_message') or '未知错误',
+                        })
+                    current_account_counted = True
+                    event = build_refresh_account_result_event(
+                        account, result, step['current'], total, success_count, failed_count,
+                        parallel_workers=effective_workers,
+                    )
+                    yield f"data: {json.dumps(event)}\n\n"
+                    current_account = None
+                    continue
 
-            if result.get('success'):
-                success_count += 1
-            else:
-                failed_count += 1
-                failed_list.append({
-                    'id': account['id'],
-                    'email': account['email'],
-                    'error': result.get('error_message') or '未知错误',
-                })
-            current_account_counted = True
+                if kind == 'delay':
+                    yield f"data: {json.dumps({'type': 'delay', 'seconds': step['seconds'], 'refresh_type': 'retry_failed'})}\n\n"
+                    continue
 
-            event = build_refresh_account_result_event(account, result, index, total, success_count, failed_count)
-            yield f"data: {json.dumps(event)}\n\n"
-
-            if is_token_refresh_stop_requested():
-                yield f"data: {json.dumps(build_stopped_refresh_payload(total, success_count, failed_count, failed_list, delay_seconds=delay_seconds, refresh_type='retry_failed'))}\n\n"
-                return
-
-            current_account = None
-
-            if index < total and delay_seconds > 0:
-                yield f"data: {json.dumps({'type': 'delay', 'seconds': delay_seconds, 'refresh_type': 'retry_failed'})}\n\n"
-                if not wait_refresh_delay(delay_seconds):
-                    yield f"data: {json.dumps(build_stopped_refresh_payload(total, success_count, failed_count, failed_list, delay_seconds=delay_seconds, refresh_type='retry_failed'))}\n\n"
+                if kind == 'stopped':
+                    yield f"data: {json.dumps(build_stopped_refresh_payload(total, success_count, failed_count, failed_list, delay_seconds=effective_delay_seconds, refresh_type='retry_failed', parallel_workers=effective_workers))}\n\n"
                     return
 
-        yield f"data: {json.dumps({'type': 'complete', 'total': total, 'success_count': success_count, 'failed_count': failed_count, 'failed_list': failed_list, 'delay_seconds': delay_seconds, 'refresh_type': 'retry_failed'})}\n\n"
+        yield f"data: {json.dumps({'type': 'complete', 'total': total, 'success_count': success_count, 'failed_count': failed_count, 'failed_list': failed_list, 'delay_seconds': effective_delay_seconds, 'parallel_workers': effective_workers, 'refresh_type': 'retry_failed'})}\n\n"
+    except GeneratorExit:
+        request_token_refresh_stop()
+        raise
     except TokenRefreshInProgressError as exc:
         yield f"data: {json.dumps({'type': 'conflict', 'message': str(exc), 'refresh_type': 'retry_failed'})}\n\n"
     except Exception as exc:
@@ -1805,7 +2161,8 @@ def stream_failed_refresh_events():
     finally:
         if conn is not None:
             conn.close()
-        clear_token_refresh_stop_request()
+        if lock_acquired:
+            clear_token_refresh_stop_request()
         release_token_refresh_run_lock(lock_acquired)
 
 
@@ -1842,8 +2199,13 @@ def prune_expired_selected_refresh_tasks(now: float) -> None:
         selected_refresh_tasks.pop(task_id, None)
 
 
-def create_selected_refresh_task(account_ids: List[int]) -> str:
+def create_selected_refresh_task(account_ids: List[int], parallel_workers: Any = None) -> str:
     now = time.time()
+    normalized_workers = (
+        parse_refresh_parallel_workers_input(parallel_workers)
+        if parallel_workers not in (None, '')
+        else None
+    )
     with selected_refresh_tasks_lock:
         prune_expired_selected_refresh_tasks(now)
         while True:
@@ -1852,12 +2214,13 @@ def create_selected_refresh_task(account_ids: List[int]) -> str:
                 break
         selected_refresh_tasks[task_id] = {
             'account_ids': list(account_ids),
+            'parallel_workers': normalized_workers,
             'created_at': now,
         }
     return task_id
 
 
-def pop_selected_refresh_task(task_id: str) -> Optional[List[int]]:
+def pop_selected_refresh_task(task_id: str) -> Optional[Dict[str, Any]]:
     normalized_task_id = str(task_id or '').strip()
     if not normalized_task_id:
         return None
@@ -1869,14 +2232,17 @@ def pop_selected_refresh_task(task_id: str) -> Optional[List[int]]:
 
     if not task:
         return None
-    return normalize_refresh_account_ids(task.get('account_ids') or [])
+    return {
+        'account_ids': normalize_refresh_account_ids(task.get('account_ids') or []),
+        'parallel_workers': task.get('parallel_workers'),
+    }
 
 
 def stream_selected_refresh_task_events(task_id: str):
     import json
 
-    account_ids = pop_selected_refresh_task(task_id)
-    if account_ids is None:
+    task = pop_selected_refresh_task(task_id)
+    if task is None:
         payload = {
             'type': 'error',
             'message': '刷新任务不存在或已过期',
@@ -1885,16 +2251,21 @@ def stream_selected_refresh_task_events(task_id: str):
         yield f"data: {json.dumps(payload)}\n\n"
         return
 
-    yield from stream_selected_refresh_events(account_ids)
+    yield from stream_selected_refresh_events(
+        task['account_ids'],
+        parallel_workers=task.get('parallel_workers'),
+    )
 
 
-def stream_selected_refresh_events(account_ids: List[int]):
+def stream_selected_refresh_events(account_ids: List[int], *, parallel_workers: Any = None):
     import json
 
     conn = None
     lock_acquired = False
     accounts: List[sqlite3.Row] = []
     delay_seconds = 0
+    effective_workers = REFRESH_PARALLEL_WORKERS_DEFAULT
+    effective_delay_seconds = 0
     total = 0
     success_count = 0
     failed_count = 0
@@ -1907,61 +2278,82 @@ def stream_selected_refresh_events(account_ids: List[int]):
         return
 
     try:
+        requested_workers = _parse_optional_refresh_parallel_workers(parallel_workers)
+    except ValueError as exc:
+        yield f"data: {json.dumps({'type': 'error', 'message': str(exc), 'refresh_type': 'manual_selected'})}\n\n"
+        return
+
+    try:
         acquire_token_refresh_run_lock()
         lock_acquired = True
         clear_token_refresh_stop_request()
-        conn = sqlite3.connect(DATABASE)
-        conn.execute('PRAGMA foreign_keys = ON')
-        conn.row_factory = sqlite3.Row
+        conn = open_refresh_db_connection()
 
         cleanup_refresh_logs(conn)
         conn.commit()
 
         accounts = load_selected_outlook_accounts_for_refresh(conn, account_ids)
         delay_seconds = get_refresh_delay_seconds(conn)
+        effective_workers = _resolve_batch_refresh_workers(requested_workers, db_conn=conn)
+        effective_delay_seconds = 0 if effective_workers > 1 else delay_seconds
         total = len(accounts)
 
-        yield f"data: {json.dumps({'type': 'start', 'total': total, 'delay_seconds': delay_seconds, 'refresh_type': 'manual_selected'})}\n\n"
+        yield f"data: {json.dumps({'type': 'start', 'total': total, 'delay_seconds': effective_delay_seconds, 'parallel_workers': effective_workers, 'refresh_type': 'manual_selected'})}\n\n"
 
-        for index, account in enumerate(accounts, 1):
-            if is_token_refresh_stop_requested():
-                yield f"data: {json.dumps(build_stopped_refresh_payload(total, success_count, failed_count, failed_list, delay_seconds=delay_seconds, refresh_type='manual_selected'))}\n\n"
-                return
+        with contextlib.closing(_iter_refresh_execution(
+            accounts,
+            'manual_selected',
+            conn=conn,
+            delay_seconds=effective_delay_seconds,
+            parallel_workers=effective_workers,
+            allow_stop=True,
+        )) as steps:
+            for step in steps:
+                kind = step['_kind']
+                if kind == 'before_account':
+                    current_account = step['account']
+                    current_account_counted = False
+                    yield f"data: {json.dumps({'type': 'progress', 'current': step['current'], 'completed': success_count + failed_count, 'total': total, 'account_id': current_account['id'], 'email': current_account['email'], 'success_count': success_count, 'failed_count': failed_count, 'parallel_workers': effective_workers})}\n\n"
+                    continue
 
-            current_account = account
-            current_account_counted = False
-            yield f"data: {json.dumps({'type': 'progress', 'current': index, 'total': total, 'account_id': account['id'], 'email': account['email'], 'success_count': success_count, 'failed_count': failed_count})}\n\n"
+                if kind == 'in_flight_popped':
+                    current_account = step['account']
+                    current_account_counted = False
+                    continue
 
-            result = refresh_outlook_account_token(account, 'manual_selected', db_conn=conn)
-            conn.commit()
+                if kind == 'after_account':
+                    account = step['account']
+                    result = step['result']
+                    if result.get('success'):
+                        success_count += 1
+                    else:
+                        failed_count += 1
+                        failed_list.append({
+                            'id': account['id'],
+                            'email': account['email'],
+                            'error': result.get('error_message') or '未知错误',
+                        })
+                    current_account_counted = True
+                    event = build_refresh_account_result_event(
+                        account, result, step['current'], total, success_count, failed_count,
+                        parallel_workers=effective_workers,
+                    )
+                    yield f"data: {json.dumps(event)}\n\n"
+                    current_account = None
+                    continue
 
-            if result.get('success'):
-                success_count += 1
-            else:
-                failed_count += 1
-                failed_list.append({
-                    'id': account['id'],
-                    'email': account['email'],
-                    'error': result.get('error_message') or '未知错误',
-                })
-            current_account_counted = True
+                if kind == 'delay':
+                    yield f"data: {json.dumps({'type': 'delay', 'seconds': step['seconds'], 'refresh_type': 'manual_selected'})}\n\n"
+                    continue
 
-            event = build_refresh_account_result_event(account, result, index, total, success_count, failed_count)
-            yield f"data: {json.dumps(event)}\n\n"
-
-            if is_token_refresh_stop_requested():
-                yield f"data: {json.dumps(build_stopped_refresh_payload(total, success_count, failed_count, failed_list, delay_seconds=delay_seconds, refresh_type='manual_selected'))}\n\n"
-                return
-
-            current_account = None
-
-            if index < total and delay_seconds > 0:
-                yield f"data: {json.dumps({'type': 'delay', 'seconds': delay_seconds, 'refresh_type': 'manual_selected'})}\n\n"
-                if not wait_refresh_delay(delay_seconds):
-                    yield f"data: {json.dumps(build_stopped_refresh_payload(total, success_count, failed_count, failed_list, delay_seconds=delay_seconds, refresh_type='manual_selected'))}\n\n"
+                if kind == 'stopped':
+                    yield f"data: {json.dumps(build_stopped_refresh_payload(total, success_count, failed_count, failed_list, delay_seconds=effective_delay_seconds, refresh_type='manual_selected', parallel_workers=effective_workers))}\n\n"
                     return
 
-        yield f"data: {json.dumps({'type': 'complete', 'total': total, 'success_count': success_count, 'failed_count': failed_count, 'failed_list': failed_list, 'delay_seconds': delay_seconds, 'refresh_type': 'manual_selected'})}\n\n"
+        yield f"data: {json.dumps({'type': 'complete', 'total': total, 'success_count': success_count, 'failed_count': failed_count, 'failed_list': failed_list, 'delay_seconds': effective_delay_seconds, 'parallel_workers': effective_workers, 'refresh_type': 'manual_selected'})}\n\n"
+    except GeneratorExit:
+        request_token_refresh_stop()
+        raise
     except TokenRefreshInProgressError as exc:
         yield f"data: {json.dumps({'type': 'conflict', 'message': str(exc), 'refresh_type': 'manual_selected'})}\n\n"
     except Exception as exc:
@@ -1993,7 +2385,8 @@ def stream_selected_refresh_events(account_ids: List[int]):
     finally:
         if conn is not None:
             conn.close()
-        clear_token_refresh_stop_request()
+        if lock_acquired:
+            clear_token_refresh_stop_request()
         release_token_refresh_run_lock(lock_acquired)
 
 
@@ -2001,7 +2394,19 @@ def stream_selected_refresh_events(account_ids: List[int]):
 @login_required
 def api_refresh_all_accounts():
     """刷新所有账号的 token（流式响应，实时返回进度）"""
-    return Response(stream_full_refresh_events('manual_all', 'manual'), mimetype='text/event-stream')
+    try:
+        requested_workers = _parse_optional_refresh_parallel_workers(request.args.get('parallel_workers'))
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    return Response(
+        stream_full_refresh_events(
+            'manual_all',
+            'manual',
+            parallel_workers=requested_workers,
+        ),
+        mimetype='text/event-stream',
+        headers=SSE_RESPONSE_HEADERS,
+    )
 
 
 @app.route('/api/accounts/<int:account_id>/retry-refresh', methods=['POST'])
@@ -2015,7 +2420,15 @@ def api_retry_refresh_account(account_id):
 @login_required
 def api_refresh_failed_accounts_stream():
     """流式重试所有失败账号"""
-    return Response(stream_failed_refresh_events(), mimetype='text/event-stream')
+    try:
+        requested_workers = _parse_optional_refresh_parallel_workers(request.args.get('parallel_workers'))
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    return Response(
+        stream_failed_refresh_events(parallel_workers=requested_workers),
+        mimetype='text/event-stream',
+        headers=SSE_RESPONSE_HEADERS,
+    )
 
 
 @app.route('/api/accounts/refresh-selected-stream', methods=['POST'])
@@ -2027,7 +2440,11 @@ def api_create_refresh_selected_accounts_stream_task():
     if not account_ids:
         return jsonify({'success': False, 'error': '请选择要刷新的账号'})
 
-    task_id = create_selected_refresh_task(account_ids)
+    raw_parallel_workers = data.get('parallel_workers') if isinstance(data, dict) else None
+    try:
+        task_id = create_selected_refresh_task(account_ids, parallel_workers=raw_parallel_workers)
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
     return jsonify({
         'success': True,
         'task_id': task_id,
@@ -2039,46 +2456,85 @@ def api_create_refresh_selected_accounts_stream_task():
 @login_required
 def api_refresh_selected_accounts_task_stream(task_id):
     """订阅选中账号流式刷新任务。"""
-    return Response(stream_selected_refresh_task_events(task_id), mimetype='text/event-stream')
+    return Response(
+        stream_selected_refresh_task_events(task_id),
+        mimetype='text/event-stream',
+        headers=SSE_RESPONSE_HEADERS,
+    )
 
 
 @app.route('/api/accounts/refresh-selected-stream', methods=['GET'])
 @login_required
 def api_refresh_selected_accounts_stream():
     """选中账号流式刷新需先通过 POST 初始化任务。"""
-    return Response(stream_selected_refresh_task_events(''), mimetype='text/event-stream')
+    return Response(
+        stream_selected_refresh_task_events(''),
+        mimetype='text/event-stream',
+        headers=SSE_RESPONSE_HEADERS,
+    )
 
 
 @app.route('/api/accounts/refresh-failed', methods=['POST'])
 @login_required
 def api_refresh_failed_accounts():
     """重试所有失败的账号"""
+    data = request.get_json(silent=True) or {}
+    raw_parallel_workers = data.get('parallel_workers') if isinstance(data, dict) else None
+    requested_workers = None
+    if raw_parallel_workers not in (None, ''):
+        try:
+            requested_workers = parse_refresh_parallel_workers_input(raw_parallel_workers)
+        except ValueError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 400
+
     cleanup_refresh_logs()
     db = get_db()
+    effective_workers = _resolve_batch_refresh_workers(requested_workers, db_conn=db)
     accounts = load_failed_outlook_accounts_for_refresh(db)
 
     success_count = 0
     failed_count = 0
     failed_list = []
 
-    for account in accounts:
-        result = refresh_outlook_account_token(account, 'retry')
-        if result['success']:
-            success_count += 1
-        else:
-            failed_count += 1
-            failed_list.append({
-                'id': account['id'],
-                'email': account['email'],
-                'error': result.get('error_message') or '未知错误'
-            })
+    if accounts:
+        lock_acquired = False
+        try:
+            acquire_token_refresh_run_lock()
+            lock_acquired = True
+            with contextlib.closing(_iter_refresh_execution(
+                accounts,
+                'retry',
+                conn=db,
+                delay_seconds=0,
+                parallel_workers=effective_workers,
+                allow_stop=False,
+            )) as steps:
+                for step in steps:
+                    if step['_kind'] != 'after_account':
+                        continue
+                    account = step['account']
+                    result = step['result']
+                    if result['success']:
+                        success_count += 1
+                    else:
+                        failed_count += 1
+                        failed_list.append({
+                            'id': account['id'],
+                            'email': account['email'],
+                            'error': result.get('error_message') or '未知错误'
+                        })
+        except TokenRefreshInProgressError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 409
+        finally:
+            release_token_refresh_run_lock(lock_acquired)
 
     return jsonify({
         'success': True,
         'total': len(accounts),
         'success_count': success_count,
         'failed_count': failed_count,
-        'failed_list': failed_list
+        'failed_list': failed_list,
+        'parallel_workers': effective_workers,
     })
 
 
@@ -2086,15 +2542,24 @@ def api_refresh_failed_accounts():
 @login_required
 def api_trigger_scheduled_refresh():
     """手动触发定时刷新（支持强制刷新）"""
-    import json
+    try:
+        requested_workers = _parse_optional_refresh_parallel_workers(request.args.get('parallel_workers'))
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
 
     force = request.args.get('force', 'false').lower() == 'true'
 
     snapshot_type = 'manual_all' if force else 'scheduled'
     log_type = 'manual' if force else 'scheduled'
     return Response(
-        stream_full_refresh_events(snapshot_type, log_type, due_only=not force),
+        stream_full_refresh_events(
+            snapshot_type,
+            log_type,
+            due_only=not force,
+            parallel_workers=requested_workers,
+        ),
         mimetype='text/event-stream',
+        headers=SSE_RESPONSE_HEADERS,
     )
 
 
@@ -2479,12 +2944,32 @@ def delete_emails_graph(client_id: str, refresh_token: str, message_ids: List[st
 
         # 构造 batch 请求 body
         batch_requests = []
+        valid_batch_indices = set()
         for idx, msg_id in enumerate(batch):
+            try:
+                rel_url = _build_graph_message_url(msg_id, relative=True)
+            except ValueError as exc:
+                failed_count += 1
+                errors.append({
+                    'id': str(msg_id),
+                    'error': build_error_payload(
+                        'EMAIL_DELETE_INVALID',
+                        '邮件标识无效',
+                        'ValidationError',
+                        400,
+                        str(exc),
+                    ),
+                })
+                continue
+            valid_batch_indices.add(idx)
             batch_requests.append({
                 "id": str(idx),
                 "method": "DELETE",
-                "url": f"/me/messages/{msg_id}"
+                "url": rel_url,
             })
+
+        if not batch_requests:
+            continue
 
         try:
             response = request_with_proxy_failover(
@@ -2497,7 +2982,7 @@ def delete_emails_graph(client_id: str, refresh_token: str, message_ids: List[st
                 fallback_proxy_urls=fallback_proxy_urls,
             )
         except Exception as exc:
-            failed_count += len(batch)
+            failed_count += len(valid_batch_indices)
             error_payload = build_error_payload(
                 'EMAIL_DELETE_FAILED',
                 '删除邮件失败',
@@ -2505,11 +2990,14 @@ def delete_emails_graph(client_id: str, refresh_token: str, message_ids: List[st
                 500,
                 str(exc),
             )
-            errors.extend({'id': str(message_id), 'error': error_payload} for message_id in batch)
+            errors.extend(
+                {'id': str(batch[idx]), 'error': error_payload}
+                for idx in sorted(valid_batch_indices)
+            )
             continue
 
         if response.status_code != 200:
-            failed_count += len(batch)
+            failed_count += len(valid_batch_indices)
             error_payload = build_error_payload(
                 'EMAIL_DELETE_FAILED',
                 '删除邮件失败',
@@ -2517,19 +3005,48 @@ def delete_emails_graph(client_id: str, refresh_token: str, message_ids: List[st
                 response.status_code,
                 get_response_details(response),
             )
-            errors.extend({'id': str(message_id), 'error': error_payload} for message_id in batch)
+            errors.extend(
+                {'id': str(batch[idx]), 'error': error_payload}
+                for idx in sorted(valid_batch_indices)
+            )
             continue
 
-        results = response.json().get("responses", [])
-        for res in results:
-            msg_id = batch[int(res['id'])]
-            status_code = int(res.get('status') or 0)
+        try:
+            payload_json = response.json()
+        except Exception as exc:
+            failed_count += len(valid_batch_indices)
+            error_payload = build_error_payload(
+                'EMAIL_DELETE_FAILED',
+                '删除邮件失败',
+                type(exc).__name__,
+                502,
+                str(exc),
+            )
+            errors.extend(
+                {'id': str(batch[idx]), 'error': error_payload}
+                for idx in sorted(valid_batch_indices)
+            )
+            continue
+
+        raw_responses = payload_json.get("responses", []) if isinstance(payload_json, dict) else []
+        response_map = {
+            str(item.get('id')): item
+            for item in (raw_responses if isinstance(raw_responses, list) else [])
+            if isinstance(item, dict) and item.get('id') is not None
+        }
+        for idx in sorted(valid_batch_indices):
+            msg_id = batch[idx]
+            res = response_map.get(str(idx))
+            try:
+                status_code = int((res or {}).get('status') or 0)
+            except (TypeError, ValueError):
+                status_code = 0
             if status_code in (200, 204):
                 success_count += 1
                 deleted_ids.append(str(msg_id))
             else:
                 failed_count += 1
-                error_body = res.get('body') or ''
+                error_body = (res or {}).get('body') or ''
                 if is_graph_delete_reauthorization_error(status_code, error_body):
                     message = '删除邮件失败：账号缺少邮件写权限（Mail.ReadWrite）或授权已失效，请对该账号重新授权后重试'
                     code = 'EMAIL_DELETE_REAUTH_REQUIRED'
@@ -2559,7 +3076,8 @@ def delete_emails_graph(client_id: str, refresh_token: str, message_ids: List[st
 
 def delete_emails_imap(email_addr: str, client_id: str, refresh_token: str, message_ids: List[str], server: str,
                        proxy_url: str = None, fallback_proxy_urls: List[str] = None,
-                       items: List[Dict[str, Any]] = None) -> Dict[str, Any]:
+                       items: List[Dict[str, Any]] = None,
+                       account_record: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """通过 OAuth IMAP 删除邮件（永久删除）。"""
     normalized_items = list(items or [])
     if not normalized_items:
@@ -2581,6 +3099,7 @@ def delete_emails_imap(email_addr: str, client_id: str, refresh_token: str, mess
         server,
         proxy_url,
         fallback_proxy_urls,
+        account_record=account_record,
     )
     if result.get('errors') and not result.get('error'):
         first_error = result['errors'][0]
@@ -2732,17 +3251,20 @@ def mark_retained_normal_mail_rows_read(account: Dict[str, Any], items: List[Dic
 
 
 def get_successfully_deleted_message_ids(result: Dict[str, Any], requested_ids: List[str]) -> List[str]:
-    if not (result or {}).get('success'):
+    if not isinstance(result, dict):
         return []
 
     for field_name in ('deleted_ids', 'updated_ids'):
         explicit_ids = [
             str(message_id or '').strip()
-            for message_id in (result or {}).get(field_name) or []
+            for message_id in result.get(field_name) or []
             if str(message_id or '').strip()
         ]
         if explicit_ids:
             return list(dict.fromkeys(explicit_ids))
+
+    if not result.get('success'):
+        return []
 
     normalized_requested = [
         str(message_id or '').strip()
@@ -2752,8 +3274,8 @@ def get_successfully_deleted_message_ids(result: Dict[str, Any], requested_ids: 
     if not normalized_requested:
         return []
 
-    success_count = int((result or {}).get('success_count', len(normalized_requested)) or 0)
-    failed_count = int((result or {}).get('failed_count', 0) or 0)
+    success_count = int(result.get('success_count', len(normalized_requested)) or 0)
+    failed_count = int(result.get('failed_count', 0) or 0)
     if failed_count == 0 and success_count == len(normalized_requested):
         return list(dict.fromkeys(normalized_requested))
     return []
@@ -2761,7 +3283,7 @@ def get_successfully_deleted_message_ids(result: Dict[str, Any], requested_ids: 
 
 def delete_retained_normal_mail_rows(account: Dict[str, Any], requested_ids: List[str],
                                      result: Dict[str, Any], fallback_id_mode: str = '',
-                                     db=None) -> int:
+                                     db=None, items: Optional[List[Dict[str, str]]] = None) -> int:
     account_id = int((account or {}).get('id') or 0)
     deleted_ids = get_successfully_deleted_message_ids(result, requested_ids)
     if not account_id or not deleted_ids:
@@ -2770,6 +3292,33 @@ def delete_retained_normal_mail_rows(account: Dict[str, Any], requested_ids: Lis
     database = db or get_db()
     id_mode = str(fallback_id_mode or '').strip().lower()
     deleted_count = 0
+    deleted_id_set = set(deleted_ids)
+
+    if items:
+        seen_specs = set()
+        for item in items:
+            message_id = str((item or {}).get('id') or '').strip()
+            if message_id not in deleted_id_set:
+                continue
+            folder_name = normalize_folder_name((item or {}).get('folder', '')) if (item or {}).get('folder') else ''
+            item_id_mode = str((item or {}).get('id_mode') or id_mode or '').strip().lower()
+            spec = (message_id, folder_name, item_id_mode)
+            if spec in seen_specs:
+                continue
+            seen_specs.add(spec)
+            sql = 'DELETE FROM retained_normal_mail_messages WHERE account_id = ? AND provider_message_id = ?'
+            params: List[Any] = [account_id, message_id]
+            if folder_name and folder_name != 'all':
+                sql += ' AND folder = ?'
+                params.append(folder_name)
+            if item_id_mode:
+                sql += ' AND id_mode = ?'
+                params.append(item_id_mode)
+            cursor = database.execute(sql, params)
+            deleted_count += max(0, cursor.rowcount or 0)
+        database.commit()
+        return deleted_count
+
     for message_id in deleted_ids:
         if id_mode:
             cursor = database.execute(
@@ -2870,6 +3419,7 @@ def delete_imap_account_emails(account: Dict[str, Any], items: List[Dict[str, st
         [item['id'] for item in items],
         result,
         fallback_id_mode='uid',
+        items=items,
     )
     return result
 
@@ -2889,6 +3439,7 @@ def delete_graph_items(account: Dict[str, Any], items: List[Dict[str, str]],
         [item['id'] for item in items],
         result,
         fallback_id_mode='graph',
+        items=items,
     )
     return result
 
@@ -2904,6 +3455,7 @@ def delete_oauth_imap_items(account: Dict[str, Any], items: List[Dict[str, str]]
         proxy_url,
         fallback_proxy_urls,
         items=items,
+        account_record=account,
     )
     if not result.get('success') and result.get('success_count', 0) == 0:
         result = delete_emails_imap(
@@ -2915,12 +3467,14 @@ def delete_oauth_imap_items(account: Dict[str, Any], items: List[Dict[str, str]]
             proxy_url,
             fallback_proxy_urls,
             items=items,
+            account_record=account,
         )
     delete_retained_normal_mail_rows(
         account,
         [item['id'] for item in items],
         result,
         fallback_id_mode='uid',
+        items=items,
     )
     return result
 
@@ -2956,7 +3510,8 @@ def merge_move_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
 def move_emails_graph(client_id: str, refresh_token: str, items: List[Dict[str, str]],
                       destination: str = 'inbox', proxy_url: str = None,
                       fallback_proxy_urls: List[str] = None,
-                      account: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                      account: Optional[Dict[str, Any]] = None,
+                      source_folder: Optional[str] = None) -> Dict[str, Any]:
     """通过 Graph API 批量移动邮件（$batch，每批 20 个）。"""
     access_token = get_access_token_graph(
         client_id, refresh_token, proxy_url, fallback_proxy_urls,
@@ -2989,16 +3544,35 @@ def move_emails_graph(client_id: str, refresh_token: str, items: List[Dict[str, 
     message_ids = [str(item.get('id') or '').strip() for item in items or []]
     for start in range(0, len(message_ids), batch_size):
         batch = message_ids[start:start + batch_size]
-        batch_requests = [
-            {
+        batch_requests = []
+        valid_indices = set()
+        for index, message_id in enumerate(batch):
+            try:
+                rel_msg_url = _build_graph_message_url(
+                    message_id,
+                    mail_folder=source_folder,
+                    relative=True,
+                )
+            except ValueError as exc:
+                failed_count += 1
+                errors.append({
+                    'id': message_id,
+                    'error': build_error_payload(
+                        'EMAIL_MOVE_INVALID', '邮件标识无效', 'ValidationError', 400, str(exc)
+                    ),
+                })
+                continue
+            valid_indices.add(index)
+            batch_requests.append({
                 'id': str(index),
                 'method': 'POST',
-                'url': f'/me/messages/{quote(message_id, safe="")}/move',
+                'url': f'{rel_msg_url}/move',
                 'headers': {'Content-Type': 'application/json'},
                 'body': {'destinationId': destination},
-            }
-            for index, message_id in enumerate(batch)
-        ]
+            })
+
+        if not batch_requests:
+            continue
 
         try:
             response = request_with_proxy_failover(
@@ -3011,35 +3585,64 @@ def move_emails_graph(client_id: str, refresh_token: str, items: List[Dict[str, 
                 fallback_proxy_urls=fallback_proxy_urls,
             )
         except Exception as exc:
-            failed_count += len(batch)
+            failed_count += len(valid_indices)
             error_payload = build_error_payload(
                 'EMAIL_MOVE_FAILED', '移动邮件失败', type(exc).__name__, 500, str(exc)
             )
-            errors.extend({'id': message_id, 'error': error_payload} for message_id in batch)
+            errors.extend(
+                {'id': batch[index], 'error': error_payload}
+                for index in sorted(valid_indices)
+            )
             continue
 
         if response.status_code != 200:
-            failed_count += len(batch)
+            failed_count += len(valid_indices)
             error_payload = build_error_payload(
                 'EMAIL_MOVE_FAILED', '移动邮件失败', 'GraphAPIError',
                 response.status_code, get_response_details(response),
             )
-            errors.extend({'id': message_id, 'error': error_payload} for message_id in batch)
+            errors.extend(
+                {'id': batch[index], 'error': error_payload}
+                for index in sorted(valid_indices)
+            )
             continue
 
-        for sub_response in response.json().get('responses', []):
-            message_id = batch[int(sub_response['id'])]
-            status_code = int(sub_response.get('status') or 0)
+        try:
+            payload_json = response.json()
+        except Exception as exc:
+            failed_count += len(valid_indices)
+            error_payload = build_error_payload(
+                'EMAIL_MOVE_FAILED', '移动邮件失败', type(exc).__name__, 502, str(exc)
+            )
+            errors.extend(
+                {'id': batch[index], 'error': error_payload}
+                for index in sorted(valid_indices)
+            )
+            continue
+
+        raw_responses = payload_json.get('responses', []) if isinstance(payload_json, dict) else []
+        response_map = {
+            str(sub_response.get('id')): sub_response
+            for sub_response in (raw_responses if isinstance(raw_responses, list) else [])
+            if isinstance(sub_response, dict) and sub_response.get('id') is not None
+        }
+        for index in sorted(valid_indices):
+            message_id = batch[index]
+            sub_response = response_map.get(str(index))
+            try:
+                status_code = int((sub_response or {}).get('status') or 0)
+            except (TypeError, ValueError):
+                status_code = 0
             if status_code in (200, 201):
                 success_count += 1
                 moved_ids.append(message_id)
-                body = sub_response.get('body') or {}
+                body = (sub_response or {}).get('body') or {}
                 if isinstance(body, dict) and body.get('id'):
                     new_message_ids.append(str(body['id']))
                 continue
 
             failed_count += 1
-            error_body = sub_response.get('body') or ''
+            error_body = (sub_response or {}).get('body') or ''
             if is_graph_delete_reauthorization_error(status_code, error_body):
                 message = '移动邮件失败：账号缺少邮件写权限（Mail.ReadWrite）或授权已失效，请重新授权后重试'
                 code = 'EMAIL_MOVE_REAUTH_REQUIRED'
@@ -3066,7 +3669,8 @@ def move_emails_graph(client_id: str, refresh_token: str, items: List[Dict[str, 
 
 
 def move_account_emails_to_folder(account: Dict[str, Any], items: List[Dict[str, str]],
-                                  destination: str = 'inbox') -> Dict[str, Any]:
+                                  destination: str = 'inbox', *,
+                                  source_folder: Optional[str] = None) -> Dict[str, Any]:
     """按账号类型 / id_mode 选择 Graph 或 IMAP 通道把邮件搬到目标文件夹。"""
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
@@ -3082,7 +3686,8 @@ def move_account_emails_to_folder(account: Dict[str, Any], items: List[Dict[str,
             proxy_url=proxy_url,
         )
 
-    graph_items, imap_items = split_email_action_items_by_method(items, 'graph')
+    preferred_method = 'imap' if get_account_authorization_type(account) == 'imap' else 'graph'
+    graph_items, imap_items = split_email_action_items_by_method(items, preferred_method)
     results: List[Dict[str, Any]] = []
     if graph_items:
         results.append(move_emails_graph(
@@ -3093,6 +3698,7 @@ def move_account_emails_to_folder(account: Dict[str, Any], items: List[Dict[str,
             proxy_url=proxy_url,
             fallback_proxy_urls=fallback_proxy_urls,
             account=account,
+            source_folder=source_folder,
         ))
     if imap_items:
         imap_result = move_emails_imap_batch(
@@ -3162,13 +3768,31 @@ def delete_retained_normal_mail_rows_after_move(account: Dict[str, Any],
     return deleted_count
 
 
+def _verify_icloud_hme_action_items(account: Dict[str, Any], items: List[Dict[str, str]],
+                                    fallback_method: str = 'graph') -> Optional[Dict[str, Any]]:
+    if not (account or {}).get('icloud_address'):
+        return None
+    for item in items or []:
+        checked = fetch_email_detail_for_account(
+            account,
+            item.get('id', ''),
+            item.get('method') or fallback_method,
+            item.get('folder') or 'inbox',
+            item.get('id_mode') or '',
+        )
+        if not checked.get('success'):
+            return {
+                'success': False,
+                'error': checked.get('error') or '邮件不属于该隐藏地址或缺少收件证据',
+            }
+    return None
+
+
 @app.route('/api/emails/not-junk', methods=['POST'])
 @login_required
 def api_mark_emails_not_junk():
     """把垃圾邮件标记为非垃圾（移回收件箱）。"""
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict):
-        data = {}
+    data = get_request_json_dict() or {}
     email_addr = str(data.get('email') or '').strip()
     raw_items = data.get('items') if data.get('items') is not None else data.get('ids', [])
     items = normalize_email_action_items(raw_items, 'junkemail')
@@ -3180,8 +3804,11 @@ def api_mark_emails_not_junk():
     account = get_account_by_email(email_addr)
     if not account:
         return jsonify({'success': False, 'error': '账号不存在'}), 404
+    hme_error = _verify_icloud_hme_action_items(account, items, fallback_method=str(data.get('method') or 'graph'))
+    if hme_error:
+        return jsonify(hme_error), 403
 
-    result = move_account_emails_to_folder(account, items, 'inbox')
+    result = move_account_emails_to_folder(account, items, 'inbox', source_folder='junkemail')
     result['cached_rows_deleted'] = delete_retained_normal_mail_rows_after_move(account, items, result)
     status_code = 200
     if not result.get('success'):
@@ -3564,6 +4191,35 @@ def resolve_retained_normal_mail_detail_key(account_id: int, folder: str,
     }
 
 
+def _resolve_existing_retained_folder(account_id: int, provider_message_id: str,
+                                      request_message_id: str, id_mode: str,
+                                      detail_source: str, db=None) -> str:
+    database = db or get_db()
+    candidates = [value for value in dict.fromkeys([str(provider_message_id or '').strip(), str(request_message_id or '').strip()]) if value]
+    if not candidates:
+        return 'inbox'
+    placeholders = ','.join('?' for _ in candidates)
+    rows = database.execute(
+        f'''
+        SELECT folder, id_mode
+        FROM retained_normal_mail_messages
+        WHERE account_id = ?
+          AND folder IN ('inbox', 'junkemail', 'deleteditems')
+          AND provider_message_id IN ({placeholders})
+        ORDER BY COALESCE(updated_at, created_at) DESC, id DESC
+        ''',
+        [account_id, *candidates],
+    ).fetchall()
+    if not rows:
+        return 'inbox'
+    preferred_modes = retained_detail_preferred_id_modes(id_mode, detail_source)
+    for mode in preferred_modes:
+        for row in rows:
+            if str(row['id_mode'] or '').strip().lower() == mode:
+                return str(row['folder'])
+    return str(rows[0]['folder'] or 'inbox')
+
+
 def build_retained_normal_mail_detail_row(account: Dict[str, Any], folder: str,
                                           request_message_id: str, detail: Dict[str, Any],
                                           id_mode: str, detail_source: str,
@@ -3573,6 +4229,19 @@ def build_retained_normal_mail_detail_row(account: Dict[str, Any], folder: str,
         return None
 
     storage_folder = normalize_folder_name(folder)
+    if storage_folder == 'all':
+        detail_folder = normalize_folder_name(detail.get('folder', '')) if detail.get('folder') else ''
+        if detail_folder in {'inbox', 'junkemail', 'deleteditems'}:
+            storage_folder = detail_folder
+        else:
+            storage_folder = _resolve_existing_retained_folder(
+                account_id,
+                str(detail.get('id') or '').strip(),
+                request_message_id,
+                id_mode,
+                detail_source,
+                db=db,
+            )
     key = resolve_retained_normal_mail_detail_key(
         account_id, storage_folder, request_message_id, detail, id_mode, detail_source, db=db
     )
@@ -3650,26 +4319,33 @@ def upsert_retained_normal_mail_detail(account: Dict[str, Any], folder: str,
 
 
 def format_graph_email_detail(detail: Dict[str, Any], attachments: List[Dict[str, Any]]) -> Dict[str, Any]:
+    detail_dict = detail if isinstance(detail, dict) else {}
+    from_info = detail_dict.get('from') if isinstance(detail_dict.get('from'), dict) else {}
+    from_email = from_info.get('emailAddress') if isinstance(from_info.get('emailAddress'), dict) else {}
+    body_info = detail_dict.get('body') if isinstance(detail_dict.get('body'), dict) else {}
+    to_recipients = detail_dict.get('toRecipients') if isinstance(detail_dict.get('toRecipients'), list) else []
+    cc_recipients = detail_dict.get('ccRecipients') if isinstance(detail_dict.get('ccRecipients'), list) else []
+    headers = detail_dict.get('internetMessageHeaders') if isinstance(detail_dict.get('internetMessageHeaders'), list) else []
     return {
-        'id': detail.get('id'),
-        'internetMessageHeaders': detail.get('internetMessageHeaders', []),
-        'subject': detail.get('subject', '无主题'),
-        'from': detail.get('from', {}).get('emailAddress', {}).get('address', '未知'),
+        'id': detail_dict.get('id'),
+        'internetMessageHeaders': headers,
+        'subject': detail_dict.get('subject') or '无主题',
+        'from': from_email.get('address') or '未知',
         'to': ', '.join([
-            r.get('emailAddress', {}).get('address', '')
-            for r in detail.get('toRecipients', [])
-            if r.get('emailAddress', {}).get('address', '')
+            ((r.get('emailAddress') or {}).get('address') or '')
+            for r in to_recipients
+            if isinstance(r, dict) and ((r.get('emailAddress') or {}).get('address') or '')
         ]),
         'cc': ', '.join([
-            r.get('emailAddress', {}).get('address', '')
-            for r in detail.get('ccRecipients', [])
-            if r.get('emailAddress', {}).get('address', '')
+            ((r.get('emailAddress') or {}).get('address') or '')
+            for r in cc_recipients
+            if isinstance(r, dict) and ((r.get('emailAddress') or {}).get('address') or '')
         ]),
-        'date': detail.get('receivedDateTime', ''),
-        'body': detail.get('body', {}).get('content', ''),
-        'body_type': detail.get('body', {}).get('contentType', 'text'),
+        'date': detail_dict.get('receivedDateTime') or '',
+        'body': body_info.get('content') or '',
+        'body_type': body_info.get('contentType') or 'text',
         'attachments': attachments,
-        'has_attachments': bool(attachments or detail.get('hasAttachments')),
+        'has_attachments': bool(attachments or detail_dict.get('hasAttachments')),
     }
 
 def build_retained_detail_success_response(account: Dict[str, Any], folder: str,
@@ -3708,10 +4384,13 @@ def fetch_imap_account_detail_response(account: Dict[str, Any], folder: str,
 
 def fetch_graph_detail_response(account: Dict[str, Any], folder: str,
                                 message_id: str, method: str, id_mode: str,
-                                proxy_url: str, fallback_proxy_urls: List[str]) -> Dict[str, Any]:
+                                proxy_url: str, fallback_proxy_urls: List[str], *,
+                                confine_graph_folder: bool = False) -> Dict[str, Any]:
+    target_mail_folder = folder if confine_graph_folder else None
     detail_result = get_email_detail_graph_result(
         account['client_id'], account['refresh_token'], message_id, proxy_url, fallback_proxy_urls,
         account=account,
+        mail_folder=target_mail_folder,
     )
     if not detail_result.get('success'):
         return {
@@ -3733,6 +4412,7 @@ def fetch_graph_detail_response(account: Dict[str, Any], folder: str,
         attachments = get_email_attachments_graph(
             account['client_id'], account['refresh_token'], message_id, proxy_url, fallback_proxy_urls,
             account=account,
+            mail_folder=target_mail_folder,
         ) or []
     email_detail = format_graph_email_detail(detail, attachments)
     return build_retained_detail_success_response(
@@ -3778,10 +4458,23 @@ def fetch_oauth_imap_detail_response(account: Dict[str, Any], folder: str,
 
 def parse_non_negative_int(raw_value: Any, default: int, max_value: Optional[int] = None) -> int:
     try:
+        if isinstance(raw_value, bool):
+            raise ValueError
         value = int(raw_value)
     except (TypeError, ValueError):
         value = default
     value = max(0, value)
+    return min(value, max_value) if max_value is not None else value
+
+
+def parse_positive_int(raw_value: Any, default: int, max_value: Optional[int] = None) -> int:
+    try:
+        if isinstance(raw_value, bool):
+            raise ValueError
+        value = int(raw_value)
+    except (TypeError, ValueError):
+        value = default
+    value = max(1, value)
     return min(value, max_value) if max_value is not None else value
 
 
@@ -4042,17 +4735,17 @@ def email_matches_local_retention_filters(item: Dict[str, Any], subject_contains
     sender = str(item.get('from', '') or '')
     preview = str(item.get('body_preview', '') or '')
     body = strip_html_content(str(item.get('body', '') or ''))
-    if subject_contains and subject_contains not in subject.lower():
+    if subject_contains and subject_contains.casefold() not in subject.casefold():
         return False
-    if from_contains and from_contains not in sender.lower():
+    if from_contains and from_contains.casefold() not in sender.casefold():
         return False
     if not keyword:
         return True
-    return keyword in '\n'.join([subject, preview, body]).lower()
+    return keyword.casefold() in '\n'.join([subject, preview, body]).casefold()
 
 
 def retained_mail_like_param(value: str) -> str:
-    return f'%{escape_sql_like_literal(str(value or "").lower())}%'
+    return f'%{escape_sql_like_literal(str(value or "").casefold())}%'
 
 
 def register_retained_mail_sql_functions(db) -> None:
@@ -4060,6 +4753,12 @@ def register_retained_mail_sql_functions(db) -> None:
         'retained_mail_strip_html',
         1,
         lambda value: strip_html_content(str(value or ''))
+    )
+    db.create_function(
+        'PY_CASEFOLD',
+        1,
+        lambda value: '' if value is None else str(value).casefold(),
+        deterministic=True,
     )
 
 
@@ -4069,18 +4768,18 @@ def build_retained_mail_filter_sql(subject_contains: str = '',
     clauses = []
     params: List[Any] = []
     if subject_contains:
-        clauses.append("LOWER(COALESCE(subject, '')) LIKE ? ESCAPE '\\'")
+        clauses.append("PY_CASEFOLD(COALESCE(subject, '')) LIKE ? ESCAPE '\\'")
         params.append(retained_mail_like_param(subject_contains))
     if from_contains:
-        clauses.append("LOWER(COALESCE(sender, '')) LIKE ? ESCAPE '\\'")
+        clauses.append("PY_CASEFOLD(COALESCE(sender, '')) LIKE ? ESCAPE '\\'")
         params.append(retained_mail_like_param(from_contains))
     if keyword:
         keyword_param = retained_mail_like_param(keyword)
         clauses.append(
             """(
-                LOWER(COALESCE(subject, '')) LIKE ? ESCAPE '\\'
-                OR LOWER(COALESCE(body_preview, '')) LIKE ? ESCAPE '\\'
-                OR LOWER(retained_mail_strip_html(COALESCE(body, ''))) LIKE ? ESCAPE '\\'
+                PY_CASEFOLD(COALESCE(subject, '')) LIKE ? ESCAPE '\\'
+                OR PY_CASEFOLD(COALESCE(body_preview, '')) LIKE ? ESCAPE '\\'
+                OR PY_CASEFOLD(retained_mail_strip_html(COALESCE(body, ''))) LIKE ? ESCAPE '\\'
             )"""
         )
         params.extend([keyword_param, keyword_param, keyword_param])
@@ -4121,7 +4820,7 @@ def fetch_retained_normal_mail_list(account: Dict[str, Any], folder: str,
         id DESC
     '''
     db = get_db()
-    if keyword:
+    if subject_contains or from_contains or keyword:
         register_retained_mail_sql_functions(db)
     filter_sql, filter_params = build_retained_mail_filter_sql(
         subject_contains, from_contains, keyword
@@ -4180,21 +4879,31 @@ def fetch_retained_normal_mail_list(account: Dict[str, Any], folder: str,
 
 
 def format_graph_email_item(item: Dict[str, Any], folder: str) -> Dict[str, Any]:
+    item_dict = item if isinstance(item, dict) else {}
+    from_info = item_dict.get('from') if isinstance(item_dict.get('from'), dict) else {}
+    from_email = from_info.get('emailAddress') if isinstance(from_info.get('emailAddress'), dict) else {}
+    to_recipients = item_dict.get('toRecipients') if isinstance(item_dict.get('toRecipients'), list) else []
+    cc_recipients = item_dict.get('ccRecipients') if isinstance(item_dict.get('ccRecipients'), list) else []
+    headers = item_dict.get('internetMessageHeaders') if isinstance(item_dict.get('internetMessageHeaders'), list) else []
     return normalize_email_list_item({
-        'id': item.get('id'),
-        'internetMessageHeaders': item.get('internetMessageHeaders', []),
-        'cc': ', '.join(r.get('emailAddress', {}).get('address', '') for r in item.get('ccRecipients', [])),
-        'subject': item.get('subject', '无主题'),
-        'from': item.get('from', {}).get('emailAddress', {}).get('address', '未知'),
+        'id': item_dict.get('id'),
+        'internetMessageHeaders': headers,
+        'cc': ', '.join(
+            ((r.get('emailAddress') or {}).get('address') or '')
+            for r in cc_recipients
+            if isinstance(r, dict) and ((r.get('emailAddress') or {}).get('address') or '')
+        ),
+        'subject': item_dict.get('subject') or '无主题',
+        'from': from_email.get('address') or '未知',
         'to': ', '.join([
-            recipient.get('emailAddress', {}).get('address', '')
-            for recipient in (item.get('toRecipients') or [])
-            if recipient.get('emailAddress', {}).get('address', '')
+            ((recipient.get('emailAddress') or {}).get('address') or '')
+            for recipient in to_recipients
+            if isinstance(recipient, dict) and ((recipient.get('emailAddress') or {}).get('address') or '')
         ]),
-        'date': item.get('receivedDateTime', ''),
-        'is_read': item.get('isRead', False),
-        'has_attachments': item.get('hasAttachments', False),
-        'body_preview': item.get('bodyPreview', ''),
+        'date': item_dict.get('receivedDateTime') or '',
+        'is_read': bool(item_dict.get('isRead', False)),
+        'has_attachments': bool(item_dict.get('hasAttachments', False)),
+        'body_preview': item_dict.get('bodyPreview') or '',
         'folder': folder,
         'id_mode': 'graph',
     }, folder)
@@ -4368,7 +5077,7 @@ def get_outlook_mail_channel_order(account: Dict[str, Any]) -> tuple[str, ...]:
 
 def record_outlook_mail_channel(account: Dict[str, Any], channel: str) -> None:
     """记录实际成功的 Outlook OAuth 邮件通道；写库失败不影响取信结果。"""
-    if account.get('_disable_authorization_type_record'):
+    if account.get('_disable_authorization_type_record') or disable_authorization_type_record_context.get():
         return
     try:
         record_account_authorization_type(account, channel)
@@ -4428,12 +5137,13 @@ def fetch_account_folder_emails(account: Dict[str, Any], folder: str, skip: int,
             account=account,
         )
         if graph_result.get('success'):
-            record_outlook_mail_channel(account, 'graph')
+            if int(top or 0) > 0:
+                record_outlook_mail_channel(account, 'graph')
             return {
                 'success': True,
                 'emails': [format_graph_email_item(item, folder_name) for item in graph_result.get('emails', [])],
                 'method': 'Graph API',
-                'has_more': len(graph_result.get('emails', [])) >= top,
+                'has_more': bool(int(top or 0) > 0 and len(graph_result.get('emails', [])) >= top),
                 'request_method': 'graph',
             }
         graph_error = graph_result.get('error')
@@ -4505,21 +5215,31 @@ def fetch_account_emails(account: Dict[str, Any], folder: str, skip: int, top: i
         }
 
     if folder_name == 'all':
-        merged_top = max(1, min(100, top * 2))
+        safe_skip = max(0, int(skip or 0))
+        safe_top = max(1, int(top or 20))
+        per_folder_top = safe_skip + safe_top
         folder_jobs = ('inbox', 'junkemail')
         results = {}
         executor = ThreadPoolExecutor(max_workers=len(folder_jobs), thread_name_prefix='mail-folder-fetch')
-        account['_disable_authorization_type_record'] = True
+
+        def _fetch_folder_in_worker(target_folder: str) -> Dict[str, Any]:
+            ctx = app.app_context() if not has_app_context() else contextlib.nullcontext()
+            with ctx:
+                token = disable_authorization_type_record_context.set(True)
+                try:
+                    return fetch_account_folder_emails(
+                        account,
+                        target_folder,
+                        0,
+                        per_folder_top,
+                        proxy_url,
+                        fallback_proxy_urls,
+                    )
+                finally:
+                    disable_authorization_type_record_context.reset(token)
+
         future_map = {
-            folder_job: executor.submit(
-                fetch_account_folder_emails,
-                account,
-                folder_job,
-                skip,
-                top,
-                proxy_url,
-                fallback_proxy_urls,
-            )
+            folder_job: executor.submit(_fetch_folder_in_worker, folder_job)
             for folder_job in folder_jobs
         }
         try:
@@ -4554,7 +5274,6 @@ def fetch_account_emails(account: Dict[str, Any], folder: str, skip: int, top: i
                     )
                 }
         finally:
-            account.pop('_disable_authorization_type_record', None)
             executor.shutdown(wait=False, cancel_futures=True)
 
         successful = [result for result in results.values() if result.get('success')]
@@ -4572,8 +5291,8 @@ def fetch_account_emails(account: Dict[str, Any], folder: str, skip: int, top: i
 
         return merge_folder_results(
             results,
-            0,
-            merged_top
+            safe_skip,
+            safe_top,
         )
 
     return fetch_account_folder_emails(account, folder_name, skip, top, proxy_url, fallback_proxy_urls)
@@ -4599,10 +5318,10 @@ def api_get_emails(email_addr):
     local_retention_request = is_local_retention_request()
     if local_retention_request:
         skip = parse_non_negative_int(request.args.get('skip', 0), 0)
-        top = parse_non_negative_int(request.args.get('top', 20), 20)
+        top = min(parse_non_negative_int(request.args.get('top', 20), 20), 200)
         return jsonify(fetch_retained_normal_mail_list(account, folder, skip, top))
     skip = parse_non_negative_int(request.args.get('skip', 0), 0)
-    top = parse_non_negative_int(request.args.get('top', 20), 20, 50)
+    top = min(parse_non_negative_int(request.args.get('top', 20), 20), 50)
     result = fetch_account_emails(account, folder, skip, top)
     return jsonify(result)
 
@@ -4700,6 +5419,8 @@ def api_send_outlook_graph_mail():
     if result.get('success'):
         return jsonify(result), 202
     status_code = int((result.get('error') or {}).get('status') or 502)
+    if status_code < 400 or status_code > 599:
+        status_code = 502
     return jsonify(result), status_code
 
 
@@ -4707,7 +5428,9 @@ def api_send_outlook_graph_mail():
 @login_required
 def api_mark_emails_read():
     """批量标记邮件为已读"""
-    data = request.json or {}
+    data = get_request_json_dict()
+    if data is None:
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     email_addr = str(data.get('email') or '').strip()
     method = str(data.get('method') or 'graph').strip().lower()
     fallback_folder = normalize_folder_name(data.get('folder', 'inbox'))
@@ -4719,6 +5442,9 @@ def api_mark_emails_read():
     account = get_account_by_email(email_addr)
     if not account:
         return jsonify({'success': False, 'error': '账号不存在'})
+    hme_error = _verify_icloud_hme_action_items(account, items, fallback_method=method)
+    if hme_error:
+        return jsonify(hme_error), 403
 
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
@@ -4738,7 +5464,7 @@ def api_mark_emails_read():
 @login_required
 def api_retain_email_bodies():
     """按服务器端上限为已保留的普通邮箱列表行补齐正文。"""
-    data = request.json or {}
+    data = get_request_json_dict() or {}
     email_addr = str(data.get('email') or '').strip()
     fallback_folder = normalize_folder_name(data.get('folder', 'inbox'))
     fallback_method = str(data.get('method') or 'graph').strip().lower()
@@ -4764,6 +5490,9 @@ def api_retain_email_bodies():
             'results': [],
             'errors': [],
         })
+    hme_error = _verify_icloud_hme_action_items(account, items, fallback_method=fallback_method)
+    if hme_error:
+        return jsonify(hme_error), 403
 
     return jsonify(retain_normal_mail_bodies(account, items))
 
@@ -4772,9 +5501,7 @@ def api_retain_email_bodies():
 @login_required
 def api_delete_emails():
     """批量删除邮件（永久删除）"""
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict):
-        data = {}
+    data = get_request_json_dict() or {}
     email_addr = str(data.get('email') or '').strip()
     method = str(data.get('method') or 'graph').strip().lower()
     fallback_folder = normalize_folder_name(data.get('folder', 'inbox'))
@@ -4786,6 +5513,9 @@ def api_delete_emails():
     account = get_account_by_email(email_addr)
     if not account:
         return jsonify({'success': False, 'error': '账号不存在'})
+    hme_error = _verify_icloud_hme_action_items(account, items, fallback_method=method)
+    if hme_error:
+        return jsonify(hme_error), 403
 
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
@@ -4813,6 +5543,13 @@ def api_delete_emails():
 
 
 
+def normalize_remote_mail_method(method: Any) -> str:
+    raw = str(method or 'graph').strip().lower()
+    if 'imap' in raw:
+        return 'imap'
+    return 'graph'
+
+
 @app.route('/api/email/<email_addr>/<path:message_id>/raw')
 @login_required
 def api_get_raw_email(email_addr, message_id):
@@ -4822,13 +5559,17 @@ def api_get_raw_email(email_addr, message_id):
     if not account:
         return jsonify({'success': False, 'error': '账号不存在'})
 
-    method = request.args.get('method', 'graph')
+    method = normalize_remote_mail_method(request.args.get('method', 'graph'))
     id_mode = str(request.args.get('id_mode') or '').strip().lower()
     if id_mode == 'sequence':
         return jsonify(imap_identity_error_result(ImapMessageIdentityError()))
     folder = normalize_folder_name(request.args.get('folder', 'inbox'))
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
+
+    msg_id_str = str(message_id or '').strip()
+    is_encoded_imap_id = msg_id_str.startswith('imap:')
+    is_imap_uid_like = is_encoded_imap_id or msg_id_str.isdigit()
 
     raw_content = None
     if account.get('account_type') == 'imap':
@@ -4843,27 +5584,7 @@ def api_get_raw_email(email_addr, message_id):
             proxy_url,
             preferred_id_mode=id_mode or 'uid',
         )
-    elif method == 'graph':
-        raw_content = get_raw_email_graph(
-            account['client_id'],
-            account['refresh_token'],
-            message_id,
-            proxy_url,
-            fallback_proxy_urls,
-            account=account,
-        )
-        if raw_content is None:
-            raw_content = get_raw_email_imap(
-                account['email'],
-                account['client_id'],
-                account['refresh_token'],
-                message_id,
-                folder,
-                proxy_url,
-                fallback_proxy_urls,
-                account_record=account,
-            )
-    else:
+    elif method == 'imap' or id_mode == 'uid' or is_encoded_imap_id:
         raw_content = get_raw_email_imap(
             account['email'],
             account['client_id'],
@@ -4874,6 +5595,26 @@ def api_get_raw_email(email_addr, message_id):
             fallback_proxy_urls,
             account_record=account,
         )
+    else:
+        raw_content = get_raw_email_graph(
+            account['client_id'],
+            account['refresh_token'],
+            message_id,
+            proxy_url,
+            fallback_proxy_urls,
+            account=account,
+        )
+        if raw_content is None and id_mode != 'graph' and is_imap_uid_like:
+            raw_content = get_raw_email_imap(
+                account['email'],
+                account['client_id'],
+                account['refresh_token'],
+                message_id,
+                folder,
+                proxy_url,
+                fallback_proxy_urls,
+                account_record=account,
+            )
 
     if raw_content is None:
         return jsonify({'success': False, 'error': '获取原始邮件失败'})
@@ -4913,19 +5654,21 @@ def normalize_email_detail_error(error: Any, fallback_message: str = '获取邮�
 
 def fetch_email_detail_for_account(account, message_id, method='graph', folder='inbox',
                                    id_mode='', prefer_local=False, strict_id_mode=False,
-                                   force_method=False):
+                                   force_method=False, confine_graph_folder=False):
     if str(id_mode or '').strip().lower() == 'sequence':
         return imap_identity_error_result(ImapMessageIdentityError())
     if account.get('icloud_address'):
         primary = dict(account)
         address = primary.pop('icloud_address')
         result = fetch_email_detail_for_account(primary, message_id, method, folder, id_mode,
-            prefer_local=prefer_local, strict_id_mode=strict_id_mode, force_method=force_method)
+            prefer_local=prefer_local, strict_id_mode=strict_id_mode, force_method=force_method,
+            confine_graph_folder=confine_graph_folder)
         if result.get('success') and belongs_to(result.get('email', {}), address):
             return result
         if prefer_local and result.get('source') == 'local_retention':
             return fetch_email_detail_for_account(account, message_id, method, folder, id_mode,
-                prefer_local=False, strict_id_mode=strict_id_mode, force_method=force_method)
+                prefer_local=False, strict_id_mode=strict_id_mode, force_method=force_method,
+                confine_graph_folder=confine_graph_folder)
         return {'success': False, 'error': '邮件不属于该隐藏地址或缺少收件证据', 'code': 'ICLOUD_MESSAGE_NOT_FOUND'}
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
@@ -4951,9 +5694,11 @@ def fetch_email_detail_for_account(account, message_id, method='graph', folder='
 
     attempts: Dict[str, Any] = {}
     stored_channel = get_account_authorization_type(account)
-    method_name = str(method or 'graph').strip().lower()
+    method_name = normalize_remote_mail_method(method)
     if force_method and method_name in {'graph', 'imap'}:
         channel_order = (method_name,)
+    elif str(message_id or '').strip().startswith('imap:'):
+        channel_order = ('imap',)
     elif stored_channel:
         channel_order = get_outlook_mail_channel_order(account)
     elif method_name == 'imap':
@@ -4964,8 +5709,10 @@ def fetch_email_detail_for_account(account, message_id, method='graph', folder='
 
     for channel in channel_order:
         if channel == 'graph':
+            graph_kw = {'confine_graph_folder': True} if confine_graph_folder else {}
             graph_result = fetch_graph_detail_response(
-                account, folder, message_id, 'graph', id_mode, proxy_url, fallback_proxy_urls
+                account, folder, message_id, 'graph', id_mode, proxy_url, fallback_proxy_urls,
+                **graph_kw,
             )
             if graph_result.get('success'):
                 if not force_method:
@@ -5083,28 +5830,33 @@ def get_email_attachment_metadata_for_download(account, method, message_id, fold
             return {'success': True, 'attachments': detail_result.get('email', {}).get('attachments', [])}
         return {'success': False, 'error': detail_result.get('error', '获取附件列表失败')}
 
-    if method == 'graph':
+    if normalize_remote_mail_method(method) == 'graph':
         attachments = get_email_attachments_graph(
             account['client_id'],
             account['refresh_token'],
             message_id,
             proxy_url,
             fallback_proxy_urls,
+            account=account,
         )
         if attachments is None:
             return {'success': False, 'error': '获取附件列表失败'}
         return {'success': True, 'attachments': attachments}
 
-    detail = get_email_detail_imap(
-        account['email'],
-        account['client_id'],
-        account['refresh_token'],
-        message_id,
-        folder,
-        proxy_url,
-        fallback_proxy_urls,
-        id_mode or 'uid',
-    )
+    ctx_token = oauth_imap_account_record_context.set(account)
+    try:
+        detail = get_email_detail_imap(
+            account['email'],
+            account['client_id'],
+            account['refresh_token'],
+            message_id,
+            folder,
+            proxy_url,
+            fallback_proxy_urls,
+            id_mode or 'uid',
+        )
+    finally:
+        oauth_imap_account_record_context.reset(ctx_token)
     if detail:
         return {'success': True, 'attachments': detail.get('attachments', [])}
     return {'success': False, 'error': '获取附件列表失败'}

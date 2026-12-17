@@ -12,7 +12,7 @@
         let groupTree = [];
 
         function shouldShowGroupDescriptions() {
-            return localStorage.getItem(GROUP_DESCRIPTION_VISIBILITY_STORAGE_KEY) === 'true';
+            return safeStorageGet(GROUP_DESCRIPTION_VISIBILITY_STORAGE_KEY) === 'true';
         }
 
         function syncGroupDescriptionVisibilityButton() {
@@ -27,7 +27,7 @@
 
         function toggleGroupDescriptionVisibility() {
             const visible = !shouldShowGroupDescriptions();
-            localStorage.setItem(GROUP_DESCRIPTION_VISIBILITY_STORAGE_KEY, String(visible));
+            safeStorageSet(GROUP_DESCRIPTION_VISIBILITY_STORAGE_KEY, String(visible));
             syncGroupDescriptionVisibilityButton();
             renderGroupList(groups);
         }
@@ -126,15 +126,15 @@
         }
 
         function isGroupCollapsed(groupId) {
-            return localStorage.getItem(`${GROUP_COLLAPSED_STORAGE_PREFIX}${groupId}`) === '1';
+            return safeStorageGet(`${GROUP_COLLAPSED_STORAGE_PREFIX}${groupId}`) === '1';
         }
 
         function setGroupCollapsed(groupId, collapsed) {
             const key = `${GROUP_COLLAPSED_STORAGE_PREFIX}${groupId}`;
             if (collapsed) {
-                localStorage.setItem(key, '1');
+                safeStorageSet(key, '1');
             } else {
-                localStorage.removeItem(key);
+                safeStorageRemove(key);
             }
         }
 
@@ -268,7 +268,7 @@
 
                     // 获取本地缓存的分组 ID（如果有的话）
                     if (!currentGroupId) {
-                        const savedGroupId = localStorage.getItem('outlook_last_group_id');
+                        const savedGroupId = safeStorageGet('outlook_last_group_id');
                         if (savedGroupId) {
                             currentGroupId = parseInt(savedGroupId);
                         } else if (groups.length > 0) {
@@ -363,7 +363,7 @@
                           onclick="handleGroupClick(event, ${group.id})">
                         <div class="group-row-1">
                             ${hasChildren && !isTempGroup ? `<button type="button" class="group-toggle ${collapsed ? 'collapsed' : ''}" onclick="toggleGroupCollapsed(event, ${group.id})" title="${collapsed ? '展开' : '折叠'}">▾</button>` : '<span class="group-toggle-spacer"></span>'}
-                            <div class="group-color" style="background-color: ${group.color || '#666'}"></div>
+                            <div class="group-color" style="background-color: ${sanitizeCssColor(group.color, '#666666')}"></div>
                             <span class="group-name">${escapeHtml(groupName)}${isTempGroup ? ' ⚡' : ''}</span>
                             <span class="group-count">${count || 0}</span>
                             <div class="group-actions">
@@ -786,7 +786,7 @@
             }
 
             currentGroupId = groupId;
-            localStorage.setItem('outlook_last_group_id', groupId);
+            safeStorageSet('outlook_last_group_id', groupId);
 
             // 检查是否是临时邮箱分组
             const group = groups.find(g => g.id === groupId);
@@ -806,7 +806,7 @@
             // 更新邮箱面板标题
             if (group) {
                 updateCurrentGroupHeader(group);
-                document.getElementById('currentGroupColor').style.backgroundColor = group.color || '#666';
+                document.getElementById('currentGroupColor').style.backgroundColor = sanitizeCssColor(group.color, '#666666');
 
                 // 更新导入邮箱时的默认分组
                 const importSelect = document.getElementById('importGroupSelect');
@@ -817,12 +817,12 @@
             // 临时邮箱：先应用上次保存的筛选渠道，再更新面板（按钮样式依赖 filter 值）
             if (isTempEmailGroup) {
                 // 读取缓存，如果没有或者无效（被设为all），则给默认值 gptmail 
-                let storedFilter = localStorage.getItem('outlook_temp_email_filter');
+                let storedFilter = safeStorageGet('outlook_temp_email_filter');
                 if (!storedFilter || storedFilter === 'all') {
                     storedFilter = 'gptmail';
                 }
                 window.tempEmailProviderFilter = storedFilter;
-                localStorage.setItem('outlook_temp_email_filter', storedFilter);
+                safeStorageSet('outlook_temp_email_filter', storedFilter);
             }
             // 更新账号面板头部动作
             updateAccountPanelActions();
@@ -889,7 +889,7 @@
         }
 
         function renderAccountMinimalMenuItem() {
-            const isMinimal = localStorage.getItem('outlook_account_list_minimal') === 'true';
+            const isMinimal = safeStorageGet('outlook_account_list_minimal') === 'true';
             const label = isMinimal ? '切换详细展示' : '切换极简展示';
             return `
                 <button class="dropdown-item account-menu-item account-menu-item--minimal${isMinimal ? ' active' : ''}" role="menuitem"
@@ -970,7 +970,7 @@
                 syncAccountSearchScopeVisibility();
                 updateTagFilter();
                 // 同步筛选按钮样式
-                const currentFilter = localStorage.getItem('outlook_temp_email_filter') || 'all';
+                const currentFilter = safeStorageGet('outlook_temp_email_filter', 'all') || 'all';
                 document.querySelectorAll('.provider-filter-btn').forEach(btn => {
                     btn.classList.toggle('active', btn.dataset.provider === currentFilter);
                 });
@@ -1014,16 +1014,16 @@
         // 筛选临时邮箱渠道（点击已激活的按钮取消筛选）
         function filterTempEmailByProvider(provider) {
             if (provider === 'all') {
-                localStorage.setItem('outlook_temp_email_filter', 'all');
-            } else if (localStorage.getItem('outlook_temp_email_filter') === provider) {
+                safeStorageSet('outlook_temp_email_filter', 'all');
+            } else if (safeStorageGet('outlook_temp_email_filter') === provider) {
                 // 点击已激活的按钮取消筛选（显示全部）
-                localStorage.setItem('outlook_temp_email_filter', 'all');
+                safeStorageSet('outlook_temp_email_filter', 'all');
             } else {
-                localStorage.setItem('outlook_temp_email_filter', provider);
+                safeStorageSet('outlook_temp_email_filter', provider);
             }
 
             // 更新按钮样式
-            const currentFilter = localStorage.getItem('outlook_temp_email_filter') || 'all';
+            const currentFilter = safeStorageGet('outlook_temp_email_filter', 'all') || 'all';
             document.querySelectorAll('.provider-filter-btn').forEach(btn => {
                 btn.classList.toggle('active', btn.dataset.provider === currentFilter);
             });
@@ -1076,7 +1076,11 @@
             const normalizedValues = Array.from(values || [])
                 .map(value => normalizeTagFilterSelectionValue(value))
                 .filter(value => value !== null);
-            localStorage.setItem(storageKey, JSON.stringify(Array.from(new Set(normalizedValues))));
+            try {
+                localStorage.setItem(storageKey, JSON.stringify(Array.from(new Set(normalizedValues))));
+            } catch (error) {
+                // 忽略存储不可用异常
+            }
         }
 
         function loadAccountTagFilterPreference() {
@@ -1118,7 +1122,7 @@
                     .some(option => option.value === String(getAccountPageSize()));
                 if (!hasMatchingOption) {
                     accountListPageSize = ACCOUNT_LIST_DEFAULT_PAGE_SIZE;
-                    localStorage.setItem('outlook_account_page_size', String(accountListPageSize));
+                    safeStorageSet('outlook_account_page_size', String(accountListPageSize));
                 }
                 select.value = String(getAccountPageSize());
             }
@@ -1126,7 +1130,7 @@
 
         function initAccountPageSizeSelect() {
             accountListPageSize = normalizeAccountPageSize(
-                localStorage.getItem('outlook_account_page_size') || ACCOUNT_LIST_DEFAULT_PAGE_SIZE
+                safeStorageGet('outlook_account_page_size') || ACCOUNT_LIST_DEFAULT_PAGE_SIZE
             );
             syncAccountPageSizeSelect();
         }
@@ -1149,9 +1153,9 @@
         function saveAccountSearchQueryPreference(value) {
             const query = String(value || '');
             if (query.trim()) {
-                localStorage.setItem(ACCOUNT_SEARCH_QUERY_STORAGE_KEY, query);
+                safeStorageSet(ACCOUNT_SEARCH_QUERY_STORAGE_KEY, query);
             } else {
-                localStorage.removeItem(ACCOUNT_SEARCH_QUERY_STORAGE_KEY);
+                safeStorageRemove(ACCOUNT_SEARCH_QUERY_STORAGE_KEY);
             }
         }
 
@@ -1160,7 +1164,7 @@
             if (!input) {
                 return;
             }
-            const savedQuery = localStorage.getItem(ACCOUNT_SEARCH_QUERY_STORAGE_KEY);
+            const savedQuery = safeStorageGet(ACCOUNT_SEARCH_QUERY_STORAGE_KEY);
             if (savedQuery !== null) {
                 input.value = savedQuery;
             }
@@ -1173,7 +1177,11 @@
                 select.value = normalizedScope;
             }
             if (persist) {
-                localStorage.setItem('outlook_account_search_scope', normalizedScope);
+                try {
+                    localStorage.setItem('outlook_account_search_scope', normalizedScope);
+                } catch (error) {
+                    // 忽略存储不可用异常
+                }
             }
             return normalizedScope;
         }
@@ -1183,7 +1191,7 @@
             if (!select) {
                 return;
             }
-            const savedScope = localStorage.getItem('outlook_account_search_scope');
+            const savedScope = safeStorageGet('outlook_account_search_scope');
             select.value = savedScope === 'all' ? 'all' : 'group';
         }
 
@@ -1217,7 +1225,7 @@
 
         function handleAccountPageSizeChange(value) {
             accountListPageSize = normalizeAccountPageSize(value);
-            localStorage.setItem('outlook_account_page_size', String(accountListPageSize));
+            safeStorageSet('outlook_account_page_size', String(accountListPageSize));
             syncAccountPageSizeSelect();
             invalidateAccountCaches();
             if (!isTempEmailGroup) {
@@ -1410,9 +1418,9 @@
             const canRemoveTags = Number.isFinite(Number(accountId)) && Number(accountId) > 0;
 
             let html = visibleTags.map(tag => `
-                <span class="account-status-pill tag" style="--pill-accent: ${tag.color}">
+                <span class="account-status-pill tag" style="--pill-accent: ${sanitizeCssColor(tag.color, '#666666')}">
                     ${escapeHtml(tag.name)}
-                    ${canRemoveTags ? `<span class="tag-delete-btn" onclick="handleRemoveAccountTag(event, ${Number(accountId)}, ${Number(tag.id)}, '${escapeHtml(tag.name)}')">&times;</span>` : ''}
+                    ${canRemoveTags ? `<span class="tag-delete-btn" data-tag-name="${escapeHtml(tag.name || '')}" onclick="handleRemoveAccountTag(event, ${Number(accountId)}, ${Number(tag.id)})">&times;</span>` : ''}
                 </span>
             `).join('');
 
@@ -1423,12 +1431,18 @@
             return html;
         }
 
-        async function handleRemoveAccountTag(event, accountId, tagId, tagName) {
+        async function handleRemoveAccountTag(event, accountId, tagId, tagName = '') {
             if (event) {
                 event.stopPropagation();
                 event.preventDefault();
             }
-            if (!(await showConfirmModal(`确定要从该邮箱移除标签 "${tagName}" 吗？`, { title: '移除标签', confirmText: '确认移除', danger: true }))) {
+            const resolvedTagName = tagName
+                || event?.currentTarget?.dataset?.tagName
+                || (typeof allTags !== 'undefined' && Array.isArray(allTags)
+                    ? (allTags.find(item => Number(item.id) === Number(tagId))?.name || '')
+                    : '')
+                || String(tagId);
+            if (!(await showConfirmModal(`确定要从该邮箱移除标签 "${resolvedTagName}" 吗？`, { title: '移除标签', confirmText: '确认移除', danger: true }))) {
                 return;
             }
             try {
@@ -1472,12 +1486,12 @@
         function renderAccountGroupSummary(account, showGroupInfo = false) {
             if (!showGroupInfo) return '';
 
-            const groupColor = account.group_color || '#666666';
+            const groupColor = sanitizeCssColor(account.group_color, '#666666');
             const groupName = normalizeGroupName(account.group_name, '默认分组');
             const groupIdBadgeText = formatGroupIdBadgeText(account.group_id);
             return `
                 <div class="account-group-summary" title="所属分组: ${escapeHtml(groupName)}">
-                    <span class="account-group-dot" style="background-color: ${escapeHtml(groupColor)}"></span>
+                    <span class="account-group-dot" style="background-color: ${groupColor}"></span>
                     <span class="account-group-name">${escapeHtml(groupName)}</span>
                     ${groupIdBadgeText ? `<span class="group-id-badge account-group-id-badge">${escapeHtml(groupIdBadgeText)}</span>` : ''}
                 </div>
@@ -1542,6 +1556,7 @@
             container.innerHTML = accounts.map(acc => `
                 <div class="account-item ${currentSortBy === 'manual' ? 'account-manual-sort' : ''} ${currentAccount === acc.email ? 'active' : ''} ${acc.status === 'inactive' ? 'inactive' : ''}"
                      data-account-id="${acc.id}"
+                     data-account-email="${escapeHtml(acc.email)}"
                      onclick="handleAccountItemClick(event, '${escapeJs(acc.email)}', false, ${Number(acc.id) || 0})">
                     <input type="checkbox" class="account-select-checkbox" value="${acc.id}" 
                            data-account-email="${escapeHtml(acc.email)}"
@@ -1641,7 +1656,7 @@
         function saveAccountSortPreference() {
             currentSortBy = normalizeAccountSortBy(currentSortBy);
             currentSortOrder = normalizeAccountSortOrder(currentSortOrder, currentSortBy);
-            localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, JSON.stringify({
+            safeStorageSet(ACCOUNT_SORT_STORAGE_KEY, JSON.stringify({
                 by: currentSortBy,
                 order: currentSortOrder
             }));
@@ -1695,6 +1710,24 @@
         }
         let groupDragState = createGroupDragState();
 
+        function openAccountRefreshErrorFromRow(event, accountId) {
+            if (event) {
+                event.stopPropagation();
+            }
+            const normalizedId = Number(accountId);
+            const acc = (currentAccountListSource || []).find(item => Number(item.id) === normalizedId)
+                || (accountsCache[currentGroupId] || []).find(item => Number(item.id) === normalizedId);
+            if (!acc) {
+                return;
+            }
+            showRefreshError(
+                acc.id,
+                acc.last_refresh_error || '未知错误',
+                acc.email || '',
+                acc.account_type || 'outlook'
+            );
+        }
+
         function renderAccountFooter(acc) {
             const footerParts = [];
             const sortOrder = getAccountSortOrderValue(acc);
@@ -1705,7 +1738,7 @@
                 footerParts.push(`<span class="account-created-at" title="${escapeHtml(acc.created_at || '')}">${escapeHtml(formatAbsoluteDateTime(acc.created_at))}</span>`);
             }
             if (acc.last_refresh_status === 'failed') {
-                footerParts.push('<button class="account-error-btn" onclick="event.stopPropagation(); showRefreshError(' + acc.id + ', \'' + escapeJs(acc.last_refresh_error || '未知错误') + '\', \'' + escapeJs(acc.email) + '\', \'' + escapeJs(acc.account_type || 'outlook') + '\')">查看错误</button>');
+                footerParts.push(`<button class="account-error-btn" type="button" onclick="openAccountRefreshErrorFromRow(event, ${Number(acc.id) || 0})">查看错误</button>`);
             }
             if (!footerParts.length) {
                 return '';
@@ -2811,7 +2844,7 @@
                     // 如果删除的是当前选中的分组，切换到默认分组
                     if (currentGroupId === groupId) {
                         currentGroupId = 1;
-                        localStorage.setItem('outlook_last_group_id', 1);
+                        safeStorageSet('outlook_last_group_id', 1);
                     }
                     loadGroups();
                 } else {

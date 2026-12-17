@@ -97,11 +97,20 @@ def _docker_update_state_file_path() -> str:
 
 
 def _persist_docker_update_state(state: Dict[str, Any]) -> None:
+    import secrets as _secrets
+
     target_path = _docker_update_state_file_path()
-    temp_path = f'{target_path}.tmp'
-    with open(temp_path, 'w', encoding='utf-8') as state_file:
-        json.dump(state, state_file, ensure_ascii=False, indent=2)
-    os.replace(temp_path, target_path)
+    temp_path = f'{target_path}.{os.getpid()}.{_secrets.token_hex(4)}.tmp'
+    try:
+        with open(temp_path, 'w', encoding='utf-8') as state_file:
+            json.dump(state, state_file, ensure_ascii=False, indent=2)
+        os.replace(temp_path, target_path)
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 
 def _load_persisted_docker_update_state() -> Dict[str, Any]:
@@ -145,6 +154,7 @@ def get_docker_update_config() -> Dict[str, Any]:
     container_name = _docker_update_container_name()
     reason = ''
     current_image = ''
+    negotiated_api_version = _docker_update_api_version()
     if not enabled:
         reason = 'Docker update is disabled'
     elif not socket_supported:
@@ -156,17 +166,19 @@ def get_docker_update_config() -> Dict[str, Any]:
     else:
         inspect_config = {
             'socket_path': socket_path,
-            'api_version': _docker_update_api_version(),
+            'api_version': negotiated_api_version,
             'timeout_seconds': _docker_update_status_timeout_seconds(),
         }
         try:
             container_info = _inspect_docker_container(inspect_config, container_name)
+            negotiated_api_version = str(inspect_config.get('api_version') or negotiated_api_version)
             container_name = _normalize_container_name(str(container_info.get('Name') or container_name))
             current_image = str((container_info.get('Config') or {}).get('Image') or '').strip()
             image_supported, image_reason = _docker_image_supports_online_update(current_image)
             if not image_supported:
                 reason = image_reason
         except Exception as exc:
+            negotiated_api_version = str(inspect_config.get('api_version') or negotiated_api_version)
             reason = str(exc)
 
     return {
@@ -177,7 +189,7 @@ def get_docker_update_config() -> Dict[str, Any]:
         'container': container_name,
         'current_image': current_image,
         'watchtower_image': _docker_update_watchtower_image(),
-        'api_version': _docker_update_api_version(),
+        'api_version': negotiated_api_version,
         'timeout_seconds': _docker_update_timeout_seconds(),
     }
 
@@ -281,6 +293,7 @@ def _docker_api_request(
     api_version: str,
     body: Optional[Dict[str, Any]] = None,
     timeout: int,
+    config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, str]:
     status, response_body = _docker_api_request_once(
         method,
@@ -303,6 +316,8 @@ def _docker_api_request(
         and minimum_supported_version_key is not None
         and minimum_supported_version_key > current_version_key
     ):
+        if config is not None:
+            config['api_version'] = minimum_supported_version
         return _docker_api_request_once(
             method,
             path,
@@ -316,11 +331,15 @@ def _docker_api_request(
 
 
 def _split_image_reference(image_ref: str) -> Tuple[str, str]:
-    slash_index = image_ref.rfind('/')
-    colon_index = image_ref.rfind(':')
+    normalized_ref = str(image_ref or '').strip()
+    if '@' in normalized_ref:
+        repo_part, digest_part = normalized_ref.split('@', 1)
+        return repo_part, f'@{digest_part}'
+    slash_index = normalized_ref.rfind('/')
+    colon_index = normalized_ref.rfind(':')
     if colon_index > slash_index:
-        return image_ref[:colon_index], image_ref[colon_index + 1:]
-    return image_ref, 'latest'
+        return normalized_ref[:colon_index], normalized_ref[colon_index + 1:]
+    return normalized_ref, 'latest'
 
 
 def _normalize_container_name(name: str) -> str:
@@ -338,6 +357,7 @@ def _inspect_docker_container(config: Dict[str, Any], container_ref: str) -> Dic
         socket_path=config['socket_path'],
         api_version=config['api_version'],
         timeout=config['timeout_seconds'],
+        config=config,
     )
     if status == 404:
         raise RuntimeError(f'Docker update target container not found: {normalized_ref}')
@@ -389,7 +409,7 @@ def build_watchtower_create_payload(
             f'DOCKER_API_VERSION={_docker_env_api_version(api_version)}',
         ],
         'HostConfig': {
-            'AutoRemove': True,
+            'AutoRemove': False,
             'Binds': [f'{socket_path}:{socket_path}'],
         },
     }
@@ -488,16 +508,33 @@ def _read_watchtower_logs(config: Dict[str, Any], container_id: str) -> str:
             'tail': 200,
         })
     )
-    connection = _DockerUnixHTTPConnection(config['socket_path'], timeout=config['timeout_seconds'])
+    status, body = _docker_api_request(
+        'GET',
+        path,
+        socket_path=config['socket_path'],
+        api_version=config['api_version'],
+        timeout=config['timeout_seconds'],
+        config=config,
+    )
+    if status < 200 or status >= 300:
+        raise RuntimeError(f'Failed to read watchtower logs: HTTP {status} {body}')
+    return body
+
+
+def _remove_watchtower_container(config: Dict[str, Any], container_id: str) -> None:
+    if not container_id:
+        return
     try:
-        connection.request('GET', f'/{config["api_version"]}{path}', headers={'Host': 'docker'})
-        response = connection.getresponse()
-        body = _read_docker_api_body(response)
-        if response.status < 200 or response.status >= 300:
-            raise RuntimeError(f'Failed to read watchtower logs: HTTP {response.status} {body}')
-        return body
-    finally:
-        connection.close()
+        _docker_api_request(
+            'DELETE',
+            f'/containers/{quote(container_id, safe="")}?force=1&v=1',
+            socket_path=config['socket_path'],
+            api_version=config['api_version'],
+            timeout=min(int(config.get('timeout_seconds') or 30), 30),
+            config=config,
+        )
+    except Exception:
+        pass
 
 
 def _classify_watchtower_logs(logs: str, current_image: str) -> Tuple[Optional[bool], str]:
@@ -539,13 +576,17 @@ def _classify_watchtower_logs(logs: str, current_image: str) -> Tuple[Optional[b
 
 def _ensure_watchtower_image(config: Dict[str, Any]) -> None:
     image_name, image_tag = _split_image_reference(config['watchtower_image'])
-    query = urlencode({'fromImage': image_name, 'tag': image_tag})
+    if image_tag.startswith('@'):
+        query = urlencode({'fromImage': f'{image_name}{image_tag}'})
+    else:
+        query = urlencode({'fromImage': image_name, 'tag': image_tag})
     status, body = _docker_api_request(
         'POST',
         f'/images/create?{query}',
         socket_path=config['socket_path'],
         api_version=config['api_version'],
         timeout=config['timeout_seconds'],
+        config=config,
     )
     if status < 200 or status >= 300:
         raise RuntimeError(f'Failed to pull watchtower image: HTTP {status} {body}')
@@ -570,6 +611,7 @@ def _create_watchtower_container(config: Dict[str, Any]) -> str:
         api_version=config['api_version'],
         body=payload,
         timeout=config['timeout_seconds'],
+        config=config,
     )
     if status not in {201, 202}:
         raise RuntimeError(f'Failed to create watchtower container: HTTP {status} {body}')
@@ -592,12 +634,14 @@ def _start_watchtower_container(config: Dict[str, Any], container_id: str) -> No
         socket_path=config['socket_path'],
         api_version=config['api_version'],
         timeout=config['timeout_seconds'],
+        config=config,
     )
     if status not in {204, 304}:
         raise RuntimeError(f'Failed to start watchtower container: HTTP {status} {body}')
 
 
 def run_docker_update_job(config: Dict[str, Any]) -> None:
+    container_id = ''
     _update_docker_update_state(
         running=True,
         started_at=datetime.now(timezone.utc).isoformat(),
@@ -661,6 +705,9 @@ def run_docker_update_job(config: Dict[str, Any]) -> None:
             error=str(exc),
             log_excerpt='',
         )
+    finally:
+        if container_id:
+            _remove_watchtower_container(config, container_id)
 
 
 def start_docker_update_job(config: Dict[str, Any]) -> Tuple[bool, str]:

@@ -422,7 +422,7 @@ class ExternalAccountDeleteRouteTests(ExternalAccountWriteTestBase):
         self.assertEqual(payload['deleted_email'], 'User@Outlook.com')
         self.assertIsNone(self._fetch_account_row('user@outlook.com'))
 
-    def test_delete_via_alias_deletes_owner_account(self):
+    def test_delete_via_alias_rejects_accidental_owner_deletion(self):
         self._seed_account('owner@outlook.com')
         row = self._fetch_account_row('owner@outlook.com')
         with self.app.app_context():
@@ -437,9 +437,9 @@ class ExternalAccountDeleteRouteTests(ExternalAccountWriteTestBase):
             '/api/external/accounts/email/alias@outlook.com',
             headers=self._headers(),
         )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()['deleted_email'], 'owner@outlook.com')
-        self.assertIsNone(self._fetch_account_row('owner@outlook.com'))
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(response.get_json()['success'])
+        self.assertIsNotNone(self._fetch_account_row('owner@outlook.com'))
 
     def test_delete_failure_returns_500(self):
         self._seed_account('fail@outlook.com')

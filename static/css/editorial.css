@@ -453,3 +453,119 @@ h4, h5, h6 {
     border-color: #155555 !important;
     color: #ffffff !important;
 }
+
+/* Dark Theme Overrides for Editorial Skin */
+[data-theme="dark"] {
+    --skin-app-bg: #121216;
+    --skin-surface: #18181f;
+    --skin-surface-muted: #14141a;
+    --skin-surface-soft: #1e1e27;
+    --skin-surface-hover: #242430;
+    --skin-border: #2c2c3a;
+    --skin-border-strong: #424256;
+    --skin-text: #f3f2f7;
+    --skin-text-muted: #a6a4b5;
+    --skin-text-soft: #7e7c8f;
+    --skin-primary: #c9b4fa;
+    --skin-primary-hover: #dfd2fc;
+    --skin-primary-text: #141224;
+}
+
+[data-theme="dark"] h1,
+[data-theme="dark"] .email-detail-subject,
+[data-theme="dark"] h2,
+[data-theme="dark"] h3,
+[data-theme="dark"] .panel-title,
+[data-theme="dark"] .account-panel-title,
+[data-theme="dark"] .email-list-header h2,
+[data-theme="dark"] h4,
+[data-theme="dark"] h5,
+[data-theme="dark"] h6 {
+    color: #f3f2f7 !important;
+}
+
+[data-theme="dark"] .main-container,
+[data-theme="dark"] .group-panel,
+[data-theme="dark"] .account-toolbar,
+[data-theme="dark"] .email-detail-toolbar,
+[data-theme="dark"] .modal-footer,
+[data-theme="dark"] .dialog-footer {
+    background-color: #121216 !important;
+    border-color: #2c2c3a !important;
+}
+
+[data-theme="dark"] .account-panel,
+[data-theme="dark"] .panel-header,
+[data-theme="dark"] .account-panel-header,
+[data-theme="dark"] .email-list-header,
+[data-theme="dark"] .email-list-panel,
+[data-theme="dark"] .email-detail-panel,
+[data-theme="dark"] .email-detail-header,
+[data-theme="dark"] .modal-content,
+[data-theme="dark"] .settings-modal,
+[data-theme="dark"] .dialog-box {
+    background-color: #18181f !important;
+    border-color: #2c2c3a !important;
+    color: #f3f2f7 !important;
+}
+
+[data-theme="dark"] .modal-header,
+[data-theme="dark"] .dialog-header {
+    border-color: #2c2c3a !important;
+}
+
+[data-theme="dark"] .group-item:hover {
+    background-color: #1e1e27 !important;
+}
+
+[data-theme="dark"] .group-item.active {
+    background-color: #262438 !important;
+    border-left-color: #c9b4fa !important;
+}
+
+[data-theme="dark"] .account-item,
+[data-theme="dark"] .email-item,
+[data-theme="dark"] .email-item.unread {
+    background-color: #1d1d26 !important;
+    border-color: #2c2c3a !important;
+    color: #f3f2f7 !important;
+}
+
+[data-theme="dark"] .account-item.active,
+[data-theme="dark"] .email-item.active {
+    background-color: #262438 !important;
+    border-color: #c9b4fa !important;
+    box-shadow: inset 3px 0 0 #c9b4fa, 0 6px 16px rgba(0, 0, 0, 0.3) !important;
+}
+
+[data-theme="dark"] .email-item.unread .email-subject {
+    color: #ffffff !important;
+}
+
+[data-theme="dark"] .email-unread-dot {
+    background-color: #c9b4fa !important;
+}
+
+[data-theme="dark"] .btn,
+[data-theme="dark"] .panel-action-btn,
+[data-theme="dark"] .refresh-btn,
+[data-theme="dark"] .search-input,
+[data-theme="dark"] .form-input,
+[data-theme="dark"] .text-input {
+    background-color: #1e1e27 !important;
+    border-color: #323242 !important;
+    color: #f3f2f7 !important;
+}
+
+[data-theme="dark"] .btn-primary,
+[data-theme="dark"] .panel-action-btn-primary,
+[data-theme="dark"] .panel-action-btn-accent {
+    background-color: #c9b4fa !important;
+    border-color: #c9b4fa !important;
+    color: #141224 !important;
+}
+
+[data-theme="dark"] .email-detail-meta-value,
+[data-theme="dark"] .email-detail-body {
+    color: #e6e4ee !important;
+}

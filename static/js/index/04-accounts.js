@@ -103,8 +103,8 @@
         // 删除当前编辑的账号
         async function deleteCurrentAccount() {
             const accountId = document.getElementById('editAccountId').value;
-            const email = document.getElementById('editEmail').value;
-            const groupId = parseInt(document.getElementById('editGroupSelect').value);
+            const originalAccount = (currentAccountListSource || []).find(acc => Number(acc.id) === Number(accountId)) || null;
+            const email = originalAccount?.email || document.getElementById('editEmail').value;
 
             if (!(await showConfirmModal(`确定要删除账号 ${email} 吗？`, { title: '删除账号', confirmText: '确认删除' }))) {
                 return;
@@ -118,39 +118,33 @@
                     showToast('删除成功', 'success');
                     hideEditAccountModal();
 
-                    // 清除缓存
-                    delete accountsCache[groupId];
+                    if (typeof invalidateAccountCaches === 'function') {
+                        invalidateAccountCaches();
+                    } else if (originalAccount?.group_id) {
+                        delete accountsCache[originalAccount.group_id];
+                    }
 
-                    if (currentAccount === email) {
+                    if (typeof resetSelectedAccountViewIfDeleted === 'function') {
+                        resetSelectedAccountViewIfDeleted([email]);
+                    } else if (currentAccount === email) {
                         currentAccount = null;
                         currentAccountSummary = null;
                         if (typeof updateGraphSendMailAvailability === 'function') {
                             updateGraphSendMailAvailability();
                         }
                         document.getElementById('currentAccount').classList.remove('show');
-                        document.getElementById('emailList').innerHTML = `
-                            <div class="empty-state">
-                                <div class="empty-state-icon">📬</div>
-                                <div class="empty-state-text">请从左侧选择一个邮箱账号</div>
-                            </div>
-                        `;
-                        document.getElementById('emailDetail').innerHTML = `
-                            <div class="empty-state">
-                                <div class="empty-state-icon">📄</div>
-                                <div class="empty-state-text">选择一封邮件查看详情</div>
-                            </div>
-                        `;
                         showEmailList();
                         updateMobileContext();
                     }
 
-                    // 刷新分组列表
                     loadGroups();
-
-                    // 刷新当前分组的邮箱列表
-                    if (currentGroupId) {
+                    if (typeof refreshVisibleAccountList === 'function') {
+                        await refreshVisibleAccountList(true);
+                    } else if (currentGroupId) {
                         loadAccountsByGroup(currentGroupId, true);
                     }
+                } else {
+                    handleApiError(data, '删除账号失败');
                 }
             } catch (error) {
                 showToast('删除失败', 'error');
@@ -255,7 +249,7 @@
                                    onmouseout="this.style.backgroundColor='transparent'">
                                 <input type="checkbox" class="export-group-checkbox" value="${group.id}" style="width: 16px; height: 16px;">
                                 <span style="display: flex; align-items: center; gap: 8px; flex: 1;">
-                                    <span style="width: 12px; height: 12px; border-radius: 3px; background-color: ${group.color || '#666'}"></span>
+                                    <span style="width: 12px; height: 12px; border-radius: 3px; background-color: ${sanitizeCssColor(group.color, '#666666')}"></span>
                                     <span style="display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
                                         <span style="font-size: 14px; color: #1a1a1a; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(normalizeGroupName(group.name))}</span>
                                         ${formatGroupIdBadgeText(group.id) ? `<span class="group-id-badge">${escapeHtml(formatGroupIdBadgeText(group.id))}</span>` : ''}

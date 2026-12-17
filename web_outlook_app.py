@@ -155,11 +155,15 @@ def main():
         if is_frozen():
             threading.Timer(1.0, lambda: webbrowser.open(access_url)).start()
 
-        init_scheduler()
+        if not debug or os.getenv("WERKZEUG_RUN_MAIN") == "true":
+            init_scheduler()
         app.run(debug=debug, host=host, port=port)
     except Exception as exc:
         log_path = record_startup_error(exc)
-        notify_startup_error(log_path)
+        notify_startup_error(
+            log_path,
+            suppress_dialog=bool(WINDOWS_UPDATE_STARTUP_CONTEXT.get("restarted")),
+        )
         raise
 
 

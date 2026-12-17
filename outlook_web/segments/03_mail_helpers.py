@@ -5,6 +5,7 @@ import secrets
 import threading
 
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from flask import has_app_context
 
 from outlook_web.mail_datetime import parse_mail_datetime
 
@@ -62,44 +63,64 @@ def _get_access_token_for_account(
     with get_outlook_account_token_lock(account):
         account_id = int(account.get('id') or 0)
         current_refresh_token = str(account.get('refresh_token') or refresh_token).strip()
-        if account_id > 0:
-            try:
-                stored = get_db().execute(
-                    'SELECT refresh_token FROM accounts WHERE id = ?', (account_id,)
-                ).fetchone()
-                if stored and stored['refresh_token']:
-                    current_refresh_token = decrypt_data(stored['refresh_token'])
-                    account['refresh_token'] = current_refresh_token
-            except Exception:
-                pass
+        in_app_ctx = has_app_context()
+        worker_conn = None
+        try:
+            if account_id > 0:
+                try:
+                    db_for_read = get_db() if in_app_ctx else open_refresh_db_connection()
+                    if not in_app_ctx:
+                        worker_conn = db_for_read
+                    stored = db_for_read.execute(
+                        'SELECT refresh_token FROM accounts WHERE id = ?', (account_id,)
+                    ).fetchone()
+                    if stored and stored['refresh_token']:
+                        current_refresh_token = decrypt_data(stored['refresh_token'])
+                        account['refresh_token'] = current_refresh_token
+                except Exception:
+                    pass
 
-        result = token_getter(client_id, current_refresh_token, proxy_url, fallback_proxy_urls)
-        new_refresh_token = str(result.get('refresh_token') or '').strip()
-        if result.get('success') and account_id > 0 and new_refresh_token and new_refresh_token != current_refresh_token:
-            try:
-                saved = persist_rotated_refresh_token(
-                    account_id,
-                    new_refresh_token,
-                    refresh_token_expires_in=result.get('refresh_token_expires_in'),
-                    expected_refresh_token=current_refresh_token,
-                )
-                if not saved:
-                    raise RuntimeError('Refresh Token 写回未成功')
-                account['refresh_token'] = new_refresh_token
-                account['refresh_token_updated_at'] = format_refresh_token_datetime(
-                    datetime.now(OUTLOOK_REFRESH_TIMEZONE)
-                )
-                account['refresh_token_expires_at'] = build_refresh_token_expiry(
-                    refresh_token_expires_in=result.get('refresh_token_expires_in'),
-                    default_lifetime_days=get_refresh_token_default_lifetime_days(),
-                )
-            except Exception as exc:
-                app.logger.warning(
-                    '取信后保存轮换 Refresh Token 失败：account_id=%s error=%s',
-                    account_id,
-                    sanitize_error_details(str(exc)),
-                )
-        return result
+            result = token_getter(client_id, current_refresh_token, proxy_url, fallback_proxy_urls)
+            new_refresh_token = str(result.get('refresh_token') or '').strip()
+            if result.get('success') and account_id > 0 and new_refresh_token and new_refresh_token != current_refresh_token:
+                try:
+                    if not in_app_ctx and worker_conn is None:
+                        worker_conn = open_refresh_db_connection()
+                    target_db = None if in_app_ctx else worker_conn
+                    default_lifetime_days = get_refresh_token_default_lifetime_days(target_db)
+                    saved = persist_rotated_refresh_token(
+                        account_id,
+                        new_refresh_token,
+                        db_conn=target_db,
+                        refresh_token_expires_in=result.get('refresh_token_expires_in'),
+                        default_lifetime_days=default_lifetime_days,
+                        expected_refresh_token=current_refresh_token,
+                    )
+                    if not saved:
+                        raise RuntimeError('Refresh Token 写回未成功')
+                    if target_db is not None:
+                        target_db.commit()
+                    account['refresh_token'] = new_refresh_token
+                    account['refresh_token_updated_at'] = format_refresh_token_datetime(
+                        datetime.now(OUTLOOK_REFRESH_TIMEZONE)
+                    )
+                    account['refresh_token_expires_at'] = build_refresh_token_expiry(
+                        refresh_token_expires_in=result.get('refresh_token_expires_in'),
+                        default_lifetime_days=default_lifetime_days,
+                    )
+                except Exception as exc:
+                    app.logger.warning(
+                        '取信后保存轮换 Refresh Token 失败：account_id=%s error=%s',
+                        account_id,
+                        sanitize_error_details(str(exc)),
+                    )
+            return result
+        finally:
+            if worker_conn is not None:
+                try:
+                    worker_conn.close()
+                except Exception:
+                    pass
 
 
 def prepare_proxy_url_for_transport(proxy_url: str) -> str:
@@ -287,6 +308,7 @@ def build_mail_fetch_error(exc: Exception, proxy_url: str = '', operation: str =
     )
     payload['reason_code'] = reason_code
     payload['category'] = category
+    payload['upstream_status'] = status
     payload['proxy_configured'] = proxy_configured
     payload['retryable'] = category in {'proxy', 'network'}
     return payload
@@ -362,6 +384,33 @@ def build_request_kwargs_for_proxy(kwargs: Dict[str, Any], proxy_candidate: str)
     return request_kwargs
 
 
+_ORIGINAL_REQUESTS_REQUEST = requests.request
+_OUTBOUND_HTTP_SESSION_LOCAL = threading.local()
+
+
+def _get_outbound_http_session() -> requests.Session:
+    session = getattr(_OUTBOUND_HTTP_SESSION_LOCAL, 'session', None)
+    if session is None:
+        from requests.adapters import HTTPAdapter
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        session.mount('https://', adapter)
+        session.mount('http://', adapter)
+        _OUTBOUND_HTTP_SESSION_LOCAL.session = session
+    return session
+
+
+def _send_outbound_http_request(method: str, url: str, **kwargs):
+    if requests.request is not _ORIGINAL_REQUESTS_REQUEST:
+        return requests.request(method, url, **kwargs)
+    session = _get_outbound_http_session()
+    session.cookies.clear()
+    try:
+        return session.request(method, url, **kwargs)
+    finally:
+        session.cookies.clear()
+
+
 def request_with_proxy_failover(method: str, url: str, *, proxy_url: str = None,
                                 fallback_proxy_urls: Optional[List[str]] = None,
                                 sensitive_url: bool = False, **kwargs):
@@ -369,7 +418,7 @@ def request_with_proxy_failover(method: str, url: str, *, proxy_url: str = None,
     candidates = get_proxy_failover_candidates(proxy_url or '', fallback_proxy_urls)
     if not candidates:
         log_outbound_proxy_usage(f'{method.upper()} {logged_url}', '')
-        return requests.request(method, url, **kwargs)
+        return _send_outbound_http_request(method, url, **kwargs)
 
     last_exc = None
     proxy_failures = []
@@ -377,7 +426,7 @@ def request_with_proxy_failover(method: str, url: str, *, proxy_url: str = None,
         log_outbound_proxy_usage(f'{method.upper()} {logged_url}', candidate, label=label)
         request_kwargs = build_request_kwargs_for_proxy(kwargs, candidate)
         try:
-            response = requests.request(method, url, **request_kwargs)
+            response = _send_outbound_http_request(method, url, **request_kwargs)
             if index > 0:
                 app.logger.warning(
                     "Proxy candidate %s succeeded for %s %s after previous failures",
@@ -572,6 +621,36 @@ def extract_refresh_token_from_response(response) -> str:
     return token.strip() if isinstance(token, str) else ''
 
 
+def response_has_graph_mail_scope(response) -> bool:
+    """检查 token 响应的 scope 是否实际包含 Microsoft Graph 邮件权限。
+
+    当响应未携带 scope 字段时（例如单元测试打桩），默认视为兼容；
+    当响应携带非空 scope 时（例如无 scope 参数刷新纯 IMAP 令牌返回 IMAP.AccessAsUser.All），
+    必须包含 Mail.* 或 graph.microsoft.com 邮件权限才算有效的 Graph 通道。
+    """
+    try:
+        payload = response.json()
+    except Exception:
+        return True
+    if not isinstance(payload, dict):
+        return True
+    raw_scope = payload.get('scope')
+    if raw_scope is None:
+        return True
+    scope_text = str(raw_scope).strip()
+    if not scope_text:
+        return True
+    tokens = [token.strip().lower() for token in scope_text.split() if token.strip()]
+    for token in tokens:
+        if token == GRAPH_DEFAULT_TOKEN_SCOPE.lower() or token.endswith('/.default') and 'graph.microsoft.com' in token:
+            return True
+        if token.startswith('https://graph.microsoft.com/mail.'):
+            return True
+        if token.startswith('mail.') and 'outlook.office' not in token:
+            return True
+    return False
+
+
 def request_graph_token_response(client_id: str, refresh_token: str, proxy_url: str = None,
                                  fallback_proxy_urls: Optional[List[str]] = None,
                                  include_original_scope_fallback: bool = False,
@@ -617,6 +696,10 @@ def request_graph_token_response(client_id: str, refresh_token: str, proxy_url: 
             raise
         last_response = response
         if response.status_code == 200:
+            if not response_has_graph_mail_scope(response):
+                if successful_response is not None:
+                    return successful_response
+                continue
             if not include_original_scope_fallback:
                 remember_graph_token_scope(client_id, refresh_token, scope)
                 rotated_refresh_token = extract_refresh_token_from_response(response)
@@ -650,14 +733,29 @@ def get_with_proxy_fallback(url: str, *, proxy_url: str = None,
     )
 
 
-@contextmanager
-def proxy_socket_context(proxy_url: str):
-    if not proxy_url or not socks:
-        log_outbound_proxy_usage('IMAP socket', proxy_url or '')
-        yield
-        return
+_STDLIB_IMAP4_SSL = imaplib.IMAP4_SSL
+_imap_proxy_local = threading.local()
 
-    parsed = urlparse(proxy_url)
+
+_IMAP_PROXY_DEFAULT_PORTS = {
+    'socks5': 1080,
+    'socks5h': 1080,
+    'socks4': 1080,
+    'http': 80,
+    'https': 443,
+}
+
+
+def _parse_imap_proxy_spec(proxy_url: str) -> Optional[Dict[str, Any]]:
+    raw_value = str(proxy_url or '').strip()
+    if not raw_value or raw_value == DIRECT_PROXY_SENTINEL or raw_value.lower() in {'direct', '直连'}:
+        log_outbound_proxy_usage('IMAP socket', raw_value)
+        return None
+
+    if not socks:
+        raise RuntimeError('当前环境未安装 PySocks，无法通过代理建立 IMAP 连接')
+
+    parsed = urlparse(raw_value)
     scheme = (parsed.scheme or '').lower()
     proxy_type_map = {
         'socks5': socks.SOCKS5,
@@ -667,34 +765,134 @@ def proxy_socket_context(proxy_url: str):
         'https': socks.HTTP,
     }
     proxy_type = proxy_type_map.get(scheme)
-    if not proxy_type or not parsed.hostname or not parsed.port:
-        log_outbound_proxy_usage('IMAP socket(无效代理,回退直连)', proxy_url)
-        yield
-        return
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f'无效的 IMAP 代理端口: {format_proxy_for_log(raw_value)}') from exc
+
+    effective_port = parsed_port or _IMAP_PROXY_DEFAULT_PORTS.get(scheme)
+    if not proxy_type or not parsed.hostname or not effective_port:
+        raise ValueError(f'无效的 IMAP 代理地址: {format_proxy_for_log(raw_value)}')
 
     username = unquote(parsed.username) if parsed.username else None
     # 区分「无密码字段」与「空密码」：password 可能是 ''
     password = unquote(parsed.password) if parsed.password is not None else None
-    username, password = resolve_socks_proxy_auth(username, password)
+    if scheme.startswith('socks'):
+        username, password = resolve_socks_proxy_auth(username, password)
+    elif username is not None and password is None:
+        password = ''
     rdns = scheme == 'socks5h'
-    log_outbound_proxy_usage('IMAP socket', proxy_url)
+    log_outbound_proxy_usage('IMAP socket', raw_value)
+    return {
+        'proxy_type': proxy_type,
+        'addr': parsed.hostname,
+        'port': int(effective_port),
+        'username': username,
+        'password': password,
+        'rdns': rdns,
+    }
 
-    with proxy_socket_lock:
-        original_socket = socket.socket
+
+class _ProxiedIMAP4_SSL(_STDLIB_IMAP4_SSL):
+    """连接级代理隔离的 IMAP4_SSL，不覆写进程全局 socket.socket。"""
+
+    def __init__(self, host: str = '', port: int = imaplib.IMAP4_SSL_PORT, *,
+                 proxy_spec: Dict[str, Any], ssl_context=None, timeout=None):
+        self._proxy_spec = proxy_spec
+        super().__init__(host=host, port=port, ssl_context=ssl_context, timeout=timeout)
+
+    def _create_socket(self, timeout):
+        import sys as _sys
+
+        if timeout is not None and not timeout:
+            raise ValueError('Non-blocking socket (timeout=0) is not supported')
+        sock = socks.socksocket()
+        effective_timeout = timeout if timeout is not None else socket.getdefaulttimeout()
+        if effective_timeout is not None:
+            sock.settimeout(effective_timeout)
+        spec = self._proxy_spec
+        sock.set_proxy(
+            spec['proxy_type'],
+            spec['addr'],
+            spec['port'],
+            rdns=spec['rdns'],
+            username=spec['username'],
+            password=spec['password'],
+        )
         try:
-            socks.set_default_proxy(
-                proxy_type,
-                parsed.hostname,
-                parsed.port,
-                username=username,
-                password=password,
-                rdns=rdns
-            )
-            socket.socket = socks.socksocket
-            yield
-        finally:
-            socket.socket = original_socket
-            socks.set_default_proxy()
+            if hasattr(_sys, 'audit'):
+                _sys.audit('imaplib.open', self, self.host, self.port)
+            sock.connect((self.host, self.port))
+            return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
+
+@contextmanager
+def proxy_socket_context(proxy_url: str):
+    """线程局部代理上下文（兼容旧调用方，不再修改全局 socket.socket 或默认代理）。"""
+    previous_spec = getattr(_imap_proxy_local, 'proxy_spec', None)
+    _imap_proxy_local.proxy_spec = _parse_imap_proxy_spec(proxy_url)
+    try:
+        yield _imap_proxy_local.proxy_spec
+    finally:
+        _imap_proxy_local.proxy_spec = previous_spec
+
+
+def _open_single_imap_ssl_connection(host: str, port: int = IMAP_PORT,
+                                     proxy_url: str = '', timeout: Optional[float] = IMAP_TIMEOUT):
+    proxy_spec = _parse_imap_proxy_spec(proxy_url)
+    if imaplib.IMAP4_SSL is not _STDLIB_IMAP4_SSL or proxy_spec is None:
+        try:
+            return imaplib.IMAP4_SSL(host, port, timeout=timeout)
+        except TypeError:
+            old_timeout = socket.getdefaulttimeout()
+            socket.setdefaulttimeout(timeout)
+            try:
+                return imaplib.IMAP4_SSL(host, port)
+            finally:
+                socket.setdefaulttimeout(old_timeout)
+    return _ProxiedIMAP4_SSL(host, port, proxy_spec=proxy_spec, timeout=timeout)
+
+
+def open_imap_ssl_connection(host: str, port: int = IMAP_PORT,
+                             proxy_url: str = '', timeout: Optional[float] = IMAP_TIMEOUT,
+                             fallback_proxy_urls: Optional[List[str]] = None):
+    """创建连接级代理隔离的 IMAP SSL 连接（支持主备代理故障转移），同时兼容测试打桩。"""
+    if not fallback_proxy_urls:
+        return _open_single_imap_ssl_connection(host, port, proxy_url=proxy_url, timeout=timeout)
+
+    candidates = get_proxy_failover_candidates(proxy_url or '', fallback_proxy_urls)
+    if not candidates:
+        return _open_single_imap_ssl_connection(host, port, proxy_url='', timeout=timeout)
+
+    last_exc = None
+    proxy_failures = []
+    for index, (label, candidate) in enumerate(candidates):
+        candidate_proxy = '' if candidate == DIRECT_PROXY_SENTINEL else candidate
+        try:
+            return _open_single_imap_ssl_connection(host, port, proxy_url=candidate_proxy, timeout=timeout)
+        except Exception as exc:
+            last_exc = exc
+            proxy_failures.append({
+                'candidate': label,
+                'proxy': candidate != DIRECT_PROXY_SENTINEL,
+                'type': type(exc).__name__,
+                'details': sanitize_error_details(str(exc)),
+            })
+            try:
+                exc.proxy_failures = list(proxy_failures)
+            except Exception:
+                pass
+            if index == len(candidates) - 1 or not should_retry_next_proxy(exc, candidate):
+                raise
+    if last_exc:
+        raise last_exc
+    return _open_single_imap_ssl_connection(host, port, proxy_url=proxy_url, timeout=timeout)
 
 
 def _get_access_token_graph_result_core(client_id: str, refresh_token: str, proxy_url: str = None,
@@ -820,7 +1018,7 @@ def post_once_with_primary_proxy(url: str, *, proxy_url: str = None, **kwargs):
         log_outbound_proxy_usage(f'POST {url}', '')
         request_kwargs = dict(kwargs)
     request_kwargs['allow_redirects'] = False
-    return requests.request('post', url, **request_kwargs)
+    return _send_outbound_http_request('post', url, **request_kwargs)
 
 
 def normalize_graph_send_mail_payload(recipients: Any, subject: Any, body: Any) -> tuple[Optional[Dict[str, Any]], str]:
@@ -1058,6 +1256,8 @@ def get_emails_graph(client_id: str, refresh_token: str, folder: str = 'inbox', 
         return {"success": False, "error": token_result.get("error")}
 
     access_token = token_result.get("access_token")
+    if int(top or 0) <= 0:
+        return {"success": True, "emails": []}
 
     try:
         # 根据文件夹类型选择 API 端点
@@ -1119,6 +1319,33 @@ def get_emails_graph(client_id: str, refresh_token: str, folder: str = 'inbox', 
         }
 
 
+_GRAPH_WELL_KNOWN_FOLDERS = {
+    'inbox': 'inbox',
+    'junkemail': 'junkemail',
+    'deleteditems': 'deleteditems',
+}
+
+
+def _encode_graph_path_segment(value: Any, label: str = 'id') -> str:
+    text = str(value or '').strip()
+    if not text or text in {'.', '..'}:
+        raise ValueError(f'{label} 参数无效')
+    return quote(text, safe='')
+
+
+def _build_graph_message_url(message_id: Any, mail_folder: Optional[str] = None, *, relative: bool = False) -> str:
+    encoded_id = _encode_graph_path_segment(message_id, 'message_id')
+    folder_key = str(mail_folder or '').strip().lower()
+    if folder_key:
+        well_known = _GRAPH_WELL_KNOWN_FOLDERS.get(folder_key)
+        if not well_known:
+            raise ValueError('mail_folder 参数无效')
+        rel = f'/me/mailFolders/{well_known}/messages/{encoded_id}'
+    else:
+        rel = f'/me/messages/{encoded_id}'
+    return rel if relative else f'https://graph.microsoft.com/v1.0{rel}'
+
+
 def get_raw_email_graph(client_id: str, refresh_token: str, message_id: str, proxy_url: str = None,
                         fallback_proxy_urls: Optional[List[str]] = None,
                         account: Optional[Dict[str, Any]] = None) -> Optional[bytes]:
@@ -1130,7 +1357,7 @@ def get_raw_email_graph(client_id: str, refresh_token: str, message_id: str, pro
         return None
 
     try:
-        url = f"https://graph.microsoft.com/v1.0/me/messages/{message_id}/$value"
+        url = f"{_build_graph_message_url(message_id)}/$value"
         headers = {
             "Authorization": f"Bearer {access_token}",
         }
@@ -1150,7 +1377,8 @@ def get_raw_email_graph(client_id: str, refresh_token: str, message_id: str, pro
 
 def get_email_detail_graph_result(client_id: str, refresh_token: str, message_id: str, proxy_url: str = None,
                                   fallback_proxy_urls: Optional[List[str]] = None,
-                                  account: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                                  account: Optional[Dict[str, Any]] = None,
+                                  mail_folder: Optional[str] = None) -> Dict[str, Any]:
     """使用 Graph API 获取邮件详情（包含结构化错误）"""
     token_result = (
         get_access_token_graph_result(client_id, refresh_token, proxy_url, fallback_proxy_urls)
@@ -1163,7 +1391,7 @@ def get_email_detail_graph_result(client_id: str, refresh_token: str, message_id
 
     access_token = token_result.get('access_token')
     try:
-        url = f"https://graph.microsoft.com/v1.0/me/messages/{message_id}"
+        url = _build_graph_message_url(message_id, mail_folder=mail_folder)
         params = {
             "$select": "id,subject,from,toRecipients,ccRecipients,internetMessageHeaders,receivedDateTime,isRead,hasAttachments,body,bodyPreview"
         }
@@ -1270,10 +1498,24 @@ def mark_emails_read_graph_result(client_id: str, refresh_token: str, message_id
         batch = normalized_ids[index:index + batch_size]
         batch_requests = []
         for batch_index, message_id in enumerate(batch):
+            try:
+                rel_url = _build_graph_message_url(message_id, relative=True)
+            except ValueError as exc:
+                errors.append({
+                    'id': message_id,
+                    'error': build_error_payload(
+                        'EMAIL_MARK_READ_INVALID',
+                        '邮件标识无效',
+                        'ValidationError',
+                        400,
+                        str(exc),
+                    ),
+                })
+                continue
             batch_requests.append({
                 'id': str(batch_index),
                 'method': 'PATCH',
-                'url': f'/me/messages/{message_id}',
+                'url': rel_url,
                 'headers': {
                     'Content-Type': 'application/json',
                 },
@@ -1281,6 +1523,8 @@ def mark_emails_read_graph_result(client_id: str, refresh_token: str, message_id
                     'isRead': True,
                 },
             })
+        if not batch_requests:
+            continue
 
         try:
             response = request_with_proxy_failover(
@@ -1351,7 +1595,8 @@ def mark_emails_read_graph_result(client_id: str, refresh_token: str, message_id
 
 def get_email_attachments_graph(client_id: str, refresh_token: str, message_id: str, proxy_url: str = None,
                                 fallback_proxy_urls: Optional[List[str]] = None,
-                                account: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
+                                account: Optional[Dict[str, Any]] = None,
+                                mail_folder: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
     """使用 Graph API 获取邮件附件列表"""
     access_token = get_access_token_graph(
         client_id, refresh_token, proxy_url, fallback_proxy_urls, account=account,
@@ -1360,7 +1605,7 @@ def get_email_attachments_graph(client_id: str, refresh_token: str, message_id: 
         return None
 
     try:
-        url = f"https://graph.microsoft.com/v1.0/me/messages/{message_id}/attachments"
+        url = f"{_build_graph_message_url(message_id, mail_folder=mail_folder)}/attachments"
         headers = {
             "Authorization": f"Bearer {access_token}",
         }
@@ -1416,7 +1661,8 @@ def download_email_attachment_graph_result(client_id: str, refresh_token: str, m
     }
 
     try:
-        metadata_url = f"https://graph.microsoft.com/v1.0/me/messages/{message_id}/attachments/{attachment_id}"
+        encoded_attachment_id = _encode_graph_path_segment(attachment_id, 'attachment_id')
+        metadata_url = f"{_build_graph_message_url(message_id)}/attachments/{encoded_attachment_id}"
         metadata_res = get_with_proxy_fallback(
             metadata_url,
             headers=headers,
@@ -1641,8 +1887,13 @@ def get_emails_imap_with_server(account: str, client_id: str, refresh_token: str
         access_token = token_result.get("access_token")
 
         with imap_timed_stage(timing, 'connect'):
-            with proxy_socket_context(proxy_url):
-                connection = imaplib.IMAP4_SSL(server, IMAP_PORT, timeout=IMAP_TIMEOUT)
+            connection = open_imap_ssl_connection(
+                server,
+                IMAP_PORT,
+                proxy_url=proxy_url,
+                timeout=IMAP_TIMEOUT,
+                fallback_proxy_urls=fallback_proxy_urls,
+            )
         auth_string = f"user={account}\1auth=Bearer {access_token}\1\1".encode('utf-8')
         with imap_timed_stage(timing, 'login'):
             connection.authenticate('XOAUTH2', lambda x: auth_string)
@@ -1693,7 +1944,7 @@ def get_emails_imap_with_server(account: str, client_id: str, refresh_token: str
                 search_mode = 'sequence'
 
         if not message_ids:
-            return {"success": True, "emails": []}
+            return {"success": True, "emails": [], "has_more": False}
 
         # 计算分页范围
         total = len(message_ids)
@@ -1707,13 +1958,14 @@ def get_emails_imap_with_server(account: str, client_id: str, refresh_token: str
             paged_ids = message_ids[start_idx:end_idx][::-1]  # 倒序，最新的在前
 
         if start_idx >= end_idx:
-            return {"success": True, "emails": []}
+            return {"success": True, "emails": [], "has_more": False}
 
         emails = fetch_imap_list_items(connection, paged_ids, search_mode, timing)
-        response = {"success": True, "emails": emails}
-        if require_stable_ids:
-            response['has_more'] = end_idx < total
-        return response
+        return {
+            "success": True,
+            "emails": emails,
+            "has_more": end_idx < total if require_stable_ids else start_idx > 0,
+        }
     except ImapMessageIdentityError as exc:
         return imap_identity_error_result(exc)
     except Exception as exc:
@@ -1742,36 +1994,47 @@ def get_raw_email_imap(account: str, client_id: str, refresh_token: str, message
                        folder: str = 'inbox', proxy_url: str = None,
                        fallback_proxy_urls: Optional[List[str]] = None,
                        account_record: Optional[Dict[str, Any]] = None) -> Optional[bytes]:
-    """使用 Outlook IMAP 获取原始 MIME 邮件源码。"""
+    """使用 Outlook IMAP 获取原始 MIME 邮件源码（支持新旧服务器回退）。"""
     access_token = _get_access_token_imap_for_optional_account(
         client_id, refresh_token, proxy_url, fallback_proxy_urls, account_record,
     )
     if not access_token:
         return None
 
-    connection = None
-    try:
-        with proxy_socket_context(proxy_url):
-            connection = imaplib.IMAP4_SSL(IMAP_SERVER_NEW, IMAP_PORT, timeout=IMAP_TIMEOUT)
-        auth_string = f"user={account}\1auth=Bearer {access_token}\1\1".encode('utf-8')
-        connection.authenticate('XOAUTH2', lambda x: auth_string)
+    servers = (IMAP_SERVER_NEW, IMAP_SERVER_OLD) if IMAP_SERVER_OLD != IMAP_SERVER_NEW else (IMAP_SERVER_NEW,)
+    for server in servers:
+        connection = None
+        try:
+            connection = open_imap_ssl_connection(
+                server,
+                IMAP_PORT,
+                proxy_url=proxy_url,
+                timeout=IMAP_TIMEOUT,
+                fallback_proxy_urls=fallback_proxy_urls,
+            )
+            auth_string = f"user={account}\1auth=Bearer {access_token}\1\1".encode('utf-8')
+            connection.authenticate('XOAUTH2', lambda x: auth_string)
 
-        selected_folder, _ = resolve_imap_folder(connection, 'outlook', folder, readonly=True)
-        if not selected_folder:
-            return None
+            selected_folder, _ = resolve_imap_folder(connection, 'outlook', folder, readonly=True)
+            if not selected_folder:
+                return None
 
-        status, msg_data, _mode, _attempts = fetch_imap_message(connection, message_id, '(RFC822)')
-        if status != 'OK' or not msg_data or not msg_data[0]:
+            status, msg_data, _mode, _attempts = fetch_imap_message(connection, message_id, '(RFC822)')
+            if status != 'OK' or not msg_data:
+                return None
+            raw_email, _ = parse_imap_fetch_response(msg_data)
+            return raw_email
+        except ImapMessageIdentityError:
             return None
-        return msg_data[0][1]
-    except Exception:
-        return None
-    finally:
-        if connection:
-            try:
-                connection.logout()
-            except Exception:
-                pass
+        except Exception:
+            continue
+        finally:
+            if connection:
+                try:
+                    connection.logout()
+                except Exception:
+                    pass
+    return None
 
 
 EMAIL_DETAIL_IMAP_MAX_ATTEMPTS = 2
@@ -1838,114 +2101,129 @@ def _get_email_detail_imap_result_once(account: str, client_id: str, refresh_tok
         return {'success': False, 'error': token_result.get('error')}
 
     access_token = token_result.get('access_token')
-    connection = None
-    try:
-        with proxy_socket_context(proxy_url):
-            connection = imaplib.IMAP4_SSL(IMAP_SERVER_NEW, IMAP_PORT, timeout=IMAP_TIMEOUT)
-        auth_string = f"user={account}\1auth=Bearer {access_token}\1\1".encode('utf-8')
+    servers = (IMAP_SERVER_NEW, IMAP_SERVER_OLD) if IMAP_SERVER_OLD != IMAP_SERVER_NEW else (IMAP_SERVER_NEW,)
+    last_server_error = None
+    for server_index, server in enumerate(servers):
+        connection = None
         try:
-            connection.authenticate('XOAUTH2', lambda x: auth_string)
-        except imaplib.IMAP4.error as exc:
-            return {
-                'success': False,
-                'error': build_error_payload(
-                    'IMAP_AUTH_FAILED',
-                    sanitize_error_details(str(exc)) or 'IMAP 认证失败',
-                    'IMAPAuthError',
-                    401,
-                    '',
-                ),
-            }
-
-        selected_folder, folder_diagnostics = resolve_imap_folder(
-            connection, 'outlook', folder, readonly=True
-        )
-        if not selected_folder:
-            return {
-                'success': False,
-                'error': build_error_payload(
-                    'IMAP_FOLDER_NOT_FOUND',
-                    'IMAP 文件夹不存在或无权访问',
-                    'IMAPSelectError',
-                    400,
-                    folder_diagnostics,
-                ),
-            }
-
-        preferred_mode = str(preferred_id_mode or 'uid').strip().lower()
-        if preferred_mode not in {'uid', 'sequence'}:
-            preferred_mode = 'uid'
-        status, msg_data, _fetch_mode, _fetch_attempts = fetch_imap_message(
-            connection,
-            message_id,
-            '(RFC822)',
-            preferred_mode=preferred_mode,
-            allow_id_mode_fallback=not strict_id_mode,
-        )
-        if status != 'OK' or not msg_data:
-            return {
-                'success': False,
-                'error': build_error_payload(
-                    'EMAIL_DETAIL_FETCH_FAILED',
-                    '获取邮件详情失败',
-                    'IMAPFetchError',
-                    502,
-                    {
-                        'status': status,
-                        'folder': selected_folder,
-                        'message_id': str(message_id),
-                        'preferred_id_mode': preferred_mode,
-                        'fetch_attempts': (_fetch_attempts or [])[:10],
-                    },
-                ),
-            }
-
-        raw_email, fetch_response_text = parse_imap_fetch_response(msg_data)
-        if not raw_email:
-            return {
-                'success': False,
-                'error': build_error_payload(
-                    'EMAIL_DETAIL_FETCH_FAILED',
-                    '获取邮件详情失败',
-                    'IMAPFetchError',
-                    502,
-                    {
-                        'folder': selected_folder,
-                        'message_id': str(message_id),
-                        'preferred_id_mode': preferred_mode,
-                        'fetch_attempts': (_fetch_attempts or [])[:10],
-                    },
-                ),
-            }
-        msg = email.message_from_bytes(raw_email)
-        return {
-            'success': True,
-            'email': build_email_detail_from_message(
-                msg,
-                str(message_id),
-                extract_imap_internaldate(fetch_response_text)
-            ),
-        }
-    except ImapMessageIdentityError as exc:
-        return imap_identity_error_result(exc)
-    except Exception as exc:
-        return {
-            'success': False,
-            'error': build_mail_fetch_error(
-                exc,
-                proxy_url,
-                '获取邮件详情',
-                legacy_code='EMAIL_DETAIL_FETCH_FAILED',
-                legacy_message='获取邮件详情失败',
-                legacy_status=500,
-            ),
-        }
-    finally:
-        if connection:
+            connection = open_imap_ssl_connection(
+                server,
+                IMAP_PORT,
+                proxy_url=proxy_url,
+                timeout=IMAP_TIMEOUT,
+                fallback_proxy_urls=fallback_proxy_urls,
+            )
+            auth_string = f"user={account}\1auth=Bearer {access_token}\1\1".encode('utf-8')
             try:
-                connection.logout()
-            except Exception:
-                pass
+                connection.authenticate('XOAUTH2', lambda x: auth_string)
+            except imaplib.IMAP4.error as exc:
+                last_server_error = {
+                    'success': False,
+                    'error': build_error_payload(
+                        'IMAP_AUTH_FAILED',
+                        sanitize_error_details(str(exc)) or 'IMAP 认证失败',
+                        'IMAPAuthError',
+                        401,
+                        '',
+                    ),
+                }
+                if server_index < len(servers) - 1:
+                    continue
+                return last_server_error
+
+            selected_folder, folder_diagnostics = resolve_imap_folder(
+                connection, 'outlook', folder, readonly=True
+            )
+            if not selected_folder:
+                return {
+                    'success': False,
+                    'error': build_error_payload(
+                        'IMAP_FOLDER_NOT_FOUND',
+                        'IMAP 文件夹不存在或无权访问',
+                        'IMAPSelectError',
+                        400,
+                        folder_diagnostics,
+                    ),
+                }
+
+            preferred_mode = str(preferred_id_mode or 'uid').strip().lower()
+            if preferred_mode not in {'uid', 'sequence'}:
+                preferred_mode = 'uid'
+            status, msg_data, _fetch_mode, _fetch_attempts = fetch_imap_message(
+                connection,
+                message_id,
+                '(RFC822)',
+                preferred_mode=preferred_mode,
+                allow_id_mode_fallback=not strict_id_mode,
+            )
+            if status != 'OK' or not msg_data:
+                return {
+                    'success': False,
+                    'error': build_error_payload(
+                        'EMAIL_DETAIL_FETCH_FAILED',
+                        '获取邮件详情失败',
+                        'IMAPFetchError',
+                        502,
+                        {
+                            'status': status,
+                            'folder': selected_folder,
+                            'message_id': str(message_id),
+                            'preferred_id_mode': preferred_mode,
+                            'fetch_attempts': (_fetch_attempts or [])[:10],
+                        },
+                    ),
+                }
+
+            raw_email, fetch_response_text = parse_imap_fetch_response(msg_data)
+            if not raw_email:
+                return {
+                    'success': False,
+                    'error': build_error_payload(
+                        'EMAIL_DETAIL_FETCH_FAILED',
+                        '获取邮件详情失败',
+                        'IMAPFetchError',
+                        502,
+                        {
+                            'folder': selected_folder,
+                            'message_id': str(message_id),
+                            'preferred_id_mode': preferred_mode,
+                            'fetch_attempts': (_fetch_attempts or [])[:10],
+                        },
+                    ),
+                }
+            msg = email.message_from_bytes(raw_email)
+            return {
+                'success': True,
+                'email': build_email_detail_from_message(
+                    msg,
+                    str(message_id),
+                    extract_imap_internaldate(fetch_response_text)
+                ),
+            }
+        except ImapMessageIdentityError as exc:
+            return imap_identity_error_result(exc)
+        except Exception as exc:
+            last_server_error = {
+                'success': False,
+                'error': build_mail_fetch_error(
+                    exc,
+                    proxy_url,
+                    '获取邮件详情',
+                    legacy_code='EMAIL_DETAIL_FETCH_FAILED',
+                    legacy_message='获取邮件详情失败',
+                    legacy_status=500,
+                ),
+            }
+            if server_index < len(servers) - 1:
+                continue
+            return last_server_error
+        finally:
+            if connection:
+                try:
+                    connection.logout()
+                except Exception:
+                    pass
+    return last_server_error or {'success': False, 'error': '获取邮件详情失败'}
 
 
 def get_email_detail_imap_result(account: str, client_id: str, refresh_token: str, message_id: str,
@@ -1997,11 +2275,16 @@ def get_email_detail_imap_result(account: str, client_id: str, refresh_token: st
     return last_result
 
 
+oauth_imap_account_record_context: ContextVar = ContextVar('oauth_imap_account_record_context', default=None)
+
+
 def get_email_detail_imap(account: str, client_id: str, refresh_token: str, message_id: str,
                           folder: str = 'inbox', proxy_url: str = None,
                           fallback_proxy_urls: Optional[List[str]] = None,
-                          preferred_id_mode: str = 'uid') -> Optional[Dict]:
+                          preferred_id_mode: str = 'uid',
+                          account_record: Optional[Dict[str, Any]] = None) -> Optional[Dict]:
     """使用 IMAP 获取邮件详情"""
+    resolved_account_record = account_record or oauth_imap_account_record_context.get()
     result = get_email_detail_imap_result(
         account,
         client_id,
@@ -2011,6 +2294,7 @@ def get_email_detail_imap(account: str, client_id: str, refresh_token: str, mess
         proxy_url,
         fallback_proxy_urls,
         preferred_id_mode,
+        account_record=resolved_account_record,
     )
     if result.get('success'):
         return result.get('email')
@@ -2050,7 +2334,10 @@ def extract_text_and_html(msg) -> tuple[str, str]:
             payload = part.get_payload(decode=True)
             charset = part.get_content_charset() or 'utf-8'
             if isinstance(payload, (bytes, bytearray)):
-                return payload.decode(charset, errors='replace')
+                try:
+                    return payload.decode(charset, errors='replace')
+                except (LookupError, UnicodeDecodeError):
+                    return payload.decode('utf-8', errors='replace')
             return str(payload) if payload is not None else ''
         except Exception:
             try:
@@ -2071,7 +2358,10 @@ def extract_text_and_html(msg) -> tuple[str, str]:
             if text_part and html_part:
                 break
     else:
+        disposition = str(msg.get('Content-Disposition', '') or '').lower()
         content_type = (msg.get_content_type() or '').lower()
+        if 'attachment' in disposition or (bool(msg.get_filename()) and content_type not in {'text/plain', 'text/html'}):
+            return '', ''
         if content_type == 'text/html':
             html_part = decode_part(msg)
         else:
@@ -2085,29 +2375,34 @@ def sanitize_attachment_filename(filename: str, fallback: str = 'attachment') ->
     if not decoded:
         return fallback
 
-    cleaned = re.sub(r'[\r\n]+', ' ', decoded).strip()
-    cleaned = cleaned.replace('/', '_').replace('\\', '_')
-    return cleaned or fallback
+    cleaned = re.sub(r'[\r\n]+', ' ', decoded)
+    cleaned = re.sub(r'[\x00-\x1f\x7f]+', '', cleaned).strip()
+    cleaned = cleaned.replace('/', '_').replace('\\', '_').strip()
+    if cleaned in {'', '.', '..'}:
+        return fallback
+    return cleaned
 
 
 def extract_message_attachments(msg, include_content: bool = False) -> List[Dict[str, Any]]:
     attachments: List[Dict[str, Any]] = []
     attachment_number = 0
 
-    if not msg.is_multipart():
-        return attachments
-
-    for part in msg.walk():
+    parts = msg.walk() if msg.is_multipart() else [msg]
+    for part in parts:
         if part.is_multipart():
             continue
 
         disposition = str(part.get('Content-Disposition', '') or '').lower()
+        content_type = (part.get_content_type() or 'application/octet-stream').lower()
         filename = part.get_filename()
         has_filename = bool(filename)
         is_attachment = 'attachment' in disposition
         is_inline = 'inline' in disposition
 
-        if not (is_attachment or is_inline or has_filename):
+        if not msg.is_multipart():
+            if not (is_attachment or (has_filename and content_type not in {'text/plain', 'text/html'})):
+                continue
+        elif not (is_attachment or is_inline or has_filename):
             continue
 
         attachment_number += 1
@@ -2156,9 +2451,10 @@ def get_raw_email_imap_generic(email_addr: str, imap_password: str, imap_host: s
             '(RFC822)',
             preferred_mode=preferred_id_mode
         )
-        if status != 'OK' or not msg_data or not msg_data[0]:
+        if status != 'OK' or not msg_data:
             return None
-        return msg_data[0][1]
+        raw_email, _ = parse_imap_fetch_response(msg_data)
+        return raw_email
     except Exception:
         return None
     finally:
@@ -2194,17 +2490,7 @@ def create_imap_connection(imap_host: str, imap_port: int = 993, proxy_url: str 
     port = int(imap_port or 993)
     if not host:
         raise ValueError('IMAP host 不能为空')
-    try:
-        with proxy_socket_context(proxy_url):
-            return imaplib.IMAP4_SSL(host, port, timeout=IMAP_TIMEOUT)
-    except TypeError:
-        old_timeout = socket.getdefaulttimeout()
-        socket.setdefaulttimeout(IMAP_TIMEOUT)
-        try:
-            with proxy_socket_context(proxy_url):
-                return imaplib.IMAP4_SSL(host, port)
-        finally:
-            socket.setdefaulttimeout(old_timeout)
+    return open_imap_ssl_connection(host, port, proxy_url=proxy_url, timeout=IMAP_TIMEOUT)
 
 
 def quote_imap_id_value(value: str) -> str:
@@ -2491,6 +2777,10 @@ def reopen_imap_session_for_sequence_fetch(email_addr: str, imap_password: str, 
         send_imap_id(mail, provider, imap_host)
         selected, attempts = try_select_imap_folder(mail, folder_name, readonly=True)
         if not selected:
+            try:
+                mail.logout()
+            except Exception:
+                pass
             return None, 0
         exists = 0
         for attempt in reversed(attempts):
@@ -2892,11 +3182,16 @@ def mark_emails_read_imap_batch(email_addr: str, client_id: str, refresh_token: 
 
     connection = None
     try:
-        with proxy_socket_context(proxy_url):
-            connection = imaplib.IMAP4_SSL(server, IMAP_PORT, timeout=IMAP_TIMEOUT)
+        connection = open_imap_ssl_connection(
+            server,
+            IMAP_PORT,
+            proxy_url=proxy_url,
+            timeout=IMAP_TIMEOUT,
+            fallback_proxy_urls=fallback_proxy_urls,
+        )
         auth_string = f"user={email_addr}\1auth=Bearer {access_token}\1\1".encode('utf-8')
         connection.authenticate('XOAUTH2', lambda x: auth_string)
-        return mark_email_items_seen_imap(connection, items, 'outlook', default_mode='sequence')
+        return mark_email_items_seen_imap(connection, items, 'outlook', default_mode='uid')
     except Exception as exc:
         return {
             'success': False,
@@ -3088,11 +3383,16 @@ def delete_emails_imap_batch(email_addr: str, client_id: str, refresh_token: str
 
     connection = None
     try:
-        with proxy_socket_context(proxy_url):
-            connection = imaplib.IMAP4_SSL(server, IMAP_PORT, timeout=IMAP_TIMEOUT)
+        connection = open_imap_ssl_connection(
+            server,
+            IMAP_PORT,
+            proxy_url=proxy_url,
+            timeout=IMAP_TIMEOUT,
+            fallback_proxy_urls=fallback_proxy_urls,
+        )
         auth_string = f"user={email_addr}\1auth=Bearer {access_token}\1\1".encode('utf-8')
         connection.authenticate('XOAUTH2', lambda x: auth_string)
-        return delete_email_items_imap(connection, items, 'outlook', default_mode='sequence')
+        return delete_email_items_imap(connection, items, 'outlook', default_mode='uid')
     except Exception as exc:
         return {
             'success': False,
@@ -3185,22 +3485,12 @@ def _imap_fetch_message_size(data: Any) -> int:
 
 
 def resolve_imap_item_uid(mail, item: Dict[str, Any]) -> str:
-    """把列表里的邮件标识解析成当前连接可用的 UID（兼容 uid / sequence 两种 id_mode）。"""
+    """把列表里的邮件标识解析成当前连接可用的稳定 UID（禁止跨连接序列号反查）。"""
     message_id = str(item.get('id') or '').strip()
     id_mode = str(item.get('id_mode') or '').strip().lower()
     if not message_id:
         raise ImapMessageIdentityError('邮件标识不能为空', 'EMAIL_NOT_FOUND')
-    if id_mode in {'', 'uid'}:
-        return resolve_imap_message_uid(mail, message_id, 'uid')
-
-    # 序列号只在当前会话有效：先用 MSN 反查 UID，后续命令统一走 UID。
-    status, data = mail.fetch(message_id, '(UID)')
-    if status != 'OK':
-        raise ImapMessageIdentityError('邮件已不存在，请刷新列表后重试', 'EMAIL_NOT_FOUND')
-    uids = imap_response_uids(data)
-    if len(uids) != 1:
-        raise ImapMessageIdentityError('无法定位邮件 UID，请刷新邮件列表后重试')
-    return next(iter(uids))
+    return resolve_imap_message_uid(mail, message_id, id_mode or 'uid')
 
 
 def move_email_items_imap(mail, items: List[Dict[str, Any]], destination: str = 'inbox',
@@ -3406,12 +3696,17 @@ def move_emails_imap_batch(email_addr: str, client_id: str, refresh_token: str,
 
     connection = None
     try:
-        with proxy_socket_context(proxy_url):
-            connection = imaplib.IMAP4_SSL(server, IMAP_PORT, timeout=IMAP_TIMEOUT)
+        connection = open_imap_ssl_connection(
+            server,
+            IMAP_PORT,
+            proxy_url=proxy_url,
+            timeout=IMAP_TIMEOUT,
+            fallback_proxy_urls=fallback_proxy_urls,
+        )
         auth_string = f"user={email_addr}\1auth=Bearer {access_token}\1\1".encode('utf-8')
         connection.authenticate('XOAUTH2', lambda x: auth_string)
         return move_email_items_imap(
-            connection, items, destination=destination, provider='outlook', default_mode='sequence'
+            connection, items, destination=destination, provider='outlook', default_mode='uid'
         )
     except Exception as exc:
         return {
@@ -3748,6 +4043,8 @@ def get_emails_imap_generic(email_addr: str, imap_password: str, imap_host: str,
                 if status != 'OK':
                     return {'success': False, 'error': 'IMAP 收件人候选搜索失败', 'scan_incomplete': True}
                 message_ids = data[0].split() if data and data[0] else []
+                if require_stable_ids and message_ids:
+                    message_ids = list(reversed(message_ids))
                 search_mode = 'uid'
             elif require_stable_ids:
                 message_ids, search_attempts = search_imap_message_uids_by_arrival(mail)
@@ -3997,98 +4294,110 @@ def download_email_attachment_imap_result(account: str, client_id: str, refresh_
             )
         }
 
-    connection = None
-    try:
-        with proxy_socket_context(proxy_url):
-            connection = imaplib.IMAP4_SSL(IMAP_SERVER_NEW, IMAP_PORT, timeout=IMAP_TIMEOUT)
-        auth_string = f"user={account}\1auth=Bearer {access_token}\1\1".encode('utf-8')
-        connection.authenticate('XOAUTH2', lambda x: auth_string)
-
-        selected_folder, _ = resolve_imap_folder(connection, 'outlook', folder, readonly=True)
-        if not selected_folder:
-            return {
-                'success': False,
-                'error': build_error_payload(
-                    'IMAP_FOLDER_NOT_FOUND',
-                    'IMAP 文件夹不存在或无权访问',
-                    'IMAPFolderError',
-                    400,
-                    {'folder': folder}
-                )
-            }
-
-        preferred_mode = str(preferred_id_mode or 'uid').strip().lower()
-        if preferred_mode not in {'uid', 'sequence'}:
-            preferred_mode = 'uid'
-        status, msg_data, _fetch_mode, fetch_attempts = fetch_imap_message(
-            connection,
-            message_id,
-            '(RFC822)',
-            preferred_mode=preferred_mode,
-        )
-        if status != 'OK' or not msg_data:
-            return {
-                'success': False,
-                'error': build_error_payload(
-                    'ATTACHMENT_FETCH_FAILED',
-                    '获取附件失败',
-                    'IMAPFetchError',
-                    502,
-                    {'message_id': str(message_id), 'fetch_attempts': fetch_attempts[:10]}
-                )
-            }
-
-        raw_email, _fetch_response_text = parse_imap_fetch_response(msg_data)
-        if not raw_email:
-            return {
-                'success': False,
-                'error': build_error_payload(
-                    'ATTACHMENT_FETCH_FAILED',
-                    '获取附件失败',
-                    'IMAPFetchError',
-                    502,
-                    {'message_id': str(message_id), 'fetch_attempts': fetch_attempts[:10]}
-                )
-            }
-        msg = email.message_from_bytes(raw_email)
-        attachment = get_message_attachment_by_id(msg, attachment_id)
-        if not attachment:
-            return {
-                'success': False,
-                'error': build_error_payload(
-                    'ATTACHMENT_NOT_FOUND',
-                    '附件不存在',
-                    'NotFoundError',
-                    404,
-                    {'attachment_id': attachment_id}
-                )
-            }
-
-        return {
-            'success': True,
-            'filename': attachment.get('name', 'attachment'),
-            'content_type': attachment.get('content_type', 'application/octet-stream'),
-            'content': attachment.get('content', b''),
-        }
-    except ImapMessageIdentityError as exc:
-        return imap_identity_error_result(exc)
-    except Exception as exc:
-        return {
-            'success': False,
-            'error': build_error_payload(
-                'ATTACHMENT_FETCH_FAILED',
-                '获取附件失败',
-                type(exc).__name__,
-                500,
-                str(exc)
+    servers = (IMAP_SERVER_NEW, IMAP_SERVER_OLD) if IMAP_SERVER_OLD != IMAP_SERVER_NEW else (IMAP_SERVER_NEW,)
+    last_error_result = None
+    for server_index, server in enumerate(servers):
+        connection = None
+        try:
+            connection = open_imap_ssl_connection(
+                server,
+                IMAP_PORT,
+                proxy_url=proxy_url,
+                timeout=IMAP_TIMEOUT,
+                fallback_proxy_urls=fallback_proxy_urls,
             )
-        }
-    finally:
-        if connection:
-            try:
-                connection.logout()
-            except Exception:
-                pass
+            auth_string = f"user={account}\1auth=Bearer {access_token}\1\1".encode('utf-8')
+            connection.authenticate('XOAUTH2', lambda x: auth_string)
+
+            selected_folder, _ = resolve_imap_folder(connection, 'outlook', folder, readonly=True)
+            if not selected_folder:
+                return {
+                    'success': False,
+                    'error': build_error_payload(
+                        'IMAP_FOLDER_NOT_FOUND',
+                        'IMAP 文件夹不存在或无权访问',
+                        'IMAPFolderError',
+                        400,
+                        {'folder': folder}
+                    )
+                }
+
+            preferred_mode = str(preferred_id_mode or 'uid').strip().lower()
+            if preferred_mode not in {'uid', 'sequence'}:
+                preferred_mode = 'uid'
+            status, msg_data, _fetch_mode, fetch_attempts = fetch_imap_message(
+                connection,
+                message_id,
+                '(RFC822)',
+                preferred_mode=preferred_mode,
+            )
+            if status != 'OK' or not msg_data:
+                return {
+                    'success': False,
+                    'error': build_error_payload(
+                        'ATTACHMENT_FETCH_FAILED',
+                        '获取附件失败',
+                        'IMAPFetchError',
+                        502,
+                        {'message_id': str(message_id), 'fetch_attempts': fetch_attempts[:10]}
+                    )
+                }
+
+            raw_email, _fetch_response_text = parse_imap_fetch_response(msg_data)
+            if not raw_email:
+                return {
+                    'success': False,
+                    'error': build_error_payload(
+                        'ATTACHMENT_FETCH_FAILED',
+                        '获取附件失败',
+                        'IMAPFetchError',
+                        502,
+                        {'message_id': str(message_id), 'fetch_attempts': fetch_attempts[:10]}
+                    )
+                }
+            msg = email.message_from_bytes(raw_email)
+            attachment = get_message_attachment_by_id(msg, attachment_id)
+            if not attachment:
+                return {
+                    'success': False,
+                    'error': build_error_payload(
+                        'ATTACHMENT_NOT_FOUND',
+                        '附件不存在',
+                        'NotFoundError',
+                        404,
+                        {'attachment_id': attachment_id}
+                    )
+                }
+
+            return {
+                'success': True,
+                'filename': attachment.get('name', 'attachment'),
+                'content_type': attachment.get('content_type', 'application/octet-stream'),
+                'content': attachment.get('content', b''),
+            }
+        except ImapMessageIdentityError as exc:
+            return imap_identity_error_result(exc)
+        except Exception as exc:
+            last_error_result = {
+                'success': False,
+                'error': build_error_payload(
+                    'ATTACHMENT_FETCH_FAILED',
+                    '获取附件失败',
+                    type(exc).__name__,
+                    500,
+                    str(exc)
+                )
+            }
+            if server_index < len(servers) - 1:
+                continue
+            return last_error_result
+        finally:
+            if connection:
+                try:
+                    connection.logout()
+                except Exception:
+                    pass
+    return last_error_result or {'success': False, 'error': '获取附件失败'}
 
 
 def download_email_attachment_imap_generic_result(email_addr: str, imap_password: str, imap_host: str,

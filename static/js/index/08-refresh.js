@@ -11,6 +11,8 @@
             items: [],
             stats: null,
             currentRefreshingAccountId: null,
+            activeRefreshingAccountIds: new Set(),
+            parallelWorkers: 1,
             searchTimer: 0,
             eventSource: null,
             isRunning: false,
@@ -107,8 +109,102 @@
                 retryFailedBtn.textContent = '重试失败';
             }
 
+            const parallelWorkersInput = document.getElementById('refreshParallelWorkersInput');
+            if (parallelWorkersInput) {
+                parallelWorkersInput.disabled = refreshModalState.isRunning;
+            }
+
             syncRefreshBatchControls();
             syncRefreshPaginationControls();
+        }
+
+        function normalizeRefreshParallelWorkersValue(value, fallback = 1) {
+            const parsed = parseInt(value, 10);
+            if (!Number.isFinite(parsed)) {
+                return fallback;
+            }
+            return Math.max(1, Math.min(50, parsed));
+        }
+
+        function getConfiguredRefreshParallelWorkers() {
+            const input = document.getElementById('refreshParallelWorkersInput');
+            if (input && input.value !== undefined && input.value !== null && String(input.value).trim() !== '') {
+                const parsed = parseInt(input.value, 10);
+                if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 50) {
+                    return parsed;
+                }
+            }
+            if (Number.isInteger(refreshModalState.parallelWorkers)
+                && refreshModalState.parallelWorkers >= 1
+                && refreshModalState.parallelWorkers <= 50) {
+                return refreshModalState.parallelWorkers;
+            }
+            return 1;
+        }
+
+        async function loadRefreshParallelWorkersSetting() {
+            if (typeof fetch !== 'function') {
+                return;
+            }
+            try {
+                const response = await fetch('/api/settings');
+                const data = await response.json();
+                if (!data?.success || !data.settings) {
+                    return;
+                }
+                const workers = normalizeRefreshParallelWorkersValue(data.settings.refresh_parallel_workers, 1);
+                refreshModalState.parallelWorkers = workers;
+                const input = document.getElementById('refreshParallelWorkersInput');
+                if (input && !refreshModalState.isRunning) {
+                    input.value = String(workers);
+                }
+            } catch (error) {
+                console.warn('加载刷新并发数配置失败:', error);
+            }
+        }
+
+        async function handleRefreshParallelWorkersChange(rawValue) {
+            const input = document.getElementById('refreshParallelWorkersInput');
+            if (refreshModalState.isRunning) {
+                if (input) {
+                    input.value = String(normalizeRefreshParallelWorkersValue(refreshModalState.parallelWorkers, 1));
+                }
+                return;
+            }
+            const parsed = parseInt(rawValue, 10);
+            if (!Number.isInteger(parsed) || parsed < 1 || parsed > 50) {
+                if (input) {
+                    input.value = String(normalizeRefreshParallelWorkersValue(refreshModalState.parallelWorkers, 1));
+                }
+                showToast('刷新并发数必须在 1-50 之间', 'error');
+                return;
+            }
+            refreshModalState.parallelWorkers = parsed;
+            if (input) {
+                input.value = String(parsed);
+            }
+            const settingsInput = document.getElementById('refreshParallelWorkers');
+            if (settingsInput) {
+                settingsInput.value = String(parsed);
+            }
+            if (typeof fetch !== 'function') {
+                return;
+            }
+            try {
+                const response = await fetch('/api/settings', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ refresh_parallel_workers: parsed }),
+                });
+                const data = await response.json();
+                if (!response.ok || !data?.success) {
+                    handleApiError(data, '保存刷新并发数失败');
+                    return;
+                }
+                showToast(`刷新并发数已设为 ${parsed}`, 'success');
+            } catch (error) {
+                showToast('保存刷新并发数失败', 'error');
+            }
         }
 
         function updateRefreshLogSummary(text = '暂无任务日志') {
@@ -168,6 +264,7 @@
             }
             closeRefreshEventSource();
             refreshModalState.currentRefreshingAccountId = null;
+            refreshModalState.activeRefreshingAccountIds?.clear?.();
             refreshModalState.isRunning = false;
             refreshModalState.stopRequested = false;
             syncRefreshActionButtons();
@@ -301,7 +398,7 @@
         function initRefreshPaginationSettings() {
             ensureRefreshPaginationControls();
             refreshModalState.pageSize = normalizeRefreshPageSize(
-                localStorage.getItem(REFRESH_PAGE_SIZE_STORAGE_KEY) || refreshModalState.pageSize
+                safeStorageGet(REFRESH_PAGE_SIZE_STORAGE_KEY) || refreshModalState.pageSize
             );
             syncRefreshPaginationControls();
         }
@@ -783,7 +880,8 @@
 
             const rowsHtml = refreshModalState.items.map(item => {
                 const accountId = Number(item.id);
-                const isRunning = refreshModalState.currentRefreshingAccountId === item.id;
+                const isRunning = refreshModalState.currentRefreshingAccountId === item.id
+                    || !!refreshModalState.activeRefreshingAccountIds?.has?.(item.id);
                 const isSelected = refreshModalState.selectedAccountIds.has(accountId);
                 const canRetry = item.last_refresh_status === 'failed' && !isRunning;
                 const groupText = item.group_name || '默认分组';
@@ -891,6 +989,9 @@
                 refreshModalState.page = Math.max(1, parseInt(data.page, 10) || refreshModalState.page);
                 refreshModalState.pageSize = normalizeRefreshPageSize(data.page_size || refreshModalState.pageSize);
                 refreshModalState.total = Math.max(0, Number(data.total || 0));
+                if (refreshModalState.status !== 'all' && refreshModalState.total === 0) {
+                    refreshModalState.selectedAccountIds.clear();
+                }
                 const totalPages = getRefreshTotalPages();
                 if (refreshModalState.total > 0 && refreshModalState.page > totalPages) {
                     refreshModalState.page = totalPages;
@@ -918,7 +1019,7 @@
             clearRefreshSelectionForScopeChange();
             refreshModalState.pageSize = nextPageSize;
             refreshModalState.page = 1;
-            localStorage.setItem(REFRESH_PAGE_SIZE_STORAGE_KEY, String(nextPageSize));
+            safeStorageSet(REFRESH_PAGE_SIZE_STORAGE_KEY, String(nextPageSize));
             syncRefreshPaginationControls();
             loadRefreshStatusList();
         }
@@ -981,7 +1082,7 @@
                 searchInput.value = refreshModalState.query;
             }
 
-            await loadRefreshStatusList();
+            await Promise.all([loadRefreshStatusList(), loadRefreshParallelWorkersSetting()]);
         }
 
         async function openRefreshModalWithStatus(status = 'all') {
@@ -1057,6 +1158,7 @@
             refreshModalState.isRunning = true;
             refreshModalState.stopRequested = false;
             refreshModalState.currentRefreshingAccountId = null;
+            refreshModalState.activeRefreshingAccountIds?.clear?.();
             updateRefreshLogSummary(summary);
             appendRefreshRuntimeLog('info', title, detail);
             syncRefreshActionButtons();
@@ -1068,6 +1170,7 @@
             refreshModalState.isRunning = false;
             refreshModalState.stopRequested = false;
             refreshModalState.currentRefreshingAccountId = null;
+            refreshModalState.activeRefreshingAccountIds?.clear?.();
             syncRefreshActionButtons();
             renderRefreshAccountList(refreshModalState.items, refreshModalState.total);
         }
@@ -1103,6 +1206,7 @@
                 let totalCount = 0;
                 let successCount = 0;
                 let failedCount = 0;
+                let parallelWorkers = 1;
                 let finished = false;
 
                 async function finalizeRefreshTask(callback) {
@@ -1130,14 +1234,16 @@
                         totalCount = Math.max(0, Number(data.total || 0));
                         successCount = Math.max(0, Number(data.success_count || 0));
                         failedCount = Math.max(0, Number(data.failed_count || 0));
+                        parallelWorkers = Math.max(1, Number(data.parallel_workers || 1));
                         setRefreshSnapshotCounts(totalCount, successCount, failedCount);
 
                         const delayText = Number(data.delay_seconds || 0) > 0 ? `，刷新间隔 ${data.delay_seconds} 秒` : '';
+                        const workerText = parallelWorkers > 1 ? `，并发 ${parallelWorkers} 线程` : '';
                         const unknownText = Number(data.unknown_anchor_count || 0) > 0
                             ? `，其中 ${data.unknown_anchor_count} 个 RT 到期时间未知`
                             : '';
-                        updateRefreshLogSummary(totalCount > 0 ? `任务运行中：0 / ${totalCount}` : '本次没有需要处理的账号');
-                        appendRefreshRuntimeLog('info', '任务开始', `本次共需处理 ${totalCount} 个账号${unknownText}${delayText}`);
+                        updateRefreshLogSummary(totalCount > 0 ? `任务运行中：0 / ${totalCount}${workerText}` : '本次没有需要处理的账号');
+                        appendRefreshRuntimeLog('info', '任务开始', `本次共需处理 ${totalCount} 个账号${unknownText}${workerText}${delayText}`);
                         return;
                     }
 
@@ -1145,9 +1251,17 @@
                         totalCount = Math.max(totalCount, Number(data.total || 0));
                         successCount = Math.max(0, Number(data.success_count || successCount));
                         failedCount = Math.max(0, Number(data.failed_count || failedCount));
+                        parallelWorkers = Math.max(parallelWorkers, Number(data.parallel_workers || 1));
+                        if (data.account_id) {
+                            refreshModalState.activeRefreshingAccountIds?.add?.(data.account_id);
+                        }
                         refreshModalState.currentRefreshingAccountId = data.account_id || null;
                         setRefreshSnapshotCounts(totalCount, successCount, failedCount);
-                        updateRefreshLogSummary(`任务运行中：${Math.max(0, Number(data.current || 0) - 1)} / ${Math.max(totalCount, Number(data.total || 0))}`);
+                        const progressBase = parallelWorkers > 1
+                            ? (successCount + failedCount)
+                            : Math.max(0, Number(data.current || 0) - 1);
+                        const workerSuffix = parallelWorkers > 1 ? `（并发 ${parallelWorkers}）` : '';
+                        updateRefreshLogSummary(`任务运行中：${progressBase} / ${Math.max(totalCount, Number(data.total || 0))}${workerSuffix}`);
                         appendRefreshRuntimeLog('info', `开始刷新 ${data.email || '-'}`, `进度 ${data.current || 0}/${data.total || totalCount}`);
                         renderRefreshAccountList(refreshModalState.items, refreshModalState.total);
                         return;
@@ -1157,9 +1271,15 @@
                         totalCount = Math.max(totalCount, Number(data.total || 0));
                         successCount = Math.max(0, Number(data.success_count || successCount));
                         failedCount = Math.max(0, Number(data.failed_count || failedCount));
-                        refreshModalState.currentRefreshingAccountId = null;
+                        parallelWorkers = Math.max(parallelWorkers, Number(data.parallel_workers || 1));
+                        if (data.account_id) {
+                            refreshModalState.activeRefreshingAccountIds?.delete?.(data.account_id);
+                        }
+                        const nextActive = refreshModalState.activeRefreshingAccountIds?.values?.().next?.();
+                        refreshModalState.currentRefreshingAccountId = nextActive && !nextActive.done ? nextActive.value : null;
                         setRefreshSnapshotCounts(totalCount, successCount, failedCount);
-                        updateRefreshLogSummary(`任务运行中：${successCount + failedCount} / ${Math.max(totalCount, Number(data.total || 0))}`);
+                        const workerSuffix = parallelWorkers > 1 ? `（并发 ${parallelWorkers}）` : '';
+                        updateRefreshLogSummary(`任务运行中：${successCount + failedCount} / ${Math.max(totalCount, Number(data.total || 0))}${workerSuffix}`);
                         applyRefreshResultToListItem(data);
                         appendRefreshRuntimeLog(
                             data.status === 'failed' ? 'error' : 'success',
@@ -1293,11 +1413,13 @@
                 return;
             }
 
-            await startRefreshEventStream('/api/accounts/trigger-scheduled-refresh?force=true', {
+            const workers = getConfiguredRefreshParallelWorkers();
+            const streamUrl = `/api/accounts/trigger-scheduled-refresh?force=true&parallel_workers=${encodeURIComponent(workers)}`;
+            await startRefreshEventStream(streamUrl, {
                 taskLabel: '全量刷新',
                 startSummary: '正在准备全量刷新任务',
                 startLogTitle: '已提交全量刷新任务',
-                startLogDetail: '正在建立刷新连接',
+                startLogDetail: workers > 1 ? `正在建立刷新连接（并发 ${workers} 线程）` : '正在建立刷新连接',
                 requestErrorToast: '刷新请求失败',
                 emptyToast: '没有可刷新的账号',
             });
@@ -1346,11 +1468,13 @@
                 return;
             }
 
-            await startRefreshEventStream('/api/accounts/refresh-failed-stream', {
+            const workers = getConfiguredRefreshParallelWorkers();
+            const streamUrl = `/api/accounts/refresh-failed-stream?parallel_workers=${encodeURIComponent(workers)}`;
+            await startRefreshEventStream(streamUrl, {
                 taskLabel: '失败重试',
                 startSummary: '正在准备失败重试任务',
                 startLogTitle: '已提交失败重试任务',
-                startLogDetail: '正在建立刷新连接',
+                startLogDetail: workers > 1 ? `正在建立刷新连接（并发 ${workers} 线程）` : '正在建立刷新连接',
                 requestErrorToast: '重试请求失败',
                 emptyToast: '没有需要重试的失败账号',
             });
@@ -1404,12 +1528,13 @@
                 return;
             }
 
+            const workers = getConfiguredRefreshParallelWorkers();
             let data = null;
             try {
                 const response = await fetch('/api/accounts/refresh-selected-stream', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ account_ids: accountIds })
+                    body: JSON.stringify({ account_ids: accountIds, parallel_workers: workers })
                 });
                 data = await response.json();
 
@@ -1434,7 +1559,7 @@
                 taskLabel: '批量刷新',
                 startSummary: '正在准备批量刷新任务',
                 startLogTitle: '已提交批量刷新任务',
-                startLogDetail: `已选择 ${accountIds.length} 个账号`,
+                startLogDetail: workers > 1 ? `已选择 ${accountIds.length} 个账号（并发 ${workers} 线程）` : `已选择 ${accountIds.length} 个账号`,
                 requestErrorToast: '批量刷新请求失败',
                 emptyToast: '没有可刷新的选中账号',
                 clearSelectionOnComplete: true,
@@ -1515,6 +1640,9 @@
                 const data = await response.json();
 
                 if (data.success) {
+                    if (refreshModalState.status !== 'all' && refreshModalState.status !== 'success') {
+                        refreshModalState.selectedAccountIds.delete(Number(accountId));
+                    }
                     const successMessage = `${accountEmail} ${getRefreshSuccessMessage(data)}`;
                     appendRefreshRuntimeLog('success', successMessage, '单账号重试完成');
                     updateRefreshLogSummary(`${accountEmail} 重试完成`);
@@ -1741,6 +1869,12 @@
 
         // 统一关闭所有模态框的函数 (修复 bug：防止模态框意外残留)
         function closeAllModals() {
+            if (typeof _genericConfirmResolve === 'function' && _genericConfirmResolve) {
+                const pendingResolve = _genericConfirmResolve;
+                _genericConfirmResolve = null;
+                pendingResolve(false);
+            }
+
             const releaseNoticeModal = document.getElementById('releaseNoticeModal');
             if (releaseNoticeModal?.classList.contains('show') && typeof markCurrentReleaseNoticeSeen === 'function') {
                 markCurrentReleaseNoticeSeen();
@@ -1770,6 +1904,31 @@
                 clearEditAccountSecrets();
             }
 
+            if (typeof stopNormalMailRetentionStatusPolling === 'function') {
+                stopNormalMailRetentionStatusPolling();
+            }
+
+            if (typeof graphAuthState !== 'undefined' && graphAuthState) {
+                if (graphAuthState.eventSource) {
+                    graphAuthState.eventSource.close();
+                    graphAuthState.eventSource = null;
+                }
+                graphAuthState.running = false;
+            }
+            if (typeof uploadAccountsState !== 'undefined' && uploadAccountsState) {
+                uploadAccountsState.batchAuthQueue = [];
+                uploadAccountsState.batchAuthRunning = false;
+                uploadAccountsState.editingRowId = null;
+                const authBtn = document.getElementById('batchAuthorizeUploadAccountsBtn');
+                if (authBtn) {
+                    authBtn.dataset.loading = 'false';
+                }
+                const deleteBtn = document.getElementById('batchDeleteUploadAccountsBtn');
+                if (deleteBtn) {
+                    deleteBtn.dataset.loading = 'false';
+                }
+            }
+
             setRefreshSelectionMode(false);
             resetRefreshModalRuntime();
             hideForwardingLogs();
@@ -1782,6 +1941,11 @@
         // 键盘快捷键
         document.addEventListener('keydown', function (e) {
             if (e.key === 'Escape') {
+                const confirmModal = document.getElementById('genericConfirmModal');
+                if (confirmModal?.classList.contains('show') && typeof hideGenericConfirmModal === 'function') {
+                    hideGenericConfirmModal();
+                    return;
+                }
                 closeNavbarActionsMenu();
                 closeMobilePanels();
                 closeAccountActionMenus();

@@ -26,6 +26,51 @@ EMAIL_SHARE_MAX_VERIFIED_LINKS = 20
 EMAIL_SHARE_ALLOWED_FOLDERS = {'inbox', 'junkemail'}
 EMAIL_SHARE_ALLOWED_FOLDER_ORDER = ('inbox', 'junkemail')
 EMAIL_SHARE_ACCESS_TOUCH_MIN_SECONDS = 300
+_email_share_junk_floors_lock = threading.Lock()
+_email_share_junk_floors: Dict[int, tuple[datetime, set[str]]] = {}
+
+
+def _record_share_junk_floor(share_id: int, visible_emails: list[Dict[str, Any]], max_email_count: int) -> None:
+    if not share_id or max_email_count <= 0:
+        return
+    junk_items = [
+        item for item in (visible_emails or [])
+        if normalize_folder_name(item.get('folder')) == 'junkemail'
+    ]
+    if len(junk_items) < max_email_count:
+        return
+    dated = [(item, email_share_message_datetime(item)) for item in junk_items]
+    valid_dated = [(item, dt) for item, dt in dated if dt is not None]
+    if len(valid_dated) < max_email_count:
+        return
+    valid_dated.sort(key=lambda pair: (pair[1], str(pair[0].get('id') or '')), reverse=True)
+    window = valid_dated[:max_email_count]
+    floor_dt = window[-1][1]
+    tied_ids = {str(item.get('id') or '') for item, dt in window if dt == floor_dt}
+    with _email_share_junk_floors_lock:
+        if share_id not in _email_share_junk_floors:
+            _email_share_junk_floors[share_id] = (floor_dt, tied_ids)
+
+
+def _filter_by_share_junk_floor(share_id: Optional[int], emails: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
+    if not share_id:
+        return emails
+    with _email_share_junk_floors_lock:
+        floor_entry = _email_share_junk_floors.get(int(share_id))
+    if not floor_entry:
+        return emails
+    floor_dt, tied_ids = floor_entry
+    filtered = []
+    for item in emails:
+        if normalize_folder_name(item.get('folder')) != 'junkemail':
+            filtered.append(item)
+            continue
+        dt = email_share_message_datetime(item)
+        if dt is None:
+            continue
+        if dt > floor_dt or (dt == floor_dt and str(item.get('id') or '') in tied_ids):
+            filtered.append(item)
+    return filtered
 
 
 def generate_email_share_token() -> str:
@@ -310,7 +355,7 @@ def resolve_active_email_share(token: str) -> tuple[Optional[Dict[str, Any]], Op
         return share, None, EMAIL_SHARE_STATUS_ACCESS_CODE_REQUIRED
 
     account = get_account_by_id(int(share['account_id']))
-    if not account:
+    if not account or str(account.get('status') or 'active').strip().lower() != 'active':
         return share, None, EMAIL_SHARE_STATUS_INVALID
 
     if should_touch_email_share_access(share):
@@ -507,7 +552,12 @@ def resolve_email_share_visible_messages(
     传入 ``folder`` 时只抓取该文件夹，数量上限按文件夹分别生效，这样分享页
     进入收件箱不必为垃圾邮件付出请求开销；不传时保持跨文件夹合并的旧行为。
     """
-    folder_order = (folder,) if folder else EMAIL_SHARE_ALLOWED_FOLDER_ORDER
+    normalized_target = normalize_folder_name(folder) if folder else ''
+    folder_order = (
+        EMAIL_SHARE_ALLOWED_FOLDER_ORDER
+        if not normalized_target or normalized_target == 'all'
+        else (normalized_target,)
+    )
     candidates = []
     methods = []
     seen_candidates = set()
@@ -616,19 +666,25 @@ def resolve_email_share_visible_messages(
 
 
 def fetch_limited_email_share_emails(
-    account: Dict[str, Any], folder: str, skip: int, top: int, max_email_count: int
+    account: Dict[str, Any], folder: str, skip: int, top: int, max_email_count: int,
+    share_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     if skip >= max_email_count:
         return {'success': True, 'emails': [], 'method': '', 'has_more': False}
 
-    visible_result = resolve_email_share_visible_messages(account, max_email_count, folder)
+    normalized_folder = normalize_folder_name(folder)
+    visible_result = resolve_email_share_visible_messages(account, max_email_count, normalized_folder)
     if not visible_result.get('success'):
         return visible_result
 
-    folder_emails = [
-        email for email in visible_result['emails']
-        if normalize_folder_name(email.get('folder')) == folder
-    ]
+    filtered_visible = _filter_by_share_junk_floor(share_id, visible_result['emails'])
+    if normalized_folder == 'all':
+        folder_emails = list(filtered_visible)
+    else:
+        folder_emails = [
+            email for email in filtered_visible
+            if normalize_folder_name(email.get('folder')) == normalized_folder
+        ]
     return {
         'success': True,
         'emails': [
@@ -784,7 +840,9 @@ def api_delete_email_share(share_id):
 @app.route('/api/email-shares/batch-cancel', methods=['POST'])
 @login_required
 def api_batch_cancel_email_shares():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': '参数无效'}), 400
     share_ids = data.get('share_ids') or []
     if not isinstance(share_ids, list):
         return jsonify({'success': False, 'error': '参数无效'}), 400
@@ -798,26 +856,30 @@ def api_batch_cancel_email_shares():
 
     db = get_db()
     try:
-        placeholders = ','.join(['?'] * len(ids))
-        db.execute(
-            f'''
-            UPDATE email_share_links
-            SET revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP),
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id IN ({placeholders})
-            ''',
-            tuple(ids)
-        )
+        for chunk_ids in chunk_account_ids(ids, 500):
+            placeholders = ','.join(['?'] * len(chunk_ids))
+            db.execute(
+                f'''
+                UPDATE email_share_links
+                SET revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id IN ({placeholders})
+                ''',
+                tuple(chunk_ids),
+            )
         db.commit()
         return jsonify({'success': True})
     except Exception as e:
+        db.rollback()
         return jsonify({'success': False, 'error': f'批量取消失败: {str(e)}'})
 
 
 @app.route('/api/email-shares/batch-delete', methods=['POST'])
 @login_required
 def api_batch_delete_email_shares():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': '参数无效'}), 400
     share_ids = data.get('share_ids') or []
     if not isinstance(share_ids, list):
         return jsonify({'success': False, 'error': '参数无效'}), 400
@@ -831,14 +893,16 @@ def api_batch_delete_email_shares():
 
     db = get_db()
     try:
-        placeholders = ','.join(['?'] * len(ids))
-        db.execute(
-            f'DELETE FROM email_share_links WHERE id IN ({placeholders})',
-            tuple(ids)
-        )
+        for chunk_ids in chunk_account_ids(ids, 500):
+            placeholders = ','.join(['?'] * len(chunk_ids))
+            db.execute(
+                f'DELETE FROM email_share_links WHERE id IN ({placeholders})',
+                tuple(chunk_ids),
+            )
         db.commit()
         return jsonify({'success': True})
     except Exception as e:
+        db.rollback()
         return jsonify({'success': False, 'error': f'批量删除失败: {str(e)}'})
 
 
@@ -872,13 +936,13 @@ def api_verify_email_share_access_code(token):
         return jsonify({'success': True})
 
     rate_limit_key = f"email-share:{share['token_hash']}:{request.remote_addr}"
-    locked_until = login_attempts.get(rate_limit_key, {}).get('locked_until')
-    if locked_until is not None and time.time() >= locked_until:
-        reset_login_attempts(rate_limit_key)
+    share_global_key = f"email-share-global:{share['token_hash']}"
     allowed, retry_after = check_rate_limit(rate_limit_key)
-    if not allowed:
+    global_allowed, global_retry_after = check_rate_limit(share_global_key)
+    if not allowed or not global_allowed:
+        effective_retry = retry_after if not allowed else global_retry_after
         response = jsonify({'success': False, 'error': '访问码尝试次数过多，请稍后重试'})
-        response.headers['Retry-After'] = str(max(1, retry_after))
+        response.headers['Retry-After'] = str(max(1, effective_retry))
         return response, 429
 
     data = request.get_json(silent=True)
@@ -887,11 +951,13 @@ def api_verify_email_share_access_code(token):
     )
     if error or not access_code or not verify_password(access_code, share['access_code_hash']):
         record_login_failure(rate_limit_key)
+        record_login_failure(share_global_key)
         payload = email_share_error_payload(EMAIL_SHARE_STATUS_ACCESS_CODE_REQUIRED)
         payload['error'] = '访问码错误，请重试'
         return jsonify(payload), 403
 
     reset_login_attempts(rate_limit_key)
+    reset_login_attempts(share_global_key)
     grant = email_share_access_grant(share)
     grants = [value for value in session.get('email_share_access', []) if value != grant]
     # 限制已验证链接数，避免 Flask 的 Cookie Session 随访问次数无限增长。
@@ -930,11 +996,11 @@ def api_email_share_get_emails(token):
         return mismatch_response
 
     skip = parse_non_negative_int(request.args.get('skip', 0), 0)
-    top = parse_non_negative_int(request.args.get('top', 20), 20, 50)
+    top = parse_positive_int(request.args.get('top', 20), 20, 50)
     max_email_count = get_email_share_max_email_count(share)
     if max_email_count is not None:
         return jsonify(fetch_limited_email_share_emails(
-            account, folder, skip, top, max_email_count
+            account, folder, skip, top, max_email_count, share_id=int(share['id'])
         ))
     return jsonify(fetch_account_emails(account, folder, skip, top))
 
@@ -953,29 +1019,37 @@ def api_email_share_get_email_detail(token, message_id):
     if mismatch_response:
         return mismatch_response
 
-    method = request.args.get('method', 'graph')
+    method = normalize_remote_mail_method(request.args.get('method', 'graph'))
     id_mode = normalize_email_share_message_id_mode(request.args.get('id_mode'))
     max_email_count = get_email_share_max_email_count(share)
     if max_email_count is not None:
         visible_result = resolve_email_share_visible_messages(account, max_email_count, folder)
         if not visible_result.get('success'):
             return jsonify(visible_result)
+        allowed_visible = _filter_by_share_junk_floor(int(share['id']), visible_result['emails'])
         visible_email = find_email_share_visible_message(
-            visible_result['emails'], message_id, folder, id_mode
+            allowed_visible, message_id, folder, id_mode
         )
         if not visible_email:
             return jsonify({'success': False, 'error': '邮件不存在或无权访问'}), 404
         method = get_email_share_visible_message_method(visible_email)
 
+    detail_kwargs: Dict[str, Any] = {
+        'strict_id_mode': max_email_count is not None,
+        'force_method': max_email_count is not None,
+    }
+    if max_email_count is None:
+        detail_kwargs['confine_graph_folder'] = True
     return jsonify(fetch_email_detail_for_account(
         account,
         message_id,
         method,
         folder,
         id_mode,
-        strict_id_mode=max_email_count is not None,
-        force_method=max_email_count is not None,
+        **detail_kwargs,
     ))
+
+
 @app.route('/api/share/email/<token>/not-junk', methods=['POST'])
 def api_email_share_not_junk(token):
     """分享链接里把垃圾邮件标记为非垃圾（移回收件箱）。"""
@@ -990,9 +1064,9 @@ def api_email_share_not_junk(token):
     if not bool(share.get('allow_actions')):
         return jsonify({'success': False, 'error': '此分享链接未允许访客执行操作'}), 403
 
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict):
-        data = {}
+    data = get_request_json_dict()
+    if data is None:
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     raw_items = data.get('items') if data.get('items') is not None else data.get('ids', [])
     items = normalize_email_action_items(raw_items, 'junkemail')
     if not items:
@@ -1000,20 +1074,22 @@ def api_email_share_not_junk(token):
     if any(item['folder'] != 'junkemail' for item in items):
         return jsonify({'success': False, 'error': '只支持把垃圾邮件移回收件箱'}), 400
 
-    # 限量分享：只允许操作可见范围内的邮件，避免通过接口绕过分享的可见条数限制。
+    # 限量分享：只允许操作可见范围内的邮件，并锁定垃圾箱最早时间下界防止滚动遍历历史邮件。
     max_email_count = get_email_share_max_email_count(share)
     if max_email_count is not None:
         visible_result = resolve_email_share_visible_messages(account, max_email_count, 'junkemail')
         if not visible_result.get('success'):
             return jsonify({'success': False, 'error': '暂时无法校验邮件范围，请稍后重试'}), 502
-        visible_emails = visible_result.get('emails') or []
+        raw_visible_emails = visible_result.get('emails') or []
+        _record_share_junk_floor(int(share['id']), raw_visible_emails, max_email_count)
+        visible_emails = _filter_by_share_junk_floor(int(share['id']), raw_visible_emails)
         for item in items:
             if not find_email_share_visible_message(
                 visible_emails, item['id'], 'junkemail', item.get('id_mode') or ''
             ):
                 return jsonify({'success': False, 'error': '邮件不在分享范围内'}), 404
 
-    result = move_account_emails_to_folder(account, items, 'inbox')
+    result = move_account_emails_to_folder(account, items, 'inbox', source_folder='junkemail')
     result['cached_rows_deleted'] = delete_retained_normal_mail_rows_after_move(account, items, result)
     status_code = 200
     if not result.get('success'):

@@ -31,6 +31,7 @@ from typing import Optional, Tuple
 
 # 与 outlook_web/segments/01_bootstrap.py / 设置页改密保持一致
 MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_BYTES = 72
 LOGIN_PASSWORD_KEY = "login_password"
 LOGIN_SESSION_VERSION_KEY = "login_session_version"
 DEFAULT_DATABASE_RELATIVE = Path("data") / "outlook_accounts.db"
@@ -70,7 +71,10 @@ def resolve_database_path() -> Path:
     """与应用一致：优先 DATABASE_PATH，否则项目 data/outlook_accounts.db。"""
     env_value = (os.getenv("DATABASE_PATH") or "").strip()
     if env_value:
-        return Path(env_value).expanduser().resolve()
+        candidate = Path(env_value).expanduser()
+        if not candidate.is_absolute():
+            return (project_root() / candidate).resolve()
+        return candidate.resolve()
     return (project_root() / DEFAULT_DATABASE_RELATIVE).resolve()
 
 
@@ -108,11 +112,13 @@ def require_interactive_tty() -> None:
 
 
 def validate_password_format(password: str) -> Optional[str]:
-    """仅校验密码本身格式（空值、长度）；通过返回 None。"""
+    """仅校验密码本身格式（空值、长度、bcrypt 字节上限）；通过返回 None。"""
     if not password:
         return "新密码不能为空"
     if len(password) < MIN_PASSWORD_LENGTH:
         return f"密码长度至少为 {MIN_PASSWORD_LENGTH} 位"
+    if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        return f"密码 UTF-8 字节长度不能超过 {MAX_PASSWORD_BYTES} 字节"
     return None
 
 
@@ -212,7 +218,8 @@ def reset_login_password(db_path: Path, new_password: str) -> Tuple[str, str]:
     new_version = secrets.token_urlsafe(24)
 
     try:
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(str(db_path), timeout=30)
+        conn.execute("PRAGMA busy_timeout = 10000")
     except sqlite3.Error as exc:
         raise ResetError(f"无法打开数据库: {db_path} ({exc})") from exc
 
@@ -256,18 +263,40 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[list] = None) -> int:
-    # 先加载项目 .env，便于本地 DATABASE_PATH 与应用一致
-    load_dotenv_file(project_root() / ".env")
+    # 先加载 .env.local 再加载 .env（load_dotenv_file 不覆盖已有键），确保 .env.local 优先级高于 .env
     load_dotenv_file(project_root() / ".env.local")
+    load_dotenv_file(project_root() / ".env")
 
     try:
-        parse_args(argv)
+        args = parse_args(argv)
     except SystemExit as exc:
         code = exc.code
         return int(code) if isinstance(code, int) else 1
 
     db_path = resolve_database_path()
     print(f"数据库: {db_path}")
+    if getattr(args, "dry_run_check_db", False):
+        if not db_path.is_file():
+            print(f"错误: 数据库文件不存在: {db_path}", file=sys.stderr)
+            return 1
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=30)
+            conn.execute("PRAGMA busy_timeout = 10000")
+            try:
+                if not _table_exists(conn, "settings"):
+                    print(
+                        f"错误: 数据库缺少 settings 表，不是有效的 OutlookEmail 库: {db_path}",
+                        file=sys.stderr,
+                    )
+                    return 1
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            print(f"错误: 无法打开数据库: {db_path} ({exc})", file=sys.stderr)
+            return 1
+        print("检查通过（dry-run）：未修改密码。")
+        return 0
+
     print("说明: 重置不需要旧密码；成功后所有已登录会话将失效。")
     print("建议: 若服务正在运行，可先停止再重置（非强制）。")
     print("-" * 40)

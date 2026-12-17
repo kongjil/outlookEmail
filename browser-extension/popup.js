@@ -97,7 +97,18 @@
       showMessage('请先填写服务地址', 'error');
       return;
     }
-    await openSidePanel('/logout');
+    setBusy(true);
+    showMessage('正在退出登录...');
+    try {
+      await Api.logoutSession(config);
+      await Storage.setSidePanelPath('/logout');
+      setConnected(false);
+      showMessage('已退出 Web 登录会话');
+    } catch (error) {
+      showMessage(Api.friendlyError(error), 'error');
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function clearConfig() {

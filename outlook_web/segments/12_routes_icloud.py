@@ -65,7 +65,9 @@ def fetch_icloud_isolated_emails(account, folder, skip, top, local_options=None)
             return results[0]
         items = [item for result in results for item in result.get('emails', [])]
         items.sort(key=lambda item: retained_mail_received_at_sort(item.get('date')), reverse=True)
-        return dict(results[0], emails=items[skip:skip + top], has_more=any(result.get('has_more') for result in results) or len(items) > skip + top,
+        sliced = items[skip:skip + top]
+        return dict(results[0], emails=sliced, count=len(sliced), folder='all',
+                    has_more=any(result.get('has_more') for result in results) or len(items) > skip + top,
                     isolated_address=address)
     finally:
         executor.shutdown(wait=False, cancel_futures=True)

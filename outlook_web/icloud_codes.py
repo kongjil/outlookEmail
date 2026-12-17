@@ -169,4 +169,17 @@ def fresh_code(current, baseline, started_at, now):
     if received is not None:
         return code if started_at <= received <= now + 30 else None
     previous = parse_code_response(baseline)
-    return code if previous and previous[0] != code or not baseline.strip() else None
+    if previous is not None:
+        return code if previous[0] != code else None
+    if not isinstance(baseline, str):
+        return None
+    if not baseline.strip():
+        return code
+    if (
+        current != baseline
+        and '<' not in baseline
+        and '>' not in baseline
+        and not re.search(r'(?<![0-9])[0-9]{6}(?![0-9])', baseline)
+    ):
+        return code
+    return None

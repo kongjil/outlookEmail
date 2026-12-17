@@ -1401,7 +1401,28 @@
             display: flex;
             gap: 8px;
             justify-content: flex-end;
+            align-items: center;
             flex-wrap: wrap;
+        }
+
+        .refresh-concurrency-control {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border: 1px solid #d1d5db;
+            border-radius: 10px;
+            background: #f9fafb;
+            color: #374151;
+            font-size: 13px;
+            font-weight: 500;
+        }
+
+        .refresh-concurrency-input {
+            width: 64px;
+            padding: 4px 8px;
+            text-align: center;
+            font-size: 13px;
         }
 
         .refresh-log-panel {

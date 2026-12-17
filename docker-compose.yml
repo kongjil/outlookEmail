@@ -7,12 +7,18 @@ services:
       - "5000:5000"
     volumes:
       - ./data:/app/data
-      - /var/run/docker.sock:/var/run/docker.sock
+      # 安全提示：仅在受信任内网且确需容器内在线自更新时再挂载 docker.sock
+      # - /var/run/docker.sock:/var/run/docker.sock
     environment:
-      - LOGIN_PASSWORD=admin123
-      - SECRET_KEY=your-secret-key-here
+      # 生产部署务必修改默认密码与 SECRET_KEY（推荐用 python -c "import secrets; print(secrets.token_hex(32))" 生成）
+      - LOGIN_PASSWORD=${LOGIN_PASSWORD:-admin123}
+      - SECRET_KEY=${SECRET_KEY:?请先设置强随机 SECRET_KEY 环境变量}
       - FLASK_ENV=production
-      - DOCKER_UPDATE_ENABLED=true
+      - GUNICORN_THREADS=${GUNICORN_THREADS:-16}
+      # HTTPS 反向代理部署建议开启：
+      # - SESSION_COOKIE_SECURE=true
+      # 默认关闭 Docker 在线自更新，避免暴露宿主机控制权或覆盖本地定制版本
+      - DOCKER_UPDATE_ENABLED=${DOCKER_UPDATE_ENABLED:-false}
       - DOCKER_UPDATE_CONTAINER=outlook-mail-reader
       # 可选：在较新的 Docker daemon / socket 代理环境中显式指定 API 版本
       # - DOCKER_UPDATE_API_VERSION=1.52

@@ -88,7 +88,7 @@ class DockerUpdateTests(unittest.TestCase):
             ],
         )
         self.assertEqual(payload['HostConfig']['Binds'], ['/var/run/docker.sock:/var/run/docker.sock'])
-        self.assertTrue(payload['HostConfig']['AutoRemove'])
+        self.assertFalse(payload['HostConfig']['AutoRemove'])
 
     def test_watchtower_payload_uses_custom_socket_for_docker_host(self):
         payload = web_outlook_app.build_watchtower_create_payload(

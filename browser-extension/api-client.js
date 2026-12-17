@@ -1,9 +1,42 @@
 (function () {
   const REQUEST_TIMEOUT_MS = 15000;
-  let cachedCsrfToken = '';
+  const cachedCsrfTokens = new Map();
 
   function trimUrl(serverUrl) {
     return String(serverUrl || '').trim().replace(/\/+$/, '');
+  }
+
+  function getCachedCsrf(serverUrl) {
+    return cachedCsrfTokens.get(trimUrl(serverUrl)) || '';
+  }
+
+  function setCachedCsrf(serverUrl, token) {
+    const key = trimUrl(serverUrl);
+    if (!key) return;
+    if (token) {
+      cachedCsrfTokens.set(key, String(token));
+    } else {
+      cachedCsrfTokens.delete(key);
+    }
+  }
+
+  function extractErrorMessage(payload, fallback = '请求失败') {
+    if (!payload) return fallback;
+    if (typeof payload.error === 'string' && payload.error.trim()) {
+      return payload.error;
+    }
+    if (payload.error && typeof payload.error === 'object') {
+      if (typeof payload.error.message === 'string' && payload.error.message.trim()) {
+        return payload.error.message;
+      }
+      if (typeof payload.error.details === 'string' && payload.error.details.trim()) {
+        return payload.error.details;
+      }
+    }
+    if (typeof payload.message === 'string' && payload.message.trim()) {
+      return payload.message;
+    }
+    return fallback;
   }
 
   function buildOriginPattern(serverUrl) {
@@ -54,7 +87,8 @@
   }
 
   async function fetchJson(url, options = {}) {
-    const response = await fetchRaw(url, options);
+    const { allowFailurePayload = false, ...rawOptions } = options || {};
+    const response = await fetchRaw(url, rawOptions);
     let payload = null;
     try {
       payload = await response.json();
@@ -63,10 +97,14 @@
     }
 
     if (!response.ok) {
-      const message = payload && (payload.error || payload.message)
-        ? (payload.error || payload.message)
-        : `HTTP ${response.status}`;
+      const message = extractErrorMessage(payload, `HTTP ${response.status}`);
       const error = new Error(message);
+      error.status = response.status;
+      error.payload = payload;
+      throw error;
+    }
+    if (!allowFailurePayload && payload && payload.success === false) {
+      const error = new Error(extractErrorMessage(payload, '操作失败'));
       error.status = response.status;
       error.payload = payload;
       throw error;
@@ -77,21 +115,33 @@
   async function fetchText(url, options = {}) {
     const response = await fetchRaw(url, options);
     const text = await response.text();
+    const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
     if (!response.ok) {
-      let message = `HTTP ${response.status}`;
       let payload = null;
       try {
         payload = JSON.parse(text);
       } catch {
         payload = null;
       }
-      if (payload && (payload.error || payload.message)) {
-        message = payload.error || payload.message;
-      }
+      const message = extractErrorMessage(payload, `HTTP ${response.status}`);
       const error = new Error(message);
       error.status = response.status;
       error.payload = payload;
       throw error;
+    }
+    if (contentType.includes('application/json')) {
+      let payload = null;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = null;
+      }
+      if (payload && payload.success === false) {
+        const error = new Error(extractErrorMessage(payload, '操作失败'));
+        error.status = response.status;
+        error.payload = payload;
+        throw error;
+      }
     }
     return text;
   }
@@ -107,6 +157,9 @@
   }
 
   function isMissingExtensionLogin(error) {
+    if (error && Number(error.status) === 404) {
+      return true;
+    }
     const message = String((error && error.message) || '').toLowerCase();
     return message.includes('404 not found') || message.includes('not found on the server');
   }
@@ -279,12 +332,14 @@
     const serverUrl = trimUrl(config.serverUrl);
     const payload = await fetchJson(`${serverUrl}/api/csrf-token`, {
       method: 'GET',
+      headers: { Accept: 'application/json' },
     });
-    cachedCsrfToken = payload && payload.csrf_token ? payload.csrf_token : '';
-    return cachedCsrfToken;
+    const token = payload && payload.csrf_token ? payload.csrf_token : '';
+    setCachedCsrf(serverUrl, token);
+    return token;
   }
 
-  async function ensureSession(config) {
+  async function ensureSession(config, { forceRefresh = false } = {}) {
     const serverUrl = trimUrl(config.serverUrl);
     if (!serverUrl) {
       throw new Error('请先填写服务地址');
@@ -295,11 +350,19 @@
       throw new Error('需要允许访问服务地址后才能继续');
     }
 
-    try {
-      await getCsrfToken(config);
-      return true;
-    } catch {
-      cachedCsrfToken = '';
+    if (!forceRefresh) {
+      try {
+        const existingToken = getCachedCsrf(serverUrl);
+        if (existingToken) {
+          return true;
+        }
+        await getCsrfToken(config);
+        return true;
+      } catch {
+        setCachedCsrf(serverUrl, '');
+      }
+    } else {
+      setCachedCsrf(serverUrl, '');
     }
 
     try {
@@ -308,8 +371,9 @@
       await getCsrfToken(config);
       return true;
     } catch (error) {
+      setCachedCsrf(serverUrl, '');
       if (!isMissingExtensionLogin(error)) {
-        cachedCsrfToken = '';
+        throw error;
       }
     }
 
@@ -318,98 +382,173 @@
     return true;
   }
 
+  function shouldRetryWithFreshSession(error, normalizedPath) {
+    if (!error) return false;
+    if (error.payload && error.payload.csrf_error === true) return true;
+    if (/csrf/i.test(String(error.message || ''))) return true;
+    if (Number(error.status) === 401 && normalizedPath !== '/api/export/verify') {
+      return true;
+    }
+    return false;
+  }
+
+  async function logoutSession(config) {
+    const serverUrl = trimUrl(config.serverUrl);
+    if (!serverUrl) {
+      throw new Error('请先填写服务地址');
+    }
+    const granted = await ensureHostPermission(serverUrl);
+    if (!granted) {
+      throw new Error('需要允许访问服务地址后才能继续');
+    }
+    let token = getCachedCsrf(serverUrl);
+    if (!token) {
+      try {
+        token = await getCsrfToken(config);
+      } catch {
+        token = '';
+      }
+    }
+    const headers = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+    if (token) {
+      headers['X-CSRFToken'] = token;
+    }
+    try {
+      await fetchRaw(`${serverUrl}/logout`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+    } finally {
+      setCachedCsrf(serverUrl, '');
+    }
+    return true;
+  }
+
   async function apiRequest(config, path, options = {}) {
     const serverUrl = trimUrl(config.serverUrl);
     const method = String(options.method || 'GET').toUpperCase();
-    const headers = { ...(options.headers || {}) };
+    const normalizedPath = String(path || '').startsWith('/') ? path : `/${path}`;
     let body = options.body;
+    const baseHeaders = { Accept: 'application/json', ...(options.headers || {}) };
 
     if (body && typeof body !== 'string') {
-      headers['Content-Type'] = 'application/json';
+      baseHeaders['Content-Type'] = 'application/json';
       body = JSON.stringify(body);
     }
 
-    await ensureSession(config);
-
-    if (method !== 'GET' && method !== 'HEAD') {
-      if (cachedCsrfToken) {
-        headers['X-CSRFToken'] = cachedCsrfToken;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await ensureSession(config, { forceRefresh: attempt > 0 });
+      const headers = { ...baseHeaders };
+      const csrfToken = getCachedCsrf(serverUrl);
+      if (method !== 'GET' && method !== 'HEAD' && csrfToken) {
+        headers['X-CSRFToken'] = csrfToken;
+      }
+      try {
+        return await fetchJson(`${serverUrl}${normalizedPath}`, {
+          method,
+          headers,
+          body,
+          timeoutMs: options.timeoutMs,
+          allowFailurePayload: options.allowFailurePayload,
+        });
+      } catch (error) {
+        if (attempt === 0 && shouldRetryWithFreshSession(error, normalizedPath)) {
+          setCachedCsrf(serverUrl, '');
+          continue;
+        }
+        throw error;
       }
     }
-
-    const normalizedPath = String(path || '').startsWith('/') ? path : `/${path}`;
-    return fetchJson(`${serverUrl}${normalizedPath}`, {
-      method,
-      headers,
-      body,
-      timeoutMs: options.timeoutMs,
-    });
+    return null;
   }
 
   async function apiTextRequest(config, path, options = {}) {
     const serverUrl = trimUrl(config.serverUrl);
     const method = String(options.method || 'GET').toUpperCase();
-    const headers = { ...(options.headers || {}) };
+    const normalizedPath = String(path || '').startsWith('/') ? path : `/${path}`;
     let body = options.body;
+    const baseHeaders = { ...(options.headers || {}) };
 
     if (body && typeof body !== 'string') {
-      headers['Content-Type'] = 'application/json';
+      baseHeaders['Content-Type'] = 'application/json';
       body = JSON.stringify(body);
     }
 
-    await ensureSession(config);
-    if (method !== 'GET' && method !== 'HEAD' && cachedCsrfToken) {
-      headers['X-CSRFToken'] = cachedCsrfToken;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await ensureSession(config, { forceRefresh: attempt > 0 });
+      const headers = { ...baseHeaders };
+      const csrfToken = getCachedCsrf(serverUrl);
+      if (method !== 'GET' && method !== 'HEAD' && csrfToken) {
+        headers['X-CSRFToken'] = csrfToken;
+      }
+      try {
+        return await fetchText(`${serverUrl}${normalizedPath}`, {
+          method,
+          headers,
+          body,
+          timeoutMs: options.timeoutMs,
+        });
+      } catch (error) {
+        if (attempt === 0 && shouldRetryWithFreshSession(error, normalizedPath)) {
+          setCachedCsrf(serverUrl, '');
+          continue;
+        }
+        throw error;
+      }
     }
-
-    const normalizedPath = String(path || '').startsWith('/') ? path : `/${path}`;
-    return fetchText(`${serverUrl}${normalizedPath}`, {
-      method,
-      headers,
-      body,
-      timeoutMs: options.timeoutMs,
-    });
+    return '';
   }
 
   async function apiStreamRequest(config, path, onEvent, options = {}) {
     const serverUrl = trimUrl(config.serverUrl);
     const method = String(options.method || 'GET').toUpperCase();
-    const headers = { ...(options.headers || {}) };
+    const normalizedPath = String(path || '').startsWith('/') ? path : `/${path}`;
     let body = options.body;
+    const baseHeaders = { ...(options.headers || {}) };
 
     if (body && typeof body !== 'string') {
-      headers['Content-Type'] = 'application/json';
+      baseHeaders['Content-Type'] = 'application/json';
       body = JSON.stringify(body);
     }
 
-    await ensureSession(config);
-    if (method !== 'GET' && method !== 'HEAD' && cachedCsrfToken) {
-      headers['X-CSRFToken'] = cachedCsrfToken;
-    }
-
-    const normalizedPath = String(path || '').startsWith('/') ? path : `/${path}`;
-    const response = await fetchRaw(`${serverUrl}${normalizedPath}`, {
-      method,
-      headers,
-      body,
-      timeoutMs: options.timeoutMs || 10 * 60 * 1000,
-    });
-
-    if (!response.ok) {
-      const text = await response.text();
-      let payload = null;
-      try {
-        payload = JSON.parse(text);
-      } catch {
-        payload = null;
+    let response = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await ensureSession(config, { forceRefresh: attempt > 0 });
+      const headers = { ...baseHeaders };
+      const csrfToken = getCachedCsrf(serverUrl);
+      if (method !== 'GET' && method !== 'HEAD' && csrfToken) {
+        headers['X-CSRFToken'] = csrfToken;
       }
-      const message = payload && (payload.error || payload.message)
-        ? (payload.error || payload.message)
-        : `HTTP ${response.status}`;
-      const error = new Error(message);
-      error.status = response.status;
-      error.payload = payload;
-      throw error;
+      response = await fetchRaw(`${serverUrl}${normalizedPath}`, {
+        method,
+        headers,
+        body,
+        timeoutMs: options.timeoutMs || 10 * 60 * 1000,
+      });
+
+      if (!response.ok) {
+        const text = await response.text();
+        let payload = null;
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          payload = null;
+        }
+        const message = extractErrorMessage(payload, `HTTP ${response.status}`);
+        const error = new Error(message);
+        error.status = response.status;
+        error.payload = payload;
+        if (attempt === 0 && shouldRetryWithFreshSession(error, normalizedPath)) {
+          setCachedCsrf(serverUrl, '');
+          continue;
+        }
+        throw error;
+      }
+      break;
     }
 
     function emitBlock(block) {
@@ -463,10 +602,12 @@
     getEmbeddedConsoleUrl,
     getCsrfToken,
     ensureSession,
+    logoutSession,
     apiRequest,
     apiTextRequest,
     apiStreamRequest,
     friendlyError,
+    extractErrorMessage,
     isMissingExtensionLogin,
   };
 })();

@@ -140,66 +140,73 @@ class EmailShareLinkTests(unittest.TestCase):
     def test_email_share_schema_migrates_share_settings_and_preserves_legacy_rows(self):
         account_id = self._insert_account()
         legacy_token = 'legacy-share-token'
-        with self.app.app_context():
-            db = web_outlook_app.get_db()
-            create_sql = db.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'email_share_links'"
-            ).fetchone()['sql']
-            self.assertIn('max_email_count BETWEEN 1 AND 50', create_sql)
-            db.execute('DROP TABLE email_share_links')
-            db.execute(
-                '''
-                CREATE TABLE email_share_links (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    account_id INTEGER NOT NULL,
-                    token_hash TEXT UNIQUE NOT NULL,
-                    token_encrypted TEXT NOT NULL,
-                    expires_at TIMESTAMP,
-                    never_expires INTEGER NOT NULL DEFAULT 0,
-                    revoked_at TIMESTAMP,
-                    last_accessed_at TIMESTAMP,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
+        try:
+            with self.app.app_context():
+                db = web_outlook_app.get_db()
+                create_sql = db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'email_share_links'"
+                ).fetchone()['sql']
+                self.assertIn('max_email_count BETWEEN 1 AND 50', create_sql)
+                db.execute('DROP TABLE email_share_links')
+                db.execute(
+                    '''
+                    CREATE TABLE email_share_links (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        account_id INTEGER NOT NULL,
+                        token_hash TEXT UNIQUE NOT NULL,
+                        token_encrypted TEXT NOT NULL,
+                        expires_at TIMESTAMP,
+                        never_expires INTEGER NOT NULL DEFAULT 0,
+                        revoked_at TIMESTAMP,
+                        last_accessed_at TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
+                    )
+                    '''
                 )
-                '''
-            )
-            db.execute(
-                '''
-                INSERT INTO email_share_links (
-                    account_id, token_hash, token_encrypted, expires_at, never_expires
+                db.execute(
+                    '''
+                    INSERT INTO email_share_links (
+                        account_id, token_hash, token_encrypted, expires_at, never_expires
+                    )
+                    VALUES (?, ?, ?, '2099-01-01 00:00:00', 0)
+                    ''',
+                    (
+                        account_id,
+                        web_outlook_app.hash_email_share_token(legacy_token),
+                        web_outlook_app.encrypt_data(legacy_token),
+                    )
                 )
-                VALUES (?, ?, ?, '2099-01-01 00:00:00', 0)
-                ''',
-                (
-                    account_id,
-                    web_outlook_app.hash_email_share_token(legacy_token),
-                    web_outlook_app.encrypt_data(legacy_token),
-                )
-            )
-            db.commit()
+                db.commit()
 
-            web_outlook_app.init_db()
-            columns = {
-                row['name']
-                for row in db.execute('PRAGMA table_info(email_share_links)').fetchall()
-            }
-            migrated_row = db.execute(
-                'SELECT max_email_count, access_code_hash, allow_actions '
-                'FROM email_share_links WHERE token_hash = ?',
-                (web_outlook_app.hash_email_share_token(legacy_token),)
-            ).fetchone()
-            self.assertIn('max_email_count', columns)
-            self.assertIn('access_code_hash', columns)
-            self.assertIn('allow_actions', columns)
-            self.assertIsNone(migrated_row['max_email_count'])
-            self.assertIsNone(migrated_row['access_code_hash'])
-            self.assertEqual(migrated_row['allow_actions'], 0)
+                web_outlook_app.init_db()
+                columns = {
+                    row['name']
+                    for row in db.execute('PRAGMA table_info(email_share_links)').fetchall()
+                }
+                migrated_row = db.execute(
+                    'SELECT max_email_count, access_code_hash, allow_actions '
+                    'FROM email_share_links WHERE token_hash = ?',
+                    (web_outlook_app.hash_email_share_token(legacy_token),)
+                ).fetchone()
+                self.assertIn('max_email_count', columns)
+                self.assertIn('access_code_hash', columns)
+                self.assertIn('allow_actions', columns)
+                self.assertIsNone(migrated_row['max_email_count'])
+                self.assertIsNone(migrated_row['access_code_hash'])
+                self.assertEqual(migrated_row['allow_actions'], 0)
 
-            web_outlook_app.init_db()
+                web_outlook_app.init_db()
 
-        anonymous = self.app.test_client()
-        self.assertEqual(anonymous.get(f'/api/share/email/{legacy_token}/status').status_code, 200)
+            anonymous = self.app.test_client()
+            self.assertEqual(anonymous.get(f'/api/share/email/{legacy_token}/status').status_code, 200)
+        finally:
+            with self.app.app_context():
+                db = web_outlook_app.get_db()
+                db.execute('DROP TABLE IF EXISTS email_share_links')
+                db.commit()
+                web_outlook_app.init_db()
 
     def test_access_code_is_hashed_and_not_exposed_by_management_api(self):
         account_id = self._insert_account()
@@ -688,7 +695,7 @@ class EmailShareLinkTests(unittest.TestCase):
             'bodyPreview': '',
         }
 
-        def graph_fetch(_client_id, _refresh_token, folder, *_args):
+        def graph_fetch(_client_id, _refresh_token, folder, *_args, **_kwargs):
             if folder == 'inbox':
                 return {'success': True, 'emails': [graph_email]}
             return {'success': False, 'error': 'Graph unavailable'}
@@ -901,58 +908,65 @@ class EmailShareLinkTests(unittest.TestCase):
             'invalid-limit-too-large': 51,
             'invalid-limit-text': 'not-an-integer',
         }
-        with self.app.app_context():
-            db = web_outlook_app.get_db()
-            db.execute('DROP TABLE email_share_links')
-            db.execute(
-                '''
-                CREATE TABLE email_share_links (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    account_id INTEGER NOT NULL,
-                    token_hash TEXT UNIQUE NOT NULL,
-                    token_encrypted TEXT NOT NULL,
-                    expires_at TIMESTAMP,
-                    never_expires INTEGER NOT NULL DEFAULT 0,
-                    max_email_count INTEGER,
-                    revoked_at TIMESTAMP,
-                    last_accessed_at TIMESTAMP,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
-                )
-                '''
-            )
-            for invalid_token, invalid_limit in invalid_limits.items():
+        try:
+            with self.app.app_context():
+                db = web_outlook_app.get_db()
+                db.execute('DROP TABLE email_share_links')
                 db.execute(
                     '''
-                    INSERT INTO email_share_links (
-                        account_id, token_hash, token_encrypted, expires_at,
-                        never_expires, max_email_count
+                    CREATE TABLE email_share_links (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        account_id INTEGER NOT NULL,
+                        token_hash TEXT UNIQUE NOT NULL,
+                        token_encrypted TEXT NOT NULL,
+                        expires_at TIMESTAMP,
+                        never_expires INTEGER NOT NULL DEFAULT 0,
+                        max_email_count INTEGER,
+                        revoked_at TIMESTAMP,
+                        last_accessed_at TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
                     )
-                    VALUES (?, ?, ?, '2099-01-01 00:00:00', 0, ?)
-                    ''',
-                    (
-                        account_id,
-                        web_outlook_app.hash_email_share_token(invalid_token),
-                        web_outlook_app.encrypt_data(invalid_token),
-                        invalid_limit,
+                    '''
+                )
+                for invalid_token, invalid_limit in invalid_limits.items():
+                    db.execute(
+                        '''
+                        INSERT INTO email_share_links (
+                            account_id, token_hash, token_encrypted, expires_at,
+                            never_expires, max_email_count
+                        )
+                        VALUES (?, ?, ?, '2099-01-01 00:00:00', 0, ?)
+                        ''',
+                        (
+                            account_id,
+                            web_outlook_app.hash_email_share_token(invalid_token),
+                            web_outlook_app.encrypt_data(invalid_token),
+                            invalid_limit,
+                        )
                     )
-                )
-            db.commit()
-            web_outlook_app.init_db()
+                db.commit()
+                web_outlook_app.init_db()
 
-        with patch.object(web_outlook_app, 'fetch_account_emails') as fetch_mock:
-            for invalid_token in invalid_limits:
-                status_response = self.client.get(f'/api/share/email/{invalid_token}/status')
-                emails_response = self.client.get(
-                    f'/api/share/email/{invalid_token}/emails?folder=inbox&skip=50'
-                )
+            with patch.object(web_outlook_app, 'fetch_account_emails') as fetch_mock:
+                for invalid_token in invalid_limits:
+                    status_response = self.client.get(f'/api/share/email/{invalid_token}/status')
+                    emails_response = self.client.get(
+                        f'/api/share/email/{invalid_token}/emails?folder=inbox&skip=50'
+                    )
 
-                self.assertEqual(status_response.status_code, 404)
-                self.assertEqual(status_response.get_json()['status'], 'invalid')
-                self.assertEqual(emails_response.status_code, 404)
-                self.assertEqual(emails_response.get_json()['status'], 'invalid')
-        fetch_mock.assert_not_called()
+                    self.assertEqual(status_response.status_code, 404)
+                    self.assertEqual(status_response.get_json()['status'], 'invalid')
+                    self.assertEqual(emails_response.status_code, 404)
+                    self.assertEqual(emails_response.get_json()['status'], 'invalid')
+            fetch_mock.assert_not_called()
+        finally:
+            with self.app.app_context():
+                db = web_outlook_app.get_db()
+                db.execute('DROP TABLE IF EXISTS email_share_links')
+                db.commit()
+                web_outlook_app.init_db()
 
     def test_create_timed_and_never_expiring_shares_and_list_copy_urls(self):
         account_id = self._insert_account()

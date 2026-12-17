@@ -689,7 +689,11 @@ def _wait_for_health(
         if health.get("token") == health_token and health.get("ready") is True:
             return normalize_version_label(str(health.get("version") or "")) == expected_version
 
-        if _target_listener_pids(target, health_port):
+        listener_pids = _target_listener_pids(target, health_port)
+        if process.poll() is not None and not listener_pids:
+            return False
+
+        if listener_pids:
             if compatibility_ready_since is None:
                 compatibility_ready_since = now
             if now - compatibility_ready_since >= compatibility_ready_seconds:

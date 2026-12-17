@@ -41,7 +41,27 @@ GRAPH_REDIRECT_URI = OAUTH_REDIRECT_URI
 GRAPH_SCOPE = GRAPH_EXTRACT_SCOPE
 
 GRAPH_OAUTH_TASKS: Dict[str, Dict[str, Any]] = {}
+GRAPH_OAUTH_TASKS_LOCK = threading.Lock()
+GRAPH_OAUTH_TASK_TTL_SECONDS = 300
+GRAPH_OAUTH_TASKS_MAX_ENTRIES = 500
 GRAPH_OAUTH_DONE = object()
+
+
+def _prune_expired_graph_oauth_tasks(now: float) -> None:
+    expired_before = now - GRAPH_OAUTH_TASK_TTL_SECONDS
+    expired_keys = [
+        key for key, item in GRAPH_OAUTH_TASKS.items()
+        if float(item.get('created_at') or 0) < expired_before
+    ]
+    for key in expired_keys:
+        GRAPH_OAUTH_TASKS.pop(key, None)
+    if len(GRAPH_OAUTH_TASKS) >= GRAPH_OAUTH_TASKS_MAX_ENTRIES:
+        oldest_keys = sorted(
+            GRAPH_OAUTH_TASKS.keys(),
+            key=lambda key: float(GRAPH_OAUTH_TASKS[key].get('created_at') or 0),
+        )[: max(1, len(GRAPH_OAUTH_TASKS) - GRAPH_OAUTH_TASKS_MAX_ENTRIES + 1)]
+        for key in oldest_keys:
+            GRAPH_OAUTH_TASKS.pop(key, None)
 
 
 def normalize_graph_oauth_mode(mode: Any) -> str:
@@ -98,26 +118,58 @@ def make_light_response(url: str, text: str = "", status_code: int = 200):
     })()
 
 
-def extract_hidden_inputs(html: str) -> Dict[str, str]:
-    return {
-        name: value
-        for name, value in re.findall(
-            r'<input[^>]*name="([^"]*)"[^>]*value="([^"]*)"',
-            html or "",
-            re.IGNORECASE,
-        )
-    }
+def _extract_attr_from_tag(tag_html: str, attr_name: str) -> Optional[str]:
+    match = re.search(
+        rf'\b{re.escape(attr_name)}\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'>]+))',
+        tag_html,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    raw_val = match.group(1) if match.group(1) is not None else (
+        match.group(2) if match.group(2) is not None else match.group(3)
+    )
+    return html.unescape(raw_val or '')
+
+
+def extract_hidden_inputs(html_text: str) -> Dict[str, str]:
+    inputs: Dict[str, str] = {}
+    for tag_match in re.finditer(r'<input\b[^>]*>', html_text or '', re.IGNORECASE):
+        tag = tag_match.group(0)
+        name = _extract_attr_from_tag(tag, 'name')
+        if not name:
+            continue
+        value = _extract_attr_from_tag(tag, 'value')
+        if value is None:
+            continue
+        inputs[name] = value
+    return inputs
+
+
+def _is_oauth_redirect_target(candidate_url: str, redirect_uri: str) -> bool:
+    raw_candidate = str(candidate_url or '').strip()
+    if not raw_candidate:
+        return False
+    expected = urllib.parse.urlparse(str(redirect_uri or 'http://localhost').strip())
+    actual = urllib.parse.urlparse(raw_candidate)
+    if not actual.hostname or not expected.hostname:
+        return False
+    if actual.hostname.lower() != expected.hostname.lower():
+        return False
+    expected_path = (expected.path or '').rstrip('/')
+    actual_path = (actual.path or '').rstrip('/')
+    if expected_path and actual_path and actual_path != expected_path:
+        return False
+    if expected.port is not None and actual.port is not None and actual.port != expected.port:
+        return False
+    return True
 
 
 def absolute_form_action(action: str, current_url: str) -> str:
-    action = (action or "").replace("&amp;", "&")
-    if action.startswith("http"):
-        return action
-    base = urllib.parse.urlparse(current_url)
-    if action.startswith("/"):
-        return f"{base.scheme}://{base.netloc}{action}"
-    path = urllib.parse.urljoin(f"{base.scheme}://{base.netloc}{base.path}", action)
-    return path
+    cleaned = html.unescape(action or "").strip()
+    if not cleaned:
+        return current_url
+    return urllib.parse.urljoin(current_url, cleaned)
 
 
 def extract_graph_refresh_token(
@@ -133,6 +185,8 @@ def extract_graph_refresh_token(
     proxy_url: str = None,
 ) -> Dict[str, Any]:
     """使用纯 HTTP OAuth2 授权码流程提取 Outlook refresh_token。"""
+    session = None
+    owns_session = session_factory is None
     try:
         session = session_factory() if session_factory else requests.Session()
         resolved_proxy = str(proxy_url or '').strip()
@@ -168,9 +222,9 @@ def extract_graph_refresh_token(
         if sft_tag:
             flow_token = sft_tag.group(1)
         if not flow_token:
-            ppft = re.search(r'name="PPFT"[^>]*value="([^"]+)"', text, re.IGNORECASE)
+            ppft = extract_hidden_inputs(text).get('PPFT', '')
             if ppft:
-                flow_token = ppft.group(1)
+                flow_token = ppft
         if not flow_token:
             return make_graph_oauth_response(False, "无法提取 Flow Token", "未在授权页面找到 PPFT 字段")
 
@@ -224,8 +278,10 @@ def extract_graph_refresh_token(
                 match = re.search(pattern, post_html, re.IGNORECASE | re.DOTALL)
                 if match:
                     error_detail = match.group(1).strip() if match.lastindex and len(match.groups()) > 0 else error_type
-                    # 清理HTML标签
-                    error_detail = re.sub(r'<[^>]+>', '', error_detail).strip()
+                    # 清理HTML标签与空白错误占位框
+                    error_detail = html.unescape(re.sub(r'<[^>]+>', '', error_detail)).strip()
+                    if not error_detail:
+                        continue
                     return make_graph_oauth_response(
                         False,
                         "Microsoft 登录失败",
@@ -256,16 +312,18 @@ def extract_graph_refresh_token(
                         f"提交凭据后返回了登录表单，通常表示{error_hint}。请手动登录 https://outlook.live.com 确认账号状态。"
                     )
 
+        redirect_statuses = (301, 302, 303, 307, 308)
         for _ in range(5):
-            html = resp2.text or ""
-            if ("DoSubmit" in html or ("fmHF" in html and "onload" in html)) and "action=" in html:
-                form_action_match = re.search(r'action="([^"]+)"', html)
+            page_html = resp2.text or ""
+            base_url = getattr(resp2, "url", "") or post_url
+            if ("DoSubmit" in page_html or ("fmHF" in page_html and "onload" in page_html)) and "action=" in page_html:
+                form_action_match = re.search(r'action=["\']([^"\']+)["\']', page_html, re.IGNORECASE)
                 if form_action_match:
-                    form_action = form_action_match.group(1).replace("&amp;", "&")
+                    form_action = absolute_form_action(form_action_match.group(1), base_url)
                     graph_oauth_log(log, "处理 Microsoft 中间自动提交页面")
                     resp2 = session.post(
                         form_action,
-                        data=extract_hidden_inputs(html),
+                        data=extract_hidden_inputs(page_html),
                         timeout=30,
                         allow_redirects=False,
                     )
@@ -274,9 +332,13 @@ def extract_graph_refresh_token(
 
         auth_code = None
         for _ in range(15):
-            while resp2.status_code in (301, 302, 303, 307):
-                loc = resp2.headers.get("Location", "")
-                if "localhost" in loc:
+            while resp2.status_code in redirect_statuses:
+                raw_loc = resp2.headers.get("Location", "")
+                if not raw_loc:
+                    break
+                base_for_redirect = getattr(resp2, "url", "") or post_url
+                loc = urllib.parse.urljoin(base_for_redirect, raw_loc)
+                if _is_oauth_redirect_target(loc, redirect_uri):
                     resp2 = make_light_response(loc)
                     break
                 resp2 = session.get(loc, timeout=30, allow_redirects=False)
@@ -284,14 +346,14 @@ def extract_graph_refresh_token(
             current_url = getattr(resp2, "url", "") or ""
             text = resp2.text if getattr(resp2, "text", "") else ""
 
-            if "localhost" in current_url and "code=" in current_url:
+            if _is_oauth_redirect_target(current_url, redirect_uri) and "code=" in current_url:
                 params = urllib.parse.parse_qs(urllib.parse.urlparse(current_url).query)
                 auth_code = params.get("code", [None])[0]
                 if auth_code:
                     graph_oauth_log(log, "已捕获授权码")
                     break
 
-            if "localhost" in current_url and "error" in current_url:
+            if _is_oauth_redirect_target(current_url, redirect_uri) and "error" in current_url:
                 params = urllib.parse.parse_qs(urllib.parse.urlparse(current_url).query)
                 err = params.get("error_description", params.get("error", ["?"]))[0]
                 return make_graph_oauth_response(False, "OAuth 错误", err)
@@ -348,12 +410,13 @@ def extract_graph_refresh_token(
                     form_data["ucaccept"] = "Yes"
 
                 resp2 = session.post(form_action, data=form_data, timeout=30, allow_redirects=False)
-                while resp2.status_code in (301, 302, 303, 307):
-                    loc = resp2.headers.get("Location", "")
-                    if "localhost" in loc:
-                        resp2 = make_light_response(loc)
+                while resp2.status_code in redirect_statuses:
+                    raw_loc = resp2.headers.get("Location", "")
+                    if not raw_loc:
                         break
-                    if not loc:
+                    loc = urllib.parse.urljoin(getattr(resp2, "url", "") or form_action, raw_loc)
+                    if _is_oauth_redirect_target(loc, redirect_uri):
+                        resp2 = make_light_response(loc)
                         break
                     resp2 = session.get(loc, timeout=30, allow_redirects=False)
                 continue
@@ -379,7 +442,16 @@ def extract_graph_refresh_token(
             },
             timeout=30,
         )
-        token_data = token_resp.json()
+        try:
+            token_data = token_resp.json()
+        except Exception:
+            return make_graph_oauth_response(
+                False,
+                "Token 换取失败",
+                f"响应不是有效 JSON (status={token_resp.status_code})",
+            )
+        if not isinstance(token_data, dict):
+            return make_graph_oauth_response(False, "Token 换取失败", "Token 响应格式无效")
 
         if "access_token" not in token_data:
             err = token_data.get("error_description", token_data.get("error", "?"))
@@ -398,6 +470,14 @@ def extract_graph_refresh_token(
         }
     except Exception as exc:
         return make_graph_oauth_response(False, f"异常: {type(exc).__name__}", str(exc))
+    finally:
+        if owns_session and session is not None:
+            close_fn = getattr(session, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
 
 def get_upload_account_for_graph_auth(account_id: int):
@@ -421,9 +501,10 @@ def upsert_graph_authorized_account(email: str, password: str, client_id: str,
                                     remark: str = '',
                                     authorization_type: Optional[str] = None) -> Dict[str, Any]:
     db = get_db()
+    normalized_email = normalize_email_address(email)
     existing = db.execute(
-        'SELECT id, authorization_type FROM accounts WHERE LOWER(email) = ? LIMIT 1',
-        (normalize_email_address(email),),
+        'SELECT id, account_type, client_id, refresh_token, authorization_type FROM accounts WHERE LOWER(email) = ? LIMIT 1',
+        (normalized_email,),
     ).fetchone()
     encrypted_password = encrypt_data(password) if password else password
     encrypted_refresh_token = encrypt_data(refresh_token) if refresh_token else refresh_token
@@ -434,19 +515,24 @@ def upsert_graph_authorized_account(email: str, password: str, client_id: str,
         now=rt_anchor_now,
     )
     rt_updated_at = format_refresh_token_datetime(rt_anchor_now)
-    if authorization_type is None:
-        normalized_authorization_type = normalize_outlook_authorization_type(
-            existing['authorization_type'] if existing else ''
-        )
-    else:
-        normalized_authorization_type = normalize_outlook_authorization_type(
-            authorization_type,
-            strict=True,
-        )
 
-    if existing:
-        account_id = int(existing['id'])
-        # 已有正式账号：仅覆盖授权相关字段，保留分组/标签/代理等业务字段
+    def _update_existing_row(row_obj) -> Dict[str, Any]:
+        if str(row_obj['account_type'] or 'outlook').strip().lower() == 'imap':
+            raise ValueError('同名自定义 IMAP 账号已存在，不能覆盖为 Outlook OAuth 账号')
+        account_id_val = int(row_obj['id'])
+        if authorization_type is None:
+            norm_auth_type = normalize_outlook_authorization_type(row_obj['authorization_type'] or '')
+        else:
+            norm_auth_type = normalize_outlook_authorization_type(authorization_type, strict=True)
+        old_client_id = str(row_obj['client_id'] or '').strip()
+        old_rt_raw = str(row_obj['refresh_token'] or '').strip()
+        if old_client_id and old_rt_raw:
+            try:
+                old_rt_plain = decrypt_data(old_rt_raw)
+                register_graph_token_scope_preference(old_client_id, old_rt_plain, '')
+            except Exception:
+                pass
+        register_graph_token_scope_preference(client_id, refresh_token, '')
         db.execute(
             '''
             UPDATE accounts
@@ -456,6 +542,7 @@ def upsert_graph_authorized_account(email: str, password: str, client_id: str,
                 account_type = 'outlook',
                 provider = 'outlook',
                 authorization_type = ?,
+                graph_token_scope = '',
                 refresh_token_updated_at = ?,
                 refresh_token_expires_at = ?,
                 last_refresh_status = 'never',
@@ -463,15 +550,26 @@ def upsert_graph_authorized_account(email: str, password: str, client_id: str,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
             ''',
-            (encrypted_password, client_id, encrypted_refresh_token, normalized_authorization_type,
-             rt_updated_at, rt_expiry, account_id),
+            (encrypted_password, client_id, encrypted_refresh_token, norm_auth_type,
+             rt_updated_at, rt_expiry, account_id_val),
         )
-        return {"account_id": account_id, "created": False}
+        return {"account_id": account_id_val, "created": False}
+
+    if existing:
+        return _update_existing_row(existing)
+
+    if authorization_type is None:
+        normalized_authorization_type = ''
+    else:
+        normalized_authorization_type = normalize_outlook_authorization_type(
+            authorization_type,
+            strict=True,
+        )
 
     resolved_group_id = resolve_upload_group_id(group_id)
     normalized_proxy = str(proxy_url or '').strip()
     cursor = db.execute(ACCOUNT_INSERT_SQL, build_account_insert_values(
-        normalize_email_address(email),
+        normalized_email,
         password,
         client_id,
         refresh_token,
@@ -489,6 +587,15 @@ def upsert_graph_authorized_account(email: str, password: str, client_id: str,
         '',
         '',
     ))
+    if not cursor.rowcount:
+        concurrent_existing = db.execute(
+            'SELECT id, account_type, client_id, refresh_token, authorization_type FROM accounts WHERE LOWER(email) = ? LIMIT 1',
+            (normalized_email,),
+        ).fetchone()
+        if concurrent_existing:
+            return _update_existing_row(concurrent_existing)
+        raise RuntimeError('插入正式账号失败（可能与已有别名或临时邮箱冲突）')
+
     account_id = int(cursor.lastrowid)
     apply_account_tag_ids(account_id, tag_ids, db)
     db.execute(
@@ -668,22 +775,39 @@ def run_graph_oauth_task(account_id: int, output_queue: "queue.Queue[Dict[str, A
 @app.route('/api/oauth/graph-extract-token', methods=['POST'])
 @login_required
 def api_graph_extract_token():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     raw_account_id = data.get('account_id')
+    if isinstance(raw_account_id, bool):
+        return jsonify({'success': False, 'error': 'account_id 无效'}), 400
     try:
         account_id = int(raw_account_id)
     except (TypeError, ValueError):
         return jsonify({'success': False, 'error': 'account_id 不能为空'}), 400
+    if account_id <= 0:
+        return jsonify({'success': False, 'error': 'account_id 无效'}), 400
 
     row = get_upload_account_for_graph_auth(account_id)
     if not row:
         return jsonify({'success': False, 'error': '上传账号不存在'}), 404
-    if not str(row['email'] or '').strip() or not str(row['password'] or ''):
+    try:
+        plain_password = get_upload_account_plain_password(row)
+    except Exception:
+        return jsonify({'success': False, 'error': '上传账号密码无法解密，请重新编辑保存密码'}), 400
+    if not str(row['email'] or '').strip() or not plain_password:
         return jsonify({'success': False, 'error': '邮箱或密码为空'}), 400
 
     mode = normalize_graph_oauth_mode(data.get('mode'))
     task_id = uuid.uuid4().hex
-    GRAPH_OAUTH_TASKS[task_id] = {'account_id': account_id, 'mode': mode}
+    now = time.time()
+    with GRAPH_OAUTH_TASKS_LOCK:
+        _prune_expired_graph_oauth_tasks(now)
+        GRAPH_OAUTH_TASKS[task_id] = {
+            'account_id': account_id,
+            'mode': mode,
+            'created_at': now,
+        }
     return jsonify({
         'success': True,
         'task_id': task_id,
@@ -695,12 +819,16 @@ def api_graph_extract_token():
 @app.route('/api/oauth/graph-extract-token/<task_id>/stream', methods=['GET'])
 @login_required
 def api_graph_extract_token_stream(task_id: str):
-    task = GRAPH_OAUTH_TASKS.pop(task_id, None)
+    now = time.time()
+    with GRAPH_OAUTH_TASKS_LOCK:
+        _prune_expired_graph_oauth_tasks(now)
+        task = GRAPH_OAUTH_TASKS.pop(str(task_id or '').strip(), None)
     if not task:
         return Response(
             graph_oauth_sse({'type': 'error', 'success': False, 'message': '授权任务不存在或已过期'})
             + graph_oauth_sse({'type': 'complete', 'success': False}),
             mimetype='text/event-stream',
+            headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
         )
 
     def generate():
@@ -720,4 +848,8 @@ def api_graph_extract_token_stream(task_id: str):
             yield graph_oauth_sse(payload)
         worker.join(timeout=1)
 
-    return Response(stream_with_context(generate()), mimetype='text/event-stream')
+    return Response(
+        stream_with_context(generate()),
+        mimetype='text/event-stream',
+        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+    )
