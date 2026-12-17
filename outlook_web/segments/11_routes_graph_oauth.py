@@ -568,7 +568,7 @@ def upsert_graph_authorized_account(email: str, password: str, client_id: str,
 
     resolved_group_id = resolve_upload_group_id(group_id)
     normalized_proxy = str(proxy_url or '').strip()
-    cursor = db.execute(ACCOUNT_INSERT_SQL, build_account_insert_values(
+    account_id = insert_id(db, ACCOUNT_INSERT_SQL, build_account_insert_values(
         normalized_email,
         password,
         client_id,
@@ -587,16 +587,16 @@ def upsert_graph_authorized_account(email: str, password: str, client_id: str,
         '',
         '',
     ))
-    if not cursor.rowcount:
+    if account_id is None:
         concurrent_existing = db.execute(
             'SELECT id, account_type, client_id, refresh_token, authorization_type FROM accounts WHERE LOWER(email) = ? LIMIT 1',
             (normalized_email,),
         ).fetchone()
         if concurrent_existing:
             return _update_existing_row(concurrent_existing)
-        raise RuntimeError('插入正式账号失败（可能与已有别名或临时邮箱冲突）')
+        raise sqlite3.IntegrityError('邮箱账号已存在')
 
-    account_id = int(cursor.lastrowid)
+    account_id = int(account_id)
     apply_account_tag_ids(account_id, tag_ids, db)
     db.execute(
         '''

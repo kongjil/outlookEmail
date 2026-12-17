@@ -66,10 +66,11 @@ def get_temp_emails_from_api(email_addr: str) -> Optional[List[Dict]]:
     return None
 
 
-def get_temp_email_detail_from_api(message_id: str) -> Optional[Dict]:
+def get_temp_email_detail_from_api(message_id: str, email_addr: str = None) -> Optional[Dict]:
     """从 GPTMail API 获取邮件详情"""
-    result = gptmail_request('GET', f'/api/email/{message_id}')
-    
+    params = {'email': email_addr} if email_addr else None
+    result = gptmail_request('GET', f'/api/email/{message_id}', params=params)
+
     if result and result.get('success'):
         return result.get('data')
     return None
@@ -1240,7 +1241,8 @@ def create_cloudflare_channel(name: str, worker_domain: str, email_domains: Any,
         payload['is_default'] = 1 if payload['is_default'] or existing_default is None else 0
         if payload['is_default']:
             db.execute('UPDATE cloudflare_channels SET is_default = 0')
-        cursor = db.execute(
+        channel_id = insert_id(
+            db,
             '''
             INSERT INTO cloudflare_channels
             (name, worker_domain, email_domains, admin_password, enabled, is_default)
@@ -1256,7 +1258,7 @@ def create_cloudflare_channel(name: str, worker_domain: str, email_domains: Any,
             )
         )
         db.commit()
-        return cursor.lastrowid, None
+        return channel_id, None
     except sqlite3.IntegrityError:
         db.rollback()
         return None, 'Cloudflare 渠道名称已存在'
@@ -1608,42 +1610,55 @@ def save_temp_email_messages(email_addr: str, messages: List[Dict]) -> int:
     """保存临时邮件到数据库（避免刷新列表清空已缓存的正文，并隔离不同邮箱同 ID 覆盖）。"""
     normalized_addr = normalize_email_address(email_addr) or email_addr
     db = get_db()
+    insert_sql = '''
+        INSERT OR REPLACE INTO temp_email_messages
+        (message_id, email_address, from_address, subject, content, html_content, has_html, timestamp)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    '''
+    if is_postgres(db):
+        insert_sql = insert_sql.replace('INSERT OR REPLACE', 'INSERT', 1) + '''
+            ON CONFLICT(message_id) DO UPDATE SET email_address=excluded.email_address,
+                from_address=excluded.from_address, subject=excluded.subject, content=excluded.content,
+                html_content=excluded.html_content, has_html=excluded.has_html, timestamp=excluded.timestamp,
+                raw_content=excluded.raw_content, created_at=excluded.created_at
+        '''
     saved = 0
     for msg in messages:
         msg_id = str(msg.get('id') or '').strip()
         if not msg_id:
             continue
         try:
-            existing = db.execute(
-                'SELECT email_address FROM temp_email_messages WHERE message_id = ?',
-                (msg_id,),
-            ).fetchone()
-            effective_id = msg_id
-            if existing and normalize_email_address(existing['email_address']) != normalize_email_address(normalized_addr):
-                effective_id = f'{normalize_email_address(normalized_addr)}:{msg_id}'
-                msg['id'] = effective_id
-            db.execute('''
-                INSERT INTO temp_email_messages
-                (message_id, email_address, from_address, subject, content, html_content, has_html, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(message_id) DO UPDATE SET
-                    from_address = CASE WHEN excluded.from_address != '' THEN excluded.from_address ELSE temp_email_messages.from_address END,
-                    subject = CASE WHEN excluded.subject != '' THEN excluded.subject ELSE temp_email_messages.subject END,
-                    content = CASE WHEN excluded.content != '' THEN excluded.content ELSE temp_email_messages.content END,
-                    html_content = CASE WHEN excluded.html_content != '' THEN excluded.html_content ELSE temp_email_messages.html_content END,
-                    has_html = CASE WHEN excluded.has_html = 1 THEN 1 ELSE temp_email_messages.has_html END,
-                    timestamp = CASE WHEN excluded.timestamp > 0 THEN excluded.timestamp ELSE temp_email_messages.timestamp END
-                WHERE LOWER(temp_email_messages.email_address) = LOWER(excluded.email_address)
-            ''', (
-                effective_id,
-                normalized_addr,
-                msg.get('from_address', ''),
-                msg.get('subject', ''),
-                msg.get('content', ''),
-                msg.get('html_content', ''),
-                1 if msg.get('has_html') else 0,
-                msg.get('timestamp', 0)
-            ))
+            with recoverable_write(db):
+                existing = db.execute(
+                    'SELECT email_address FROM temp_email_messages WHERE message_id = ?',
+                    (msg_id,),
+                ).fetchone()
+                effective_id = msg_id
+                if existing and normalize_email_address(existing['email_address']) != normalize_email_address(normalized_addr):
+                    effective_id = f'{normalize_email_address(normalized_addr)}:{msg_id}'
+                    msg['id'] = effective_id
+                db.execute('''
+                    INSERT INTO temp_email_messages
+                    (message_id, email_address, from_address, subject, content, html_content, has_html, timestamp)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(message_id) DO UPDATE SET
+                        from_address = CASE WHEN excluded.from_address != '' THEN excluded.from_address ELSE temp_email_messages.from_address END,
+                        subject = CASE WHEN excluded.subject != '' THEN excluded.subject ELSE temp_email_messages.subject END,
+                        content = CASE WHEN excluded.content != '' THEN excluded.content ELSE temp_email_messages.content END,
+                        html_content = CASE WHEN excluded.html_content != '' THEN excluded.html_content ELSE temp_email_messages.html_content END,
+                        has_html = CASE WHEN excluded.has_html = 1 THEN 1 ELSE temp_email_messages.has_html END,
+                        timestamp = CASE WHEN excluded.timestamp > 0 THEN excluded.timestamp ELSE temp_email_messages.timestamp END
+                    WHERE LOWER(temp_email_messages.email_address) = LOWER(excluded.email_address)
+                ''', (
+                    effective_id,
+                    normalized_addr,
+                    msg.get('from_address', ''),
+                    msg.get('subject', ''),
+                    msg.get('content', ''),
+                    msg.get('html_content', ''),
+                    1 if msg.get('has_html') else 0,
+                    msg.get('timestamp', 0)
+                ))
             saved += 1
         except Exception:
             continue
@@ -1691,6 +1706,20 @@ def get_temp_email_message_by_id(message_id: str, email_addr: Optional[str] = No
         [normalized_addr, *candidate_ids],
     ).fetchone()
     return dict(row) if row else None
+
+
+def update_temp_email_html_content(message_id: str, html_content: str) -> None:
+    """更新临时邮件的 HTML 正文缓存（GPTMail 列表接口不含 html_content，需从详情接口补全）"""
+    db = get_db()
+    try:
+        db.execute('''
+            UPDATE temp_email_messages
+            SET has_html = ?, html_content = ?
+            WHERE message_id = ?
+        ''', (1 if html_content else 0, html_content or '', message_id))
+        db.commit()
+    except Exception:
+        pass
 
 
 def delete_temp_email_message(message_id: str) -> bool:
@@ -2952,13 +2981,19 @@ def api_get_temp_email_message_detail(email_addr, message_id):
             })
         return jsonify({'success': False, 'error': '邮件不存在'})
     else:
-        # GPTMail: 保持原有逻辑
+        # GPTMail: 列表接口 has_html=true 但 html_content 恒为空串，缓存不完整时回源详情 API 补全（并强制校验邮箱归属）
         msg = get_temp_email_message_by_id(message_id, email_addr=email_addr)
 
-        if not msg:
-            api_msg = get_temp_email_detail_from_api(message_id)
+        if not (msg and (not msg.get('has_html') or msg.get('html_content'))):
+            api_msg = get_temp_email_detail_from_api(message_id, email_addr)
             if api_msg:
-                save_temp_email_messages(email_addr, [api_msg])
+                if msg:
+                    update_temp_email_html_content(
+                        msg.get('message_id') or message_id,
+                        api_msg.get('html_content', ''),
+                    )
+                else:
+                    save_temp_email_messages(email_addr, [api_msg])
                 msg = get_temp_email_message_by_id(message_id, email_addr=email_addr)
 
         if msg:
@@ -2969,8 +3004,8 @@ def api_get_temp_email_message_detail(email_addr, message_id):
                     'from': msg.get('from_address', '未知'),
                     'to': email_addr,
                     'subject': msg.get('subject', '无主题'),
-                    'body': msg.get('html_content') if msg.get('has_html') else msg.get('content', ''),
-                    'body_type': 'html' if msg.get('has_html') else 'text',
+                    'body': msg.get('html_content') or msg.get('content', ''),
+                    'body_type': 'html' if msg.get('html_content') else 'text',
                     'date': msg.get('created_at', ''),
                     'timestamp': msg.get('timestamp', 0)
                 }

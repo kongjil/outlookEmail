@@ -29,6 +29,11 @@ import sys
 from pathlib import Path
 from typing import Optional, Tuple
 
+if __package__ in (None, ''):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from outlook_web.database import SETTING_UPSERT_SQL, connect_database, postgres_configured, table_info
+
 # 与 outlook_web/segments/01_bootstrap.py / 设置页改密保持一致
 MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_BYTES = 72
@@ -149,21 +154,11 @@ def prompt_new_password() -> str:
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (name,),
-    ).fetchone()
-    return row is not None
+    return bool(table_info(conn, name))
 
 
 def _upsert_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
-    conn.execute(
-        """
-        INSERT OR REPLACE INTO settings (key, value, updated_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
-        """,
-        (key, value),
-    )
+    conn.execute(SETTING_UPSERT_SQL, (key, value))
 
 
 def _get_setting(conn: sqlite3.Connection, key: str) -> Optional[str]:
@@ -208,7 +203,7 @@ def reset_login_password(db_path: Path, new_password: str) -> Tuple[str, str]:
     if error:
         raise ResetError(error)
 
-    if not db_path.is_file():
+    if not postgres_configured() and not db_path.is_file():
         raise ResetError(
             f"数据库文件不存在: {db_path}\n"
             "请确认 DATABASE_PATH 或默认 data/outlook_accounts.db 是否正确。"
@@ -218,15 +213,14 @@ def reset_login_password(db_path: Path, new_password: str) -> Tuple[str, str]:
     new_version = secrets.token_urlsafe(24)
 
     try:
-        conn = sqlite3.connect(str(db_path), timeout=30)
-        conn.execute("PRAGMA busy_timeout = 10000")
-    except sqlite3.Error as exc:
-        raise ResetError(f"无法打开数据库: {db_path} ({exc})") from exc
+        conn = connect_database(str(db_path), timeout=30, busy_timeout=10000, rows=False)
+    except (sqlite3.Error, RuntimeError, ValueError) as exc:
+        raise ResetError(f"无法打开数据库 ({exc})") from exc
 
     try:
         if not _table_exists(conn, "settings"):
             raise ResetError(
-                f"数据库缺少 settings 表，不是有效的 OutlookEmail 库: {db_path}"
+                "数据库缺少 settings 表，请确认使用 OutlookEmail 数据库。"
             )
         _upsert_setting(conn, LOGIN_PASSWORD_KEY, hashed)
         _upsert_setting(conn, LOGIN_SESSION_VERSION_KEY, new_version)
@@ -274,34 +268,33 @@ def main(argv: Optional[list] = None) -> int:
         return int(code) if isinstance(code, int) else 1
 
     db_path = resolve_database_path()
-    print(f"数据库: {db_path}")
+    database_label = 'PostgreSQL' if postgres_configured() else db_path
+    print(f"数据库: {database_label}")
     if getattr(args, "dry_run_check_db", False):
-        if not db_path.is_file():
+        if not postgres_configured() and not db_path.is_file():
             print(f"错误: 数据库文件不存在: {db_path}", file=sys.stderr)
             return 1
         try:
-            conn = sqlite3.connect(str(db_path), timeout=30)
-            conn.execute("PRAGMA busy_timeout = 10000")
+            conn = connect_database(str(db_path), timeout=30, busy_timeout=10000, rows=False)
             try:
                 if not _table_exists(conn, "settings"):
                     print(
-                        f"错误: 数据库缺少 settings 表，不是有效的 OutlookEmail 库: {db_path}",
+                        f"错误: 数据库缺少 settings 表，不是有效的 OutlookEmail 库: {database_label}",
                         file=sys.stderr,
                     )
                     return 1
             finally:
                 conn.close()
-        except sqlite3.Error as exc:
-            print(f"错误: 无法打开数据库: {db_path} ({exc})", file=sys.stderr)
+        except (sqlite3.Error, RuntimeError, ValueError) as exc:
+            print(f"错误: 无法打开数据库: {database_label} ({exc})", file=sys.stderr)
             return 1
         print("检查通过（dry-run）：未修改密码。")
         return 0
-
     print("说明: 重置不需要旧密码；成功后所有已登录会话将失效。")
     print("建议: 若服务正在运行，可先停止再重置（非强制）。")
     print("-" * 40)
 
-    if not db_path.is_file():
+    if not postgres_configured() and not db_path.is_file():
         print(
             f"错误: 数据库文件不存在: {db_path}",
             file=sys.stderr,

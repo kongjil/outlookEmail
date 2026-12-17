@@ -313,7 +313,7 @@
                                 <div class="settings-note">已保存邮件：<strong id="normalMailRetentionSavedCount">0</strong></div>
                                 <div class="settings-note">已缓存正文：<strong id="normalMailRetentionCachedBodyCount">0</strong></div>
                                 <div class="settings-note">估算占用空间：<strong id="normalMailRetentionEstimatedBytes">0 B</strong></div>
-                                <div class="settings-note">SQLite 数据库大小：<strong id="normalMailRetentionDbBytes">0 B</strong></div>
+                                <div class="settings-note">数据库大小：<strong id="normalMailRetentionDbBytes">0 B</strong></div>
                             </div>
                         </div>
 
@@ -939,8 +939,7 @@
                             <span class="release-notice-badge">最新</span>
                         </div>
                         <ul>
-                            <li>手动 OAuth 授权并保存新 Outlook 账号时可填写备注。</li>
-                            <li>分享链接可配置公网地址；留空时自动使用当前访问地址。</li>
+                            <li>新增可选 PostgreSQL 数据库支持：服务端设置 OUTLOOKEMAIL_DATABASE_URL 连接串即可启用，首次启动自动建表；默认仍使用 SQLite，现有部署无需任何改动。详见 README「可选 PostgreSQL 数据库」。</li>
                         </ul>
                     </div>
                 </div>

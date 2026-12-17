@@ -47,6 +47,9 @@ import requests
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from outlook_web.database import (
+    SETTING_UPSERT_SQL, connect_database, insert_id, is_postgres, postgres_configured, recoverable_write, table_info,
+)
 from outlook_web.runtime import default_database_path, resource_path, resolve_secret_key, runtime_root
 from outlook_web.mail_datetime import parse_mail_datetime
 import outlook_web.forwarding_store as forwarding_store
@@ -1345,11 +1348,9 @@ def get_db():
     """获取数据库连接"""
     db = getattr(g, '_database', None)
     if db is None:
-        db = g._database = sqlite3.connect(DATABASE, timeout=30)
-        db.execute('PRAGMA foreign_keys = ON')
-        db.execute('PRAGMA busy_timeout = 10000')
-        db.create_function('PY_CASEFOLD', 1, lambda s: str(s).casefold() if s is not None else '')
-        db.row_factory = sqlite3.Row
+        db = g._database = connect_database(DATABASE, timeout=30, busy_timeout=10000)
+        if not is_postgres(db):
+            db.create_function('PY_CASEFOLD', 1, lambda s: str(s).casefold() if s is not None else '')
     return db
 
 
@@ -1372,6 +1373,9 @@ def get_index_columns(cursor, index_name: str) -> List[str]:
 def ensure_index_columns(cursor, index_name: str, table_name: str,
                          expected_columns: List[str], create_sql: str) -> None:
     """仅当索引缺失或列顺序变化时重建索引，避免每次启动都 DROP/CREATE。"""
+    if is_postgres(cursor):
+        cursor.execute(create_sql.replace('CREATE INDEX ', 'CREATE INDEX IF NOT EXISTS ', 1))
+        return
     indexes = {
         row[1]
         for row in cursor.execute(f'PRAGMA index_list({table_name})').fetchall()
@@ -1440,9 +1444,17 @@ def normalize_group_sort_orders_on_startup(cursor) -> None:
 
 def init_db():
     """初始化数据库"""
-    conn = sqlite3.connect(DATABASE, timeout=30)
-    conn.execute('PRAGMA foreign_keys = ON')
-    conn.execute('PRAGMA busy_timeout = 10000')
+    conn = connect_database(DATABASE, timeout=30, busy_timeout=10000, rows=False)
+    try:
+        if is_postgres(conn):
+            conn.execute('BEGIN IMMEDIATE')
+        init_db_schema(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db_schema(conn):
     cursor = conn.cursor()
     
     # 创建设置表
@@ -1533,8 +1545,7 @@ def init_db():
         )
     ''')
 
-    cursor.execute("PRAGMA table_info(cloudflare_channels)")
-    cloudflare_channel_columns = cursor.fetchall()
+    cloudflare_channel_columns = table_info(cursor, 'cloudflare_channels')
     cloudflare_email_domain_column = next(
         (column for column in cloudflare_channel_columns if column[1] == 'email_domains'),
         None,
@@ -1574,10 +1585,14 @@ def init_db():
             conn.execute('PRAGMA legacy_alter_table = OFF')
             conn.execute('PRAGMA foreign_keys = ON')
 
-    # 自愈修复：若旧数据库此前因表重建导致 cloudflare_forward_scan_state 外键指向 cloudflare_channels_old，则原地修复
-    scan_state_ddl_row = cursor.execute(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloudflare_forward_scan_state'"
-    ).fetchone()
+    # 自愈修复：若旧 SQLite 数据库此前因表重建导致 cloudflare_forward_scan_state 外键指向 cloudflare_channels_old，则原地修复
+    scan_state_ddl_row = (
+        None
+        if is_postgres(conn)
+        else cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cloudflare_forward_scan_state'"
+        ).fetchone()
+    )
     if scan_state_ddl_row and 'cloudflare_channels_old' in str(scan_state_ddl_row[0] or ''):
         conn.commit()
         conn.execute('PRAGMA foreign_keys = OFF')
@@ -1692,8 +1707,7 @@ def init_db():
         )
     ''')
 
-    cursor.execute('PRAGMA table_info(account_refresh_logs)')
-    refresh_log_columns = [column[1] for column in cursor.fetchall()]
+    refresh_log_columns = [column[1] for column in table_info(cursor, 'account_refresh_logs')]
     if 'token_rotated' not in refresh_log_columns:
         cursor.execute('ALTER TABLE account_refresh_logs ADD COLUMN token_rotated INTEGER')
 
@@ -1797,8 +1811,7 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_email_share_links_status
         ON email_share_links(revoked_at, expires_at, never_expires)
     ''')
-    cursor.execute("PRAGMA table_info(email_share_links)")
-    email_share_columns = [col[1] for col in cursor.fetchall()]
+    email_share_columns = [col[1] for col in table_info(cursor, 'email_share_links')]
     if 'max_email_count' not in email_share_columns:
         cursor.execute('ALTER TABLE email_share_links ADD COLUMN max_email_count INTEGER')
     if 'access_code_hash' not in email_share_columns:
@@ -1984,8 +1997,7 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_outlook_upload_email
         ON outlook_upload_accounts(email)
     ''')
-    cursor.execute("PRAGMA table_info(outlook_upload_accounts)")
-    upload_columns = [col[1] for col in cursor.fetchall()]
+    upload_columns = [col[1] for col in table_info(cursor, 'outlook_upload_accounts')]
     if 'group_id' not in upload_columns:
         cursor.execute('ALTER TABLE outlook_upload_accounts ADD COLUMN group_id INTEGER DEFAULT 1')
     if 'proxy_url' not in upload_columns:
@@ -1994,8 +2006,7 @@ def init_db():
         cursor.execute("ALTER TABLE outlook_upload_accounts ADD COLUMN tag_ids TEXT DEFAULT ''")
 
     # 检查并添加缺失的列（数据库迁移）
-    cursor.execute("PRAGMA table_info(accounts)")
-    columns = [col[1] for col in cursor.fetchall()]
+    columns = [col[1] for col in table_info(cursor, 'accounts')]
 
     if 'group_id' not in columns:
         cursor.execute('ALTER TABLE accounts ADD COLUMN group_id INTEGER DEFAULT 1')
@@ -2063,8 +2074,7 @@ def init_db():
         cursor.execute('ALTER TABLE accounts ADD COLUMN fallback_proxy_url_2 TEXT')
     
     # 检查 groups 表是否有 is_system 列
-    cursor.execute("PRAGMA table_info(groups)")
-    group_columns = [col[1] for col in cursor.fetchall()]
+    group_columns = [col[1] for col in table_info(cursor, 'groups')]
     if 'sort_order' not in group_columns:
         cursor.execute('ALTER TABLE groups ADD COLUMN sort_order INTEGER DEFAULT 0')
     if 'is_system' not in group_columns:
@@ -2087,8 +2097,7 @@ def init_db():
     ''')
 
     # 检查 temp_emails 表是否有 DuckMail 相关列
-    cursor.execute("PRAGMA table_info(temp_emails)")
-    temp_columns = [col[1] for col in cursor.fetchall()]
+    temp_columns = [col[1] for col in table_info(cursor, 'temp_emails')]
     if 'provider' not in temp_columns:
         cursor.execute("ALTER TABLE temp_emails ADD COLUMN provider TEXT DEFAULT 'gptmail'")
     if 'duckmail_token' not in temp_columns:
@@ -2104,8 +2113,7 @@ def init_db():
     if 'cloudflare_channel_id' not in temp_columns:
         cursor.execute('ALTER TABLE temp_emails ADD COLUMN cloudflare_channel_id INTEGER')
 
-    cursor.execute("PRAGMA table_info(retained_normal_mail_messages)")
-    retained_normal_mail_columns = {row[1] for row in cursor.fetchall()}
+    retained_normal_mail_columns = {row[1] for row in table_info(cursor, 'retained_normal_mail_messages')}
     if 'received_at_sort' not in retained_normal_mail_columns:
         cursor.execute('ALTER TABLE retained_normal_mail_messages ADD COLUMN received_at_sort REAL DEFAULT 0')
 
@@ -2120,8 +2128,7 @@ def init_db():
         ''')
         cursor.execute("INSERT INTO settings (key, value) VALUES ('imap_uid_identity_cache_migrated', '1')")
 
-    cursor.execute("PRAGMA table_info(project_accounts)")
-    project_account_columns = [col[1] for col in cursor.fetchall()]
+    project_account_columns = [col[1] for col in table_info(cursor, 'project_accounts')]
     if project_account_columns:
         if 'account_id' not in project_account_columns:
             cursor.execute('ALTER TABLE project_accounts ADD COLUMN account_id INTEGER')
@@ -2162,14 +2169,12 @@ def init_db():
         if 'updated_at' not in project_account_columns:
             cursor.execute('ALTER TABLE project_accounts ADD COLUMN updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP')
 
-    cursor.execute("PRAGMA table_info(projects)")
-    project_columns = [col[1] for col in cursor.fetchall()]
+    project_columns = [col[1] for col in table_info(cursor, 'projects')]
     if project_columns:
         if 'use_alias_email' not in project_columns:
             cursor.execute('ALTER TABLE projects ADD COLUMN use_alias_email INTEGER NOT NULL DEFAULT 0')
 
-    cursor.execute("PRAGMA table_info(project_account_events)")
-    project_event_columns = [col[1] for col in cursor.fetchall()]
+    project_event_columns = [col[1] for col in table_info(cursor, 'project_account_events')]
     if project_event_columns:
         if 'account_id' not in project_event_columns:
             cursor.execute('ALTER TABLE project_account_events ADD COLUMN account_id INTEGER')
@@ -2327,7 +2332,7 @@ def init_db():
             UPDATE temp_emails
             SET cloudflare_channel_id = ?
             WHERE provider = 'cloudflare'
-              AND (cloudflare_channel_id IS NULL OR cloudflare_channel_id = '')
+              AND (cloudflare_channel_id IS NULL OR CAST(cloudflare_channel_id AS TEXT) = '')
             ''',
             (default_cloudflare_channel[0],)
         )
@@ -2762,15 +2767,7 @@ def init_db():
     from outlook_web.icloud_store import init_icloud_schema
     init_icloud_schema(conn)
 
-    try:
-        forwarding_store.init_schema(conn, encrypt_data, decrypt_data)
-    except Exception:
-        conn.rollback()
-        conn.close()
-        raise
-
-    conn.commit()
-    conn.close()
+    forwarding_store.init_schema(conn, encrypt_data, decrypt_data)
 
 
 
@@ -2846,7 +2843,7 @@ def init_app():
     """初始化应用（确保目录和数据库存在）"""
     # 确保数据目录存在
     data_dir = os.path.dirname(DATABASE)
-    if data_dir:
+    if data_dir and not postgres_configured():
         os.makedirs(data_dir, exist_ok=True)
     
     # 初始化数据库
@@ -2854,7 +2851,10 @@ def init_app():
     
     print("=" * 60)
     print("Outlook 邮件 Web 应用已初始化")
-    print(f"数据库文件: {DATABASE}")
+    if postgres_configured():
+        print("数据库: PostgreSQL")
+    else:
+        print(f"数据库文件: {DATABASE}")
     print(f"运行目录: {runtime_root()}")
     print(f"GPTMail API: {GPTMAIL_BASE_URL}")
     print(f"DuckMail API: {DUCKMAIL_BASE_URL}")
@@ -2880,10 +2880,7 @@ def set_setting(key: str, value: str) -> bool:
     """设置值"""
     db = get_db()
     try:
-        db.execute('''
-            INSERT OR REPLACE INTO settings (key, value, updated_at)
-            VALUES (?, ?, CURRENT_TIMESTAMP)
-        ''', (key, value))
+        db.execute(SETTING_UPSERT_SQL, (key, value))
         db.commit()
         if key == 'normal_mail_local_retention_enabled':
             cache_updater = globals().get('set_normal_mail_local_retention_enabled_cache')
@@ -2891,6 +2888,7 @@ def set_setting(key: str, value: str) -> bool:
                 cache_updater(value)
         return True
     except Exception:
+        db.rollback()
         return False
 
 

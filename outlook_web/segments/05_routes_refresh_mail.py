@@ -1529,12 +1529,8 @@ def _resolve_batch_refresh_workers(raw_workers: Any = None, db_conn=None, *, for
     return normalize_refresh_parallel_workers(None, db_conn=db_conn)
 
 
-def open_refresh_db_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DATABASE, timeout=30)
-    conn.execute('PRAGMA foreign_keys = ON')
-    conn.execute('PRAGMA busy_timeout = 10000')
-    conn.row_factory = sqlite3.Row
-    return conn
+def open_refresh_db_connection():
+    return connect_database(DATABASE, timeout=30, busy_timeout=10000)
 
 
 def _refresh_account_with_worker_db(account: sqlite3.Row, log_refresh_type: str) -> Dict[str, Any]:
@@ -1695,6 +1691,9 @@ def run_full_refresh(snapshot_trigger_type: str, log_refresh_type: str,
         else None
     )
     conn = db_conn or open_refresh_db_connection()
+    if db_conn is not None and not is_postgres(conn):
+        conn.execute('PRAGMA foreign_keys = ON')
+    conn.row_factory = sqlite3.Row
     accounts: List[sqlite3.Row] = []
     delay_seconds = 0
     effective_workers = REFRESH_PARALLEL_WORKERS_DEFAULT
@@ -4764,22 +4763,32 @@ def register_retained_mail_sql_functions(db) -> None:
 
 def build_retained_mail_filter_sql(subject_contains: str = '',
                                    from_contains: str = '',
-                                   keyword: str = '') -> tuple[str, List[Any]]:
+                                   keyword: str = '', *, postgres: bool = False) -> tuple[str, List[Any]]:
     clauses = []
     params: List[Any] = []
+    fold_fn = 'LOWER' if postgres else 'PY_CASEFOLD'
     if subject_contains:
-        clauses.append("PY_CASEFOLD(COALESCE(subject, '')) LIKE ? ESCAPE '\\'")
+        clauses.append(f"{fold_fn}(COALESCE(subject, '')) LIKE ? ESCAPE '\\'")
         params.append(retained_mail_like_param(subject_contains))
     if from_contains:
-        clauses.append("PY_CASEFOLD(COALESCE(sender, '')) LIKE ? ESCAPE '\\'")
+        clauses.append(f"{fold_fn}(COALESCE(sender, '')) LIKE ? ESCAPE '\\'")
         params.append(retained_mail_like_param(from_contains))
     if keyword:
         keyword_param = retained_mail_like_param(keyword)
+        stripped_body = "retained_mail_strip_html(COALESCE(body, ''))"
+        if postgres:
+            stripped_body = "COALESCE(body, '')"
+            for pattern, flags in (
+                ('<script.*?>.*?</script>', 'gis'), ('<style.*?>.*?</style>', 'gis'),
+                ('<[^>]+>', 'gs'), ('[[:space:]]+', 'g'),
+            ):
+                stripped_body = f"regexp_replace({stripped_body}, '{pattern}', ' ', '{flags}')"
+            stripped_body = f'btrim({stripped_body})'
         clauses.append(
-            """(
-                PY_CASEFOLD(COALESCE(subject, '')) LIKE ? ESCAPE '\\'
-                OR PY_CASEFOLD(COALESCE(body_preview, '')) LIKE ? ESCAPE '\\'
-                OR PY_CASEFOLD(retained_mail_strip_html(COALESCE(body, ''))) LIKE ? ESCAPE '\\'
+            f"""(
+                {fold_fn}(COALESCE(subject, '')) LIKE ? ESCAPE '\\'
+                OR {fold_fn}(COALESCE(body_preview, '')) LIKE ? ESCAPE '\\'
+                OR {fold_fn}({stripped_body}) LIKE ? ESCAPE '\\'
             )"""
         )
         params.extend([keyword_param, keyword_param, keyword_param])
@@ -4820,10 +4829,11 @@ def fetch_retained_normal_mail_list(account: Dict[str, Any], folder: str,
         id DESC
     '''
     db = get_db()
-    if subject_contains or from_contains or keyword:
+    postgres = is_postgres(db)
+    if (subject_contains or from_contains or keyword) and not postgres:
         register_retained_mail_sql_functions(db)
     filter_sql, filter_params = build_retained_mail_filter_sql(
-        subject_contains, from_contains, keyword
+        subject_contains, from_contains, keyword, postgres=postgres,
     )
     cte_sql = f'''
         WITH ranked_retained AS (
