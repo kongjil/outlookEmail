@@ -924,6 +924,7 @@ def view_email_share(token):
         share_status=status,
         account_email=account_email,
         dompurify_asset_hash=get_dompurify_asset_hash(),
+        email_share_asset_hash=get_email_share_asset_hash(),
     )
 
 

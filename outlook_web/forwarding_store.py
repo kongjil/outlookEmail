@@ -361,7 +361,7 @@ def sync_legacy(db, encrypt, decrypt, initial=False, update_associations=True):
         logged = db.execute('SELECT 1 FROM forward_logs WHERE channel=? LIMIT 1', (LOG_TYPES[kind],)).fetchone()
         if not row and (any(raw.get(f) for f in mapping if f not in ('port', 'use_ssl', 'use_tls')) or logged):
             name = '原有 ' + {'smtp': 'SMTP', 'telegram': 'Telegram', 'wecom': '企业微信', 'feishu': '飞书'}[kind]
-            if db.execute('SELECT 1 FROM notification_channels WHERE name=?', (name,)).fetchone():
+            if db.execute('SELECT 1 FROM notification_channels WHERE LOWER(name)=LOWER(?)', (name,)).fetchone():
                 name += '（兼容）'
             row_id = insert_id(
                 db, 'INSERT INTO notification_channels(name,type,config_json,enabled,legacy_key,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',

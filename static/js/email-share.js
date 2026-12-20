@@ -496,10 +496,10 @@
             const blockRemote = isRemoteImageBlockingEnabled() && !remoteImagesAllowed;
             let safeHtml = escapeHtml(body);
             let blocked = 0;
-            if (window.DOMPurify && blockRemote) {
+            if (window.DOMPurify && blockRemote && window.RemoteContentPolicy) {
                 ({ html: safeHtml, blocked } = window.RemoteContentPolicy.blockRemoteContent(body, {}));
                 safeHtml = window.RemoteContentPolicy.BLOCKING_CSP_META + safeHtml;
-            } else if (window.DOMPurify) {
+            } else if (window.DOMPurify && !blockRemote) {
                 safeHtml = window.DOMPurify.sanitize(body);
             }
             const notice = blocked > 0

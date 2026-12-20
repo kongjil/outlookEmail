@@ -200,7 +200,8 @@ class AuditFixesRegressionTests(unittest.TestCase):
 
     def test_temp_email_error_text_is_escaped(self):
         js = (ROOT_DIR / 'static' / 'js' / 'index' / '03-temp-emails.js').read_text(encoding='utf-8')
-        self.assertIn("escapeHtml(data.error && data.error.message ? data.error.message : '加载失败')", js)
+        self.assertIn("const errorText = escapeHtml(rawError);", js)
+        self.assertIn("typeof data.error === 'string'", js)
 
     def test_settings_js_does_not_throw_reference_error_without_refresh_modal_state(self):
         settings_js = (ROOT_DIR / 'static' / 'js' / 'index' / '07-settings.js').read_text(encoding='utf-8')

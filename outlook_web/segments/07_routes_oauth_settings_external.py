@@ -1361,10 +1361,7 @@ def api_update_settings():
     try:
         db.execute('BEGIN IMMEDIATE')
         for key, value in staged_settings:
-            db.execute(
-                'INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)',
-                (key, value),
-            )
+            db.execute(SETTING_UPSERT_SQL, (key, value))
         db.commit()
     except Exception as exc:
         db.rollback()

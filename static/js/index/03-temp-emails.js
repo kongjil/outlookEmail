@@ -1,4 +1,4 @@
-        /* global accountsCache, allTags, closeMobilePanels, currentAccount, currentAccountListSource, currentAccountSummary, currentEmailDetail, currentEmailId, currentEmails, currentGroupId, currentMethod, currentSkip, escapeHtml, escapeJs, formatDate, groups, handleAccountSelectionCheckboxClick, handleApiError, hasActiveTagFilters, hasMoreEmails, isLoadingMore, loadGroups, loadTags, loadTempEmails, matchesSelectedTagFilters, refreshEmails, renderAccountTagSummary, renderEmailDetail, renderEmailList, renderEmptyStateMarkup, scheduleEmailListLoadCheck, setEmailListLoadingState, showEmailList, showMobileEmailDetail, showToast, updateBatchActionBar, updateGraphSendMailAvailability, updateMobileContext, updateCurrentGroupHeader */
+        /* global accountsCache, allTags, closeMobilePanels, currentAccount, currentAccountListSource, currentAccountSummary, currentEmailDetail, currentEmailId, currentEmails, currentGroupId, currentMethod, currentSkip, escapeHtml, escapeJs, formatDate, groups, handleAccountSelectionCheckboxClick, handleApiError, hasActiveTagFilters, hasMoreEmails, isLoadingMore, loadGroups, loadTags, loadTempEmails, matchesSelectedTagFilters, refreshEmails, renderAccountTagSummary, renderEmailDetail, renderEmailList, renderEmptyStateMarkup, resetRemoteImagesAllowance, resetTrustModeState, scheduleEmailListLoadCheck, setEmailListLoadingState, showEmailList, showMobileEmailDetail, showToast, syncRemoteImageToggle, updateBatchActionBar, updateGraphSendMailAvailability, updateMobileContext, updateCurrentGroupHeader */
 
         // ==================== 临时邮箱相关 ====================
 
@@ -990,6 +990,8 @@
 
         function getCloudflareGlobalMessageDetail(messageId, index) {
             currentEmailId = messageId;
+            currentEmailDetail = null;
+            resetTrustModeState();
             syncRemoteImageToggle();
             resetRemoteImagesAllowance();
             document.querySelectorAll('.email-item').forEach((item, i) => {
@@ -997,6 +999,8 @@
             });
 
             document.getElementById('emailDetailToolbar').style.display = 'flex';
+            const rawBtn = document.querySelector('#emailDetailToolbar .raw-email-btn');
+            if (rawBtn) rawBtn.style.display = 'none';
             const deleteBtn = document.querySelector('#emailDetailToolbar .batch-btn.danger');
             if (deleteBtn) deleteBtn.style.display = 'none';
             showMobileEmailDetail();
@@ -1006,7 +1010,6 @@
                 document.getElementById('emailDetail').innerHTML = renderEmptyStateMarkup('⚠️', '邮件不存在');
                 return;
             }
-            currentEmailDetail = email;
             renderEmailDetail(email);
         }
 
@@ -1161,14 +1164,19 @@
                 return;
             }
 
+            const requestAccount = currentAccount;
             currentEmailId = messageId;
+            currentEmailDetail = null;
             document.querySelectorAll('.email-item').forEach((item, i) => {
                 item.classList.toggle('active', i === index);
             });
 
             document.getElementById('emailDetailToolbar').style.display = 'flex';
+            resetTrustModeState();
             syncRemoteImageToggle();
             resetRemoteImagesAllowance();
+            const rawBtn = document.querySelector('#emailDetailToolbar .raw-email-btn');
+            if (rawBtn) rawBtn.style.display = 'none';
             const deleteBtn = document.querySelector('#emailDetailToolbar .batch-btn.danger');
             if (deleteBtn) deleteBtn.style.display = 'none';
             showMobileEmailDetail();
@@ -1177,14 +1185,20 @@
             container.innerHTML = '<div class="loading"><div class="loading-spinner"></div></div>';
 
             try {
-                const response = await fetch(`/api/temp-emails/${encodeURIComponent(currentAccount)}/messages/${encodeURIComponent(messageId)}`);
+                const response = await fetch(`/api/temp-emails/${encodeURIComponent(requestAccount)}/messages/${encodeURIComponent(messageId)}`);
                 const data = await response.json();
+                if (currentAccount !== requestAccount || currentEmailId !== messageId) {
+                    return;
+                }
 
                 if (data.success) {
                     renderEmailDetail(data.email);
                 } else {
                     handleApiError(data, '加载邮件详情失败');
-                    const errorText = escapeHtml(data.error && data.error.message ? data.error.message : '加载失败');
+                    const rawError = typeof data.error === 'string'
+                        ? data.error
+                        : (data.error && data.error.message ? data.error.message : '加载失败');
+                    const errorText = escapeHtml(rawError);
                     container.innerHTML = `
                         <div class="empty-state">
                             <div class="empty-state-icon">⚠️</div>
@@ -1193,6 +1207,9 @@
                     `;
                 }
             } catch (error) {
+                if (currentAccount !== requestAccount || currentEmailId !== messageId) {
+                    return;
+                }
                 container.innerHTML = `
                     <div class="empty-state">
                         <div class="empty-state-icon">⚠️</div>

@@ -15,7 +15,7 @@
     <script src="{{ url_for('static', filename='vendor/dompurify/purify.min.js', v=dompurify_asset_hash) }}"></script>
     <!-- Lucide Icons -->
     <script src="https://cdn.jsdelivr.net/npm/lucide/dist/umd/lucide.min.js"></script>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/email-share.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/email-share.css', v=email_share_asset_hash) }}">
 </head>
 
 <body data-share-token="{{ share_token }}" data-share-status="{{ share_status }}">
@@ -175,8 +175,8 @@
         </div>
     </div>
 
-    <script src="{{ url_for('static', filename='js/remote-content-policy.js') }}"></script>
-    <script src="{{ url_for('static', filename='js/email-share.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/remote-content-policy.js', v=email_share_asset_hash) }}"></script>
+    <script src="{{ url_for('static', filename='js/email-share.js', v=email_share_asset_hash) }}"></script>
 </body>
 
 </html>

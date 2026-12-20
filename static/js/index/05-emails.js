@@ -1636,10 +1636,7 @@
             });
 
             // 重置信任模式
-            const trustCheckbox = document.getElementById('trustEmailCheckbox');
-            trustCheckbox.checked = false;
-            isTrustedMode = false;
-            updateTrustToggleState(trustCheckbox);
+            resetTrustModeState();
             syncRemoteImageToggle();
             resetRemoteImagesAllowance();
 
@@ -1648,6 +1645,8 @@
             if (toolbarEl) {
                 toolbarEl.style.display = 'none';
             }
+            const rawBtn = document.querySelector('#emailDetailToolbar .raw-email-btn');
+            if (rawBtn) rawBtn.style.display = '';
             const deleteBtn = document.querySelector('#emailDetailToolbar .batch-btn.danger');
             if (deleteBtn) deleteBtn.style.display = '';
             showMobileEmailDetail();
@@ -1820,8 +1819,9 @@
                 const iframe = document.getElementById('emailBodyFrame');
                 if (iframe) {
                     let sanitizedBody;
-                    // 信任模式保留完整排版/样式/外链图片，但仍强制剥离脚本与危险嵌入标签，防止同源沙箱内脚本执行
+                    // 信任模式保留完整排版/样式（含 <head><style>）/外链图片，但仍强制剥离脚本与危险嵌入标签，防止同源沙箱内脚本执行
                     const purifyConfig = isTrustedMode ? {
+                        FORCE_BODY: true,
                         FORBID_TAGS: ['script', 'object', 'embed', 'applet', 'base', 'iframe'],
                         FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur']
                     } : {
@@ -2095,23 +2095,28 @@
             checkbox?.closest('.email-trust-toggle')?.classList.toggle('is-active', !!checkbox?.checked);
         }
 
+        function resetTrustModeState() {
+            const trustCheckbox = document.getElementById('trustEmailCheckbox');
+            if (trustCheckbox) {
+                trustCheckbox.checked = false;
+            }
+            isTrustedMode = false;
+            updateTrustToggleState(trustCheckbox);
+        }
+
         async function toggleTrustMode(checkbox) {
             updateTrustToggleState(checkbox);
             if (checkbox.checked) {
-                if (await showConfirmModal('⚠️ 警告：启用信任模式将直接显示邮件原始内容，不进行任何安全过滤。\n\n这可能包含恶意脚本或不安全的内容。您确定要继续吗？', { title: '启用信任模式', confirmText: '确认启用' })) {
+                if (await showConfirmModal('⚠️ 警告：启用信任模式将保留邮件完整排版与样式（仅拦截脚本与危险嵌入元素）。\n\n这可能包含不安全的内容。您确定要继续吗？', { title: '启用信任模式', confirmText: '确认启用' })) {
                     isTrustedMode = true;
-                    if (currentEmailDetail) {
-                        renderEmailDetail(currentEmailDetail);
-                    }
+                    rerenderRemoteImagesEmail();
                 } else {
                     checkbox.checked = false;
                     updateTrustToggleState(checkbox);
                 }
             } else {
                 isTrustedMode = false;
-                if (currentEmailDetail) {
-                    renderEmailDetail(currentEmailDetail);
-                }
+                rerenderRemoteImagesEmail();
             }
         }
 

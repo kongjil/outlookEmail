@@ -1552,39 +1552,42 @@ def init_db_schema(conn):
         None,
     )
     if cloudflare_email_domain_column and int(cloudflare_email_domain_column[3]) == 1:
-        conn.commit()
-        conn.execute('PRAGMA foreign_keys = OFF')
-        conn.execute('PRAGMA legacy_alter_table = ON')
-        try:
-            cursor.execute('BEGIN')
-            cursor.execute('ALTER TABLE cloudflare_channels RENAME TO cloudflare_channels_old')
-            cursor.execute('''
-                CREATE TABLE cloudflare_channels (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT UNIQUE NOT NULL,
-                    worker_domain TEXT NOT NULL,
-                    email_domains TEXT DEFAULT '',
-                    admin_password TEXT NOT NULL,
-                    enabled INTEGER DEFAULT 1,
-                    is_default INTEGER DEFAULT 0,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            ''')
-            cursor.execute('''
-                INSERT INTO cloudflare_channels
-                (id, name, worker_domain, email_domains, admin_password, enabled, is_default, created_at, updated_at)
-                SELECT id, name, worker_domain, COALESCE(email_domains, ''), admin_password, enabled, is_default, created_at, updated_at
-                FROM cloudflare_channels_old
-            ''')
-            cursor.execute('DROP TABLE cloudflare_channels_old')
+        if is_postgres(conn):
+            cursor.execute('ALTER TABLE cloudflare_channels ALTER COLUMN email_domains DROP NOT NULL')
+        else:
             conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.execute('PRAGMA legacy_alter_table = OFF')
-            conn.execute('PRAGMA foreign_keys = ON')
+            conn.execute('PRAGMA foreign_keys = OFF')
+            conn.execute('PRAGMA legacy_alter_table = ON')
+            try:
+                cursor.execute('BEGIN')
+                cursor.execute('ALTER TABLE cloudflare_channels RENAME TO cloudflare_channels_old')
+                cursor.execute('''
+                    CREATE TABLE cloudflare_channels (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT UNIQUE NOT NULL,
+                        worker_domain TEXT NOT NULL,
+                        email_domains TEXT DEFAULT '',
+                        admin_password TEXT NOT NULL,
+                        enabled INTEGER DEFAULT 1,
+                        is_default INTEGER DEFAULT 0,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                ''')
+                cursor.execute('''
+                    INSERT INTO cloudflare_channels
+                    (id, name, worker_domain, email_domains, admin_password, enabled, is_default, created_at, updated_at)
+                    SELECT id, name, worker_domain, COALESCE(email_domains, ''), admin_password, enabled, is_default, created_at, updated_at
+                    FROM cloudflare_channels_old
+                ''')
+                cursor.execute('DROP TABLE cloudflare_channels_old')
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.execute('PRAGMA legacy_alter_table = OFF')
+                conn.execute('PRAGMA foreign_keys = ON')
 
     # 自愈修复：若旧 SQLite 数据库此前因表重建导致 cloudflare_forward_scan_state 外键指向 cloudflare_channels_old，则原地修复
     scan_state_ddl_row = (
@@ -2206,6 +2209,12 @@ def init_db_schema(conn):
             INSERT OR IGNORE INTO groups (id, name, description, color)
             VALUES (1, '默认分组', '未分组的邮箱', '#666666')
         ''')
+
+    # PostgreSQL 显式写入 id=1 后不会自动推进 identity 序列，需先对齐序列，避免后续插入「临时邮箱」主键冲突被静默跳过
+    if is_postgres(conn):
+        cursor.execute(
+            "SELECT setval(pg_get_serial_sequence('groups', 'id'), COALESCE((SELECT MAX(id) FROM groups), 1), true)"
+        )
     
     # 创建临时邮箱分组（系统分组）
     cursor.execute('''
@@ -3057,6 +3066,17 @@ def get_frontend_asset_hash() -> str:
 
 def get_dompurify_asset_hash() -> str:
     return compute_static_assets_hash((DOMPURIFY_JS_FILE,))
+
+
+EMAIL_SHARE_ASSET_FILES = (
+    'css/email-share.css',
+    'js/remote-content-policy.js',
+    'js/email-share.js',
+)
+
+
+def get_email_share_asset_hash() -> str:
+    return compute_static_assets_hash(EMAIL_SHARE_ASSET_FILES)
 
 
 def get_builtin_editorial_skin_css_path() -> Path:

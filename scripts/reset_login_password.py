@@ -32,7 +32,13 @@ from typing import Optional, Tuple
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from outlook_web.database import SETTING_UPSERT_SQL, connect_database, postgres_configured, table_info
+from outlook_web.database import (
+    SETTING_UPSERT_SQL,
+    connect_database,
+    postgres_configured,
+    recoverable_write,
+    table_info,
+)
 
 # 与 outlook_web/segments/01_bootstrap.py / 设置页改密保持一致
 MIN_PASSWORD_LENGTH = 8
@@ -176,20 +182,21 @@ def write_audit_log(conn: sqlite3.Connection, details: str) -> None:
     if not _table_exists(conn, "audit_logs"):
         return
     try:
-        conn.execute(
-            """
-            INSERT INTO audit_logs (action, resource_type, resource_id, user_ip, details)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                "reset_login_password",
-                "settings",
-                LOGIN_PASSWORD_KEY,
-                "cli",
-                details,
-            ),
-        )
-    except sqlite3.Error:
+        with recoverable_write(conn):
+            conn.execute(
+                """
+                INSERT INTO audit_logs (action, resource_type, resource_id, user_ip, details)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    "reset_login_password",
+                    "settings",
+                    LOGIN_PASSWORD_KEY,
+                    "cli",
+                    details,
+                ),
+            )
+    except Exception:
         pass
 
 
@@ -232,7 +239,7 @@ def reset_login_password(db_path: Path, new_password: str) -> Tuple[str, str]:
     except ResetError:
         conn.rollback()
         raise
-    except sqlite3.Error as exc:
+    except Exception as exc:
         conn.rollback()
         raise ResetError(f"写入数据库失败: {exc}") from exc
     finally:

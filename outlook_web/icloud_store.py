@@ -41,6 +41,7 @@ def init_icloud_schema(db):
         db.execute(statement)
     if is_postgres(db):
         db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_icloud_apple_id_region ON icloud_accounts(LOWER(apple_id), region)')
+        db.execute('CREATE INDEX IF NOT EXISTS idx_icloud_hme_address_ci ON icloud_hme_aliases(LOWER(address))')
     if 'pending_action' not in {row[1] for row in table_info(db, 'icloud_hme_aliases')}:
         db.execute("ALTER TABLE icloud_hme_aliases ADD COLUMN pending_action TEXT NOT NULL DEFAULT ''")
     retained_columns = {row[1] for row in table_info(db, 'retained_normal_mail_messages')}
@@ -50,12 +51,12 @@ def init_icloud_schema(db):
         db.execute('ALTER TABLE account_aliases ADD COLUMN icloud_alias_id INTEGER DEFAULT NULL')
     db.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_alias_icloud_source ON account_aliases(icloud_alias_id) WHERE icloud_alias_id IS NOT NULL')
     db.execute('''CREATE TRIGGER IF NOT EXISTS icloud_primary_insert BEFORE INSERT ON accounts
-        WHEN EXISTS (SELECT 1 FROM icloud_hme_aliases WHERE address=LOWER(TRIM(NEW.email)))
+        WHEN EXISTS (SELECT 1 FROM icloud_hme_aliases WHERE LOWER(address)=LOWER(TRIM(NEW.email)))
           AND NOT EXISTS (SELECT 1 FROM accounts WHERE LOWER(email)=LOWER(TRIM(NEW.email)))
         BEGIN SELECT RAISE(ABORT, 'iCloud 托管地址不能作为普通主邮箱导入'); END''')
     db.execute('''CREATE TRIGGER IF NOT EXISTS icloud_primary_update BEFORE UPDATE OF email ON accounts
         WHEN LOWER(NEW.email)!=LOWER(OLD.email)
-          AND EXISTS (SELECT 1 FROM icloud_hme_aliases WHERE address=LOWER(TRIM(NEW.email)))
+          AND EXISTS (SELECT 1 FROM icloud_hme_aliases WHERE LOWER(address)=LOWER(TRIM(NEW.email)))
         BEGIN SELECT RAISE(ABORT, 'iCloud 托管地址不能改为普通主邮箱'); END''')
     db.execute('''CREATE TRIGGER IF NOT EXISTS icloud_mailbox_status AFTER UPDATE OF status ON accounts
         WHEN OLD.status != NEW.status BEGIN
@@ -195,7 +196,7 @@ class ICloudStore:
             elif (self.db.execute('SELECT 1 FROM accounts WHERE LOWER(email)=?', (row['address'],)).fetchone()
                   or self.db.execute('SELECT 1 FROM temp_emails WHERE LOWER(email)=?', (row['address'],)).fetchone()
                   or self.db.execute('SELECT 1 FROM account_aliases WHERE LOWER(alias_email)=?', (row['address'],)).fetchone()
-                  or self.db.execute("SELECT 1 FROM icloud_hme_aliases WHERE address=? AND account_id IS NOT NULL AND account_id!=? AND state='active'", (row['address'], account_id)).fetchone()):
+                  or self.db.execute("SELECT 1 FROM icloud_hme_aliases WHERE LOWER(address)=LOWER(?) AND account_id IS NOT NULL AND account_id!=? AND state='active'", (row['address'], account_id)).fetchone()):
                 conflict = '地址被主邮箱、手工别名或其他主号占用'
             else:
                 self.db.execute('INSERT INTO account_aliases(account_id,alias_email,icloud_alias_id) VALUES (?,?,?)', (mailbox['id'], row['address'], row['id']))
@@ -215,7 +216,7 @@ class ICloudStore:
                     VALUES (?,?,?,?,?,?,?) ON CONFLICT(account_id,remote_id) DO UPDATE SET
                     address=excluded.address,label=excluded.label,note=excluded.note,forward_to=excluded.forward_to,state=excluded.state,pending_action='' ''',
                     (account_id, alias.remote_id, alias.address, alias.label, alias.note, alias.forward_to, 'active' if alias.active else 'inactive'))
-                self.db.execute("DELETE FROM icloud_hme_aliases WHERE account_id=? AND address=? AND remote_id LIKE 'pending:%'", (account_id, alias.address))
+                self.db.execute("DELETE FROM icloud_hme_aliases WHERE account_id=? AND LOWER(address)=LOWER(?) AND remote_id LIKE 'pending:%'", (account_id, alias.address))
             self.project(account_id)
 
     def stage(self, account_id, address, label, note):
@@ -293,7 +294,7 @@ class ICloudStore:
 
     def resolve(self, address):
         """None is ordinary; an unavailable managed address raises, never falls back."""
-        rows = self.db.execute('SELECT * FROM icloud_hme_aliases WHERE address=?', (address,)).fetchall()
+        rows = self.db.execute('SELECT * FROM icloud_hme_aliases WHERE LOWER(address)=LOWER(?)', (address,)).fetchall()
         if not rows:
             return None
         for row in rows:

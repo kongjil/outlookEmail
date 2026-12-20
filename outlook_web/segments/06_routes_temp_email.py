@@ -1610,18 +1610,6 @@ def save_temp_email_messages(email_addr: str, messages: List[Dict]) -> int:
     """保存临时邮件到数据库（避免刷新列表清空已缓存的正文，并隔离不同邮箱同 ID 覆盖）。"""
     normalized_addr = normalize_email_address(email_addr) or email_addr
     db = get_db()
-    insert_sql = '''
-        INSERT OR REPLACE INTO temp_email_messages
-        (message_id, email_address, from_address, subject, content, html_content, has_html, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    '''
-    if is_postgres(db):
-        insert_sql = insert_sql.replace('INSERT OR REPLACE', 'INSERT', 1) + '''
-            ON CONFLICT(message_id) DO UPDATE SET email_address=excluded.email_address,
-                from_address=excluded.from_address, subject=excluded.subject, content=excluded.content,
-                html_content=excluded.html_content, has_html=excluded.has_html, timestamp=excluded.timestamp,
-                raw_content=excluded.raw_content, created_at=excluded.created_at
-        '''
     saved = 0
     for msg in messages:
         msg_id = str(msg.get('id') or '').strip()
@@ -1719,7 +1707,7 @@ def update_temp_email_html_content(message_id: str, html_content: str) -> None:
         ''', (1 if html_content else 0, html_content or '', message_id))
         db.commit()
     except Exception:
-        pass
+        db.rollback()
 
 
 def delete_temp_email_message(message_id: str) -> bool:
@@ -1730,6 +1718,7 @@ def delete_temp_email_message(message_id: str) -> bool:
         db.commit()
         return True
     except Exception:
+        db.rollback()
         return False
 
 
@@ -2973,8 +2962,8 @@ def api_get_temp_email_message_detail(email_addr, message_id):
                     'from': msg.get('from_address', '未知'),
                     'to': email_addr,
                     'subject': msg.get('subject', '无主题'),
-                    'body': msg.get('html_content') if msg.get('has_html') else msg.get('content', ''),
-                    'body_type': 'html' if msg.get('has_html') else 'text',
+                    'body': msg.get('html_content') or msg.get('content', ''),
+                    'body_type': 'html' if msg.get('html_content') else 'text',
                     'date': msg.get('created_at', ''),
                     'timestamp': msg.get('timestamp', 0)
                 }
@@ -2985,7 +2974,14 @@ def api_get_temp_email_message_detail(email_addr, message_id):
         msg = get_temp_email_message_by_id(message_id, email_addr=email_addr)
 
         if not (msg and (not msg.get('has_html') or msg.get('html_content'))):
-            api_msg = get_temp_email_detail_from_api(message_id, email_addr)
+            normalized_addr = normalize_email_address(email_addr) or email_addr
+            namespace_prefix = f'{normalized_addr}:'
+            upstream_message_id = (
+                message_id[len(namespace_prefix):]
+                if isinstance(message_id, str) and message_id.startswith(namespace_prefix) and len(message_id) > len(namespace_prefix)
+                else message_id
+            )
+            api_msg = get_temp_email_detail_from_api(upstream_message_id, email_addr)
             if api_msg:
                 if msg:
                     update_temp_email_html_content(
