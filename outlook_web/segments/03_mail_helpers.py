@@ -4074,13 +4074,33 @@ def get_emails_imap_generic(email_addr: str, imap_password: str, imap_host: str,
             if recipient_address:
                 safe_address = recipient_address.replace('\\', '\\\\').replace('"', '\\"')
                 criteria = '(OR OR OR HEADER To "{0}" HEADER Cc "{0}" HEADER Delivered-To "{0}" HEADER X-Original-To "{0}")'.format(safe_address)
-                status, data = mail.uid('SEARCH', None, criteria)
-                if status != 'OK':
-                    return {'success': False, 'error': 'IMAP 收件人候选搜索失败', 'scan_incomplete': True}
-                message_ids = data[0].split() if data and data[0] else []
-                if require_stable_ids and message_ids:
-                    message_ids = list(reversed(message_ids))
-                search_mode = 'uid'
+                try:
+                    status, data = mail.uid('SEARCH', None, criteria)
+                except imaplib.IMAP4.error as exc:
+                    if isinstance(exc, imaplib.IMAP4.abort):
+                        raise
+                    status, data = 'NO', []
+                if status == 'OK':
+                    message_ids = data[0].split() if data and data[0] else []
+                    if require_stable_ids and message_ids:
+                        message_ids = list(reversed(message_ids))
+                    search_mode = 'uid'
+                elif require_stable_ids:
+                    message_ids, search_attempts = search_imap_message_uids_by_arrival(mail)
+                    if message_ids is None:
+                        return {'success': False, 'error': 'IMAP 收件人候选搜索失败', 'scan_incomplete': True}
+                    search_mode = 'uid'
+                else:
+                    # 部分 IMAP 服务器（如 Apple imap.mail.me.com）不支持在 SEARCH 中查询
+                    # Delivered-To / X-Original-To（返回 NO [UNAVAILABLE]），安全回退为枚举
+                    # 候选 UID 后由 scan_isolated_mail 严格按完整邮件头过滤隔离。
+                    message_ids, search_mode, search_attempts = search_imap_message_ids(mail)
+                    if message_ids is None:
+                        if selected_exists > 0 and is_imap_search_protocol_rejection(search_attempts):
+                            message_ids = build_sequence_message_ids(selected_exists)
+                            search_mode = 'sequence'
+                        else:
+                            return {'success': False, 'error': 'IMAP 收件人候选搜索失败', 'scan_incomplete': True}
             elif require_stable_ids:
                 message_ids, search_attempts = search_imap_message_uids_by_arrival(mail)
                 if message_ids is None:

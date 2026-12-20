@@ -5129,6 +5129,7 @@ def fetch_account_folder_emails(account: Dict[str, Any], folder: str, skip: int,
         return {
             'success': False,
             'error': result.get('error', '获取邮件失败'),
+            'error_code': result.get('error_code', ''),
             'details': {'imap_generic': result.get('error')}
         }
 

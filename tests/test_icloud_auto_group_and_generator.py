@@ -58,6 +58,68 @@ def test_resolve_imap_folder_empty_list_still_falls_back_to_candidates():
     assert len(mail.select_calls) >= 1
 
 
+def test_imap_recipient_search_falls_back_when_apple_rejects_delivered_to_search(monkeypatch):
+    raw_a = (
+        b'Subject: For Alpha\r\n'
+        b'From: sender@example.com\r\n'
+        b'To: alpha@icloud.com\r\n'
+        b'Date: Sun, 20 Dec 2026 10:00:00 +0000\r\n\r\n'
+    )
+    raw_b = (
+        b'Subject: For Receiver\r\n'
+        b'From: sender@example.com\r\n'
+        b'To: receiver@icloud.com\r\n'
+        b'Date: Sun, 20 Dec 2026 11:00:00 +0000\r\n\r\n'
+    )
+
+    class _AppleSearchFallbackMail:
+        def __init__(self):
+            self.logged_out = False
+
+        def login(self, *_a, **_k):
+            return 'OK', [b'ok']
+
+        def xatom(self, *_a, **_k):
+            return 'OK', [b'ID completed']
+
+        def select(self, name, readonly=True):
+            return 'OK', [b'2']
+
+        def uid(self, command, *args):
+            if command == 'SEARCH':
+                criteria = ' '.join(str(x) for x in args if x)
+                if 'Delivered-To' in criteria or 'X-Original-To' in criteria:
+                    return 'NO', [b'[UNAVAILABLE] Unexpected exception']
+                return 'OK', [b'1 2']
+            if command == 'FETCH':
+                return 'OK', [
+                    (b'1 (UID 1 FLAGS () INTERNALDATE "20-Dec-2026 10:00:00 +0000" BODY[HEADER] {120}', raw_a),
+                    b')',
+                    (b'2 (UID 2 FLAGS () INTERNALDATE "20-Dec-2026 11:00:00 +0000" BODY[HEADER] {120}', raw_b),
+                    b')',
+                ]
+            return 'OK', [b'']
+
+        def logout(self):
+            self.logged_out = True
+            return 'BYE', [b'bye']
+
+    mail = _AppleSearchFallbackMail()
+    monkeypatch.setattr(web, 'create_imap_connection', lambda *a, **k: mail)
+    res = web.get_emails_imap_generic(
+        email_addr='receiver@icloud.com',
+        imap_password='app-password',
+        imap_host='imap.mail.me.com',
+        folder='inbox',
+        provider='icloud',
+        recipient_address='alpha@icloud.com',
+    )
+    assert res['success'] is True
+    assert len(res['emails']) == 2
+    assert any('alpha@icloud.com' in str(item.get('to', '')).lower() for item in res['emails'])
+    assert mail.logged_out is True
+
+
 @pytest.fixture
 def icloud_client(tmp_path, monkeypatch):
     database = str(tmp_path / 'app.db')
