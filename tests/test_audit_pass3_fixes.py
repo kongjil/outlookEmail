@@ -439,8 +439,11 @@ class Pass3AuditFixesTests(unittest.TestCase):
         }
         with patch.object(
             app_mod,
-            "get_email_detail_imap",
-            return_value={"id": "42", "subject": "Hello", "from": "a@b.com", "body": "ok", "body_type": "text"},
+            "get_email_detail_imap_result",
+            return_value={
+                "success": True,
+                "email": {"id": "42", "subject": "Hello", "from": "a@b.com", "body": "ok", "body_type": "text"},
+            },
         ) as imap_mock:
             detail = app_mod.fetch_forward_detail(imap_account, "42", "inbox", id_mode="uid")
         self.assertIsNotNone(detail)

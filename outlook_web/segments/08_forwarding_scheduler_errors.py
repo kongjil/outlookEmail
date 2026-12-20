@@ -583,9 +583,21 @@ def fetch_forward_candidates(account: Dict[str, Any], top: int = 20, folder: str
             'emails': [],
             'error': stringify_forward_error(result.get('error') or result.get('details') or '获取邮件失败'),
         }
+    request_method = str(result.get('request_method') or '').strip().lower()
+    imap_server = str(result.get('imap_server') or '').strip()
+    emails = []
+    for item in result.get('emails', []) or []:
+        candidate = dict(item)
+        if request_method:
+            candidate['_request_method'] = request_method
+        if imap_server:
+            candidate['_imap_server'] = imap_server
+        emails.append(candidate)
     return {
         'success': True,
-        'emails': result.get('emails', []),
+        'emails': emails,
+        'request_method': request_method,
+        'imap_server': imap_server,
         'error': '',
     }
 
@@ -611,8 +623,9 @@ def build_forward_cursor_reset(account: Dict[str, Any], mode: str = 'window', lo
     return None, '当前未限制转发时间范围，已清空转发游标并准备重扫最近邮件', lookback_minutes
 
 
-def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str = 'inbox', *,
-                         id_mode: str = '') -> Optional[Dict[str, Any]]:
+def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str = 'inbox',
+                         request_method: str = '', id_mode: str = '',
+                         imap_server: str = '') -> Optional[Dict[str, Any]]:
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
     if account.get('account_type') == 'imap':
@@ -628,14 +641,15 @@ def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str =
         )
         return result.get('email') if result.get('success') else None
 
+    method = str(request_method or '').strip().lower()
     effective_id_mode = str(id_mode or forward_candidate_id_mode_context.get() or '').strip().lower()
     auth_type = get_account_authorization_type(account)
     msg_str = str(message_id or '').strip()
-    imap_kwargs = {'account_record': account} if account.get('id') is not None else {}
-    graph_kwargs = {'account': account} if account.get('id') is not None else {}
 
-    if effective_id_mode in {'uid', 'sequence'} or msg_str.startswith('imap:') or auth_type == 'imap':
-        return get_email_detail_imap(
+    if method == 'imap' or (not method and (effective_id_mode == 'uid' or msg_str.startswith('imap:') or auth_type == 'imap')):
+        # Outlook 账号经 IMAP 列表拿到的 UID 必须继续走 IMAP 读取详情，
+        # 不能交给 Graph（Graph 不认识 IMAP 编号）。
+        result = get_email_detail_imap_result(
             account.get('email', ''),
             account.get('client_id', ''),
             account.get('refresh_token', ''),
@@ -643,9 +657,12 @@ def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str =
             folder,
             proxy_url,
             fallback_proxy_urls,
-            'sequence' if effective_id_mode == 'sequence' else 'uid',
-            **imap_kwargs,
+            preferred_id_mode='uid',
+            strict_id_mode=True,
+            account_record=account,
+            server=imap_server,
         )
+        return result.get('email') if result.get('success') else None
 
     detail = get_email_detail_graph(
         account.get('client_id', ''),
@@ -653,11 +670,10 @@ def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str =
         msg_str,
         proxy_url,
         fallback_proxy_urls,
-        **graph_kwargs,
     )
     if not detail:
-        if effective_id_mode != 'graph' and not auth_type and msg_str.isdigit():
-            return get_email_detail_imap(
+        if method != 'graph' and effective_id_mode != 'graph' and not auth_type and msg_str.isdigit():
+            result = get_email_detail_imap_result(
                 account.get('email', ''),
                 account.get('client_id', ''),
                 account.get('refresh_token', ''),
@@ -665,9 +681,12 @@ def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str =
                 folder,
                 proxy_url,
                 fallback_proxy_urls,
-                'uid',
-                **imap_kwargs,
+                preferred_id_mode='uid',
+                strict_id_mode=True,
+                account_record=account,
+                server=imap_server,
             )
+            return result.get('email') if result.get('success') else None
         return None
     sender_info = (detail.get('from') or {}).get('emailAddress') or {}
     to_list = [
@@ -1053,7 +1072,14 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
                     str(item.get('id_mode') or item.get('idMode') or '').strip().lower()
                 )
                 try:
-                    detail = fetch_forward_detail(account, item.get('id'), item.get('folder', 'inbox'))
+                    detail = fetch_forward_detail(
+                        account,
+                        item.get('id'),
+                        item.get('folder', 'inbox'),
+                        request_method=item.get('_request_method', ''),
+                        id_mode=item.get('id_mode') or item.get('idMode', ''),
+                        imap_server=item.get('_imap_server', ''),
+                    )
                 finally:
                     forward_candidate_id_mode_context.reset(mode_token)
                 result['detail_fetch_ms'] += elapsed_ms(detail_started)

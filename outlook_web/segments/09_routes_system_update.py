@@ -154,7 +154,7 @@ def get_docker_update_config() -> Dict[str, Any]:
     container_name = _docker_update_container_name()
     reason = ''
     current_image = ''
-    negotiated_api_version = _docker_update_api_version()
+    api_version = _docker_update_api_version()
     if not enabled:
         reason = 'Docker update is disabled'
     elif not socket_supported:
@@ -166,19 +166,19 @@ def get_docker_update_config() -> Dict[str, Any]:
     else:
         inspect_config = {
             'socket_path': socket_path,
-            'api_version': negotiated_api_version,
+            'api_version': api_version,
             'timeout_seconds': _docker_update_status_timeout_seconds(),
         }
         try:
             container_info = _inspect_docker_container(inspect_config, container_name)
-            negotiated_api_version = str(inspect_config.get('api_version') or negotiated_api_version)
+            api_version = str(inspect_config.get('api_version') or api_version)
             container_name = _normalize_container_name(str(container_info.get('Name') or container_name))
             current_image = str((container_info.get('Config') or {}).get('Image') or '').strip()
             image_supported, image_reason = _docker_image_supports_online_update(current_image)
             if not image_supported:
                 reason = image_reason
         except Exception as exc:
-            negotiated_api_version = str(inspect_config.get('api_version') or negotiated_api_version)
+            api_version = str(inspect_config.get('api_version') or api_version)
             reason = str(exc)
 
     return {
@@ -189,7 +189,7 @@ def get_docker_update_config() -> Dict[str, Any]:
         'container': container_name,
         'current_image': current_image,
         'watchtower_image': _docker_update_watchtower_image(),
-        'api_version': negotiated_api_version,
+        'api_version': api_version,
         'timeout_seconds': _docker_update_timeout_seconds(),
     }
 
@@ -253,6 +253,49 @@ def _extract_minimum_supported_docker_api_version(body: str) -> Optional[str]:
     return f'v{match.group(1)}'
 
 
+def _extract_maximum_supported_docker_api_version(body: str) -> Optional[str]:
+    message = str(body or '').strip()
+    if not message:
+        return None
+
+    try:
+        payload = json.loads(message)
+    except json.JSONDecodeError:
+        payload = None
+
+    if isinstance(payload, dict):
+        message = str(payload.get('message') or message)
+
+    match = re.search(r'Maximum supported API version is\s+v?(\d+\.\d+)', message, flags=re.IGNORECASE)
+    if not match:
+        return None
+    return f'v{match.group(1)}'
+
+
+def _resolve_retry_docker_api_version(body: str, current_version_key: Optional[Tuple[int, int]]) -> Optional[str]:
+    if current_version_key is None:
+        return None
+
+    minimum_supported_version = _extract_minimum_supported_docker_api_version(body)
+    minimum_supported_version_key = _docker_api_version_key(minimum_supported_version)
+    if (
+        minimum_supported_version
+        and minimum_supported_version_key is not None
+        and minimum_supported_version_key > current_version_key
+    ):
+        return minimum_supported_version
+
+    maximum_supported_version = _extract_maximum_supported_docker_api_version(body)
+    maximum_supported_version_key = _docker_api_version_key(maximum_supported_version)
+    if (
+        maximum_supported_version
+        and maximum_supported_version_key is not None
+        and maximum_supported_version_key < current_version_key
+    ):
+        return maximum_supported_version
+    return None
+
+
 def _docker_api_request_once(
     method: str,
     path: str,
@@ -285,6 +328,43 @@ def _docker_api_request_once(
         connection.close()
 
 
+def _docker_api_request_with_version(
+    method: str,
+    path: str,
+    *,
+    socket_path: str,
+    api_version: str,
+    body: Optional[Dict[str, Any]] = None,
+    timeout: int,
+) -> Tuple[int, str, str]:
+    status, response_body = _docker_api_request_once(
+        method,
+        path,
+        socket_path=socket_path,
+        api_version=api_version,
+        body=body,
+        timeout=timeout,
+    )
+    effective_api_version = api_version
+    if status == 400:
+        retry_version = _resolve_retry_docker_api_version(
+            response_body,
+            _docker_api_version_key(api_version),
+        )
+        if retry_version:
+            status, response_body = _docker_api_request_once(
+                method,
+                path,
+                socket_path=socket_path,
+                api_version=retry_version,
+                body=body,
+                timeout=timeout,
+            )
+            effective_api_version = retry_version
+
+    return status, response_body, effective_api_version
+
+
 def _docker_api_request(
     method: str,
     path: str,
@@ -295,7 +375,7 @@ def _docker_api_request(
     timeout: int,
     config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, str]:
-    status, response_body = _docker_api_request_once(
+    status, response_body, effective_api_version = _docker_api_request_with_version(
         method,
         path,
         socket_path=socket_path,
@@ -303,30 +383,8 @@ def _docker_api_request(
         body=body,
         timeout=timeout,
     )
-    minimum_supported_version = None
-    current_version_key = _docker_api_version_key(api_version)
-    minimum_supported_version_key = None
-    if status == 400:
-        minimum_supported_version = _extract_minimum_supported_docker_api_version(response_body)
-        minimum_supported_version_key = _docker_api_version_key(minimum_supported_version)
-
-    if (
-        minimum_supported_version
-        and current_version_key is not None
-        and minimum_supported_version_key is not None
-        and minimum_supported_version_key > current_version_key
-    ):
-        if config is not None:
-            config['api_version'] = minimum_supported_version
-        return _docker_api_request_once(
-            method,
-            path,
-            socket_path=socket_path,
-            api_version=minimum_supported_version,
-            body=body,
-            timeout=timeout,
-        )
-
+    if config is not None and effective_api_version:
+        config['api_version'] = effective_api_version
     return status, response_body
 
 
@@ -351,13 +409,12 @@ def _inspect_docker_container(config: Dict[str, Any], container_ref: str) -> Dic
     if not normalized_ref:
         raise RuntimeError('Docker update container name is empty')
 
-    status, body = _docker_api_request(
+    status, body, effective_api_version = _docker_api_request_with_version(
         'GET',
         f'/containers/{quote(normalized_ref, safe="")}/json',
         socket_path=config['socket_path'],
         api_version=config['api_version'],
         timeout=config['timeout_seconds'],
-        config=config,
     )
     if status == 404:
         raise RuntimeError(f'Docker update target container not found: {normalized_ref}')
@@ -371,6 +428,7 @@ def _inspect_docker_container(config: Dict[str, Any], container_ref: str) -> Dic
 
     if not isinstance(payload, dict):
         raise RuntimeError(f'Invalid docker inspect response: {body}')
+    config['api_version'] = effective_api_version
     return payload
 
 
