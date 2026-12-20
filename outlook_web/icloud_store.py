@@ -1,10 +1,38 @@
 """Database ownership and encrypted state for native iCloud management."""
 
 import json
+import secrets
 import sqlite3
+import string
 import time
+from datetime import datetime, timedelta, timezone
 
 from outlook_web.database import insert_id, is_postgres, table_info
+
+AUTO_CREATE_DEFAULTS = {
+    'enabled': 0,
+    'batch_size': 5,
+    'alias_interval_seconds': 5,
+    'interval_minutes': 65,
+    'max_active_aliases': 100,
+    'label_template': '隐私-{seq}',
+    'note_template': '',
+    'next_seq': 1,
+    'next_run_at': None,
+    'last_run_at': None,
+    'last_success_at': None,
+    'last_batch_requested': 0,
+    'last_batch_created': 0,
+    'last_status': 'idle',
+    'last_error': '',
+    'disabled_reason': '',
+}
+AUTO_CREATE_RUNTIME_FIELDS = {
+    'enabled', 'next_seq', 'next_run_at', 'last_run_at', 'last_success_at',
+    'last_batch_requested', 'last_batch_created', 'last_status', 'last_error', 'disabled_reason',
+}
+_AUTO_CREATE_RAND_ALPHABET = string.ascii_lowercase + string.digits
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 
 class ManagedAddressUnavailable(ValueError):
@@ -36,6 +64,25 @@ def init_icloud_schema(db):
             pending_action TEXT NOT NULL DEFAULT '',
             UNIQUE(account_id,remote_id), FOREIGN KEY(account_id) REFERENCES icloud_accounts(id) ON DELETE SET NULL)''',
         'CREATE INDEX IF NOT EXISTS idx_icloud_hme_address ON icloud_hme_aliases(address)',
+        '''CREATE TABLE IF NOT EXISTS icloud_auto_create_configs (
+            account_id INTEGER PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            batch_size INTEGER NOT NULL DEFAULT 5,
+            alias_interval_seconds INTEGER NOT NULL DEFAULT 5,
+            interval_minutes INTEGER NOT NULL DEFAULT 65,
+            max_active_aliases INTEGER NOT NULL DEFAULT 100,
+            label_template TEXT NOT NULL DEFAULT '隐私-{seq}',
+            note_template TEXT NOT NULL DEFAULT '',
+            next_seq INTEGER NOT NULL DEFAULT 1,
+            next_run_at REAL,
+            last_run_at REAL,
+            last_success_at REAL,
+            last_batch_requested INTEGER NOT NULL DEFAULT 0,
+            last_batch_created INTEGER NOT NULL DEFAULT 0,
+            last_status TEXT NOT NULL DEFAULT 'idle',
+            last_error TEXT NOT NULL DEFAULT '',
+            disabled_reason TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY(account_id) REFERENCES icloud_accounts(id) ON DELETE CASCADE)''',
     ]
     for statement in statements:
         db.execute(statement)
@@ -108,7 +155,215 @@ class ICloudStore:
         result['sessions'] = [dict(row) for row in self.db.execute('''SELECT channel,state,revision,failures,
             next_attempt,expires_at,last_success,last_attempt,last_error,mode FROM icloud_sessions WHERE account_id=?''', (account['id'],))]
         result['aliases'] = [dict(row) for row in self.db.execute('SELECT * FROM icloud_hme_aliases WHERE account_id=? ORDER BY id DESC', (account['id'],))]
+        result['active_alias_count'] = sum(1 for row in result['aliases'] if row.get('state') == 'active')
+        result['auto_create'] = self.auto_create_config(account['id'])
         return result
+
+    @staticmethod
+    def render_auto_create_text(template, seq, now_ts=None, *, fallback=''):
+        raw = str(template or '').strip()
+        if not raw:
+            return fallback[:160]
+        dt = datetime.fromtimestamp(time.time() if now_ts is None else now_ts, tz=_SHANGHAI_TZ)
+        rand_token = ''.join(secrets.choice(_AUTO_CREATE_RAND_ALPHABET) for _ in range(4))
+        rendered = (
+            raw.replace('{seq}', str(seq))
+               .replace('{date}', dt.strftime('%Y%m%d'))
+               .replace('{time}', dt.strftime('%H%M%S'))
+               .replace('{rand}', rand_token)
+               .strip()
+        )
+        if not rendered:
+            rendered = fallback
+        return rendered[:160]
+
+    def auto_create_config(self, account_id):
+        self.account(account_id)
+        row = self.db.execute('SELECT * FROM icloud_auto_create_configs WHERE account_id=?', (account_id,)).fetchone()
+        config = dict(AUTO_CREATE_DEFAULTS)
+        config['account_id'] = account_id
+        if row:
+            row_dict = dict(row)
+            for key in AUTO_CREATE_DEFAULTS:
+                if key in row_dict and row_dict[key] is not None:
+                    config[key] = row_dict[key]
+                elif key in ('next_run_at', 'last_run_at', 'last_success_at'):
+                    config[key] = row_dict.get(key)
+        return config
+
+    @staticmethod
+    def _parse_int_field(data, key, default, minimum, maximum, label):
+        if key not in data or data[key] is None or data[key] == '':
+            return default
+        value = data[key]
+        if isinstance(value, bool):
+            raise ValueError(f'{label}格式无效')
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f'{label}格式无效') from None
+        if parsed < minimum or parsed > maximum:
+            raise ValueError(f'{label}必须在 {minimum} 到 {maximum} 之间')
+        return parsed
+
+    def save_auto_create_config(self, account_id, data, now_ts=None):
+        if not isinstance(data, dict):
+            raise ValueError('自动生成配置格式无效')
+        old = self.auto_create_config(account_id)
+        now = time.time() if now_ts is None else float(now_ts)
+        item = dict(old)
+
+        if 'enabled' in data:
+            val = data['enabled']
+            if type(val) not in (bool, int) or val not in (0, 1):
+                raise ValueError('自动生成开关格式无效')
+            item['enabled'] = int(val)
+        item['batch_size'] = self._parse_int_field(data, 'batch_size', item['batch_size'], 1, 20, '每批生成数量')
+        item['alias_interval_seconds'] = self._parse_int_field(
+            data, 'alias_interval_seconds', item['alias_interval_seconds'], 2, 300, '同批单条间隔秒数'
+        )
+        item['interval_minutes'] = self._parse_int_field(
+            data, 'interval_minutes', item['interval_minutes'], 5, 10080, '批次周期分钟数'
+        )
+        item['max_active_aliases'] = self._parse_int_field(
+            data, 'max_active_aliases', item['max_active_aliases'], 0, 750, '有效地址总量上限'
+        )
+        item['next_seq'] = self._parse_int_field(data, 'next_seq', item['next_seq'], 1, 1000000, '下次起始序号')
+
+        if 'label_template' in data:
+            if not isinstance(data['label_template'], str):
+                raise ValueError('标签模板格式无效')
+            item['label_template'] = data['label_template'].strip()
+        if not item['label_template']:
+            raise ValueError('标签模板不能为空')
+        if len(item['label_template']) > 120:
+            raise ValueError('标签模板不能超过 120 个字符')
+
+        if 'note_template' in data:
+            if not isinstance(data['note_template'], str):
+                raise ValueError('备注模板格式无效')
+            item['note_template'] = data['note_template'].strip()
+        if len(item['note_template']) > 200:
+            raise ValueError('备注模板不能超过 200 个字符')
+
+        if item['enabled']:
+            if not old['enabled'] or item['interval_minutes'] != old['interval_minutes'] or not item.get('next_run_at'):
+                item['next_run_at'] = now + item['interval_minutes'] * 60
+            item['disabled_reason'] = ''
+            if not old['enabled']:
+                item['last_error'] = ''
+        else:
+            item['next_run_at'] = None
+            if old['enabled']:
+                item['disabled_reason'] = '手动暂停'
+
+        cols = (
+            'account_id', 'enabled', 'batch_size', 'alias_interval_seconds', 'interval_minutes',
+            'max_active_aliases', 'label_template', 'note_template', 'next_seq', 'next_run_at',
+            'last_run_at', 'last_success_at', 'last_batch_requested', 'last_batch_created',
+            'last_status', 'last_error', 'disabled_reason',
+        )
+        update_cols = [c for c in cols if c != 'account_id']
+        sql = (
+            'INSERT INTO icloud_auto_create_configs (' + ','.join(cols) + ') '
+            'VALUES (' + ','.join('?' for _ in cols) + ') '
+            'ON CONFLICT(account_id) DO UPDATE SET ' + ','.join(f'{c}=excluded.{c}' for c in update_cols)
+        )
+        with self.db:
+            self.db.execute(sql, [item[c] for c in cols])
+        return self.auto_create_config(account_id)
+
+    def update_auto_create_runtime(self, account_id, **fields):
+        invalid = set(fields) - AUTO_CREATE_RUNTIME_FIELDS
+        if invalid:
+            raise ValueError('自动生成运行状态字段无效')
+        current = self.auto_create_config(account_id)
+        current.update(fields)
+        cols = (
+            'account_id', 'enabled', 'batch_size', 'alias_interval_seconds', 'interval_minutes',
+            'max_active_aliases', 'label_template', 'note_template', 'next_seq', 'next_run_at',
+            'last_run_at', 'last_success_at', 'last_batch_requested', 'last_batch_created',
+            'last_status', 'last_error', 'disabled_reason',
+        )
+        update_cols = [c for c in cols if c != 'account_id']
+        sql = (
+            'INSERT INTO icloud_auto_create_configs (' + ','.join(cols) + ') '
+            'VALUES (' + ','.join('?' for _ in cols) + ') '
+            'ON CONFLICT(account_id) DO UPDATE SET ' + ','.join(f'{c}=excluded.{c}' for c in update_cols)
+        )
+        with self.db:
+            self.db.execute(sql, [current[c] for c in cols])
+        return self.auto_create_config(account_id)
+
+    def count_active_aliases(self, account_id):
+        row = self.db.execute(
+            "SELECT COUNT(*) AS cnt FROM icloud_hme_aliases WHERE account_id=? AND state='active'",
+            (account_id,),
+        ).fetchone()
+        return int(row[0] if row else 0)
+
+    def list_managed_mailboxes(self, group_id=None):
+        account_cols = {row[1] for row in table_info(self.db, 'accounts')}
+        group_cols = {row[1] for row in table_info(self.db, 'groups')}
+        has_groups = 'group_id' in account_cols and 'name' in group_cols
+        if has_groups:
+            sql = '''SELECT h.id, h.account_id AS icloud_account_id, h.address, h.label, h.note,
+                h.forward_to, h.state, h.conflict,
+                a.apple_id, a.region, a.enabled AS icloud_enabled, a.binding_lost, a.mailbox_account_id,
+                m.email AS mailbox_email, m.status AS mailbox_status, m.group_id AS mailbox_group_id,
+                g.name AS mailbox_group_name, g.color AS mailbox_group_color
+                FROM icloud_hme_aliases h
+                JOIN icloud_accounts a ON a.id = h.account_id
+                LEFT JOIN accounts m ON m.id = a.mailbox_account_id
+                LEFT JOIN groups g ON g.id = m.group_id
+                WHERE h.state = 'active' '''
+            params = []
+            if group_id is not None:
+                sql += 'AND m.group_id = ? '
+                params.append(int(group_id))
+            sql += 'ORDER BY h.id DESC'
+            rows = self.db.execute(sql, params).fetchall()
+        else:
+            sql = '''SELECT h.id, h.account_id AS icloud_account_id, h.address, h.label, h.note,
+                h.forward_to, h.state, h.conflict,
+                a.apple_id, a.region, a.enabled AS icloud_enabled, a.binding_lost, a.mailbox_account_id,
+                m.email AS mailbox_email, m.status AS mailbox_status
+                FROM icloud_hme_aliases h
+                JOIN icloud_accounts a ON a.id = h.account_id
+                LEFT JOIN accounts m ON m.id = a.mailbox_account_id
+                WHERE h.state = 'active' ORDER BY h.id DESC'''
+            rows = self.db.execute(sql).fetchall()
+
+        items = []
+        for row in rows:
+            rec = dict(row)
+            usable = bool(
+                rec.get('icloud_enabled')
+                and not rec.get('binding_lost')
+                and rec.get('mailbox_account_id')
+                and rec.get('mailbox_status') == 'active'
+                and not rec.get('conflict')
+            )
+            items.append({
+                'id': rec['id'],
+                'icloud_account_id': rec['icloud_account_id'],
+                'apple_id': rec.get('apple_id') or '',
+                'region': rec.get('region') or 'global',
+                'address': rec.get('address') or '',
+                'label': rec.get('label') or '',
+                'note': rec.get('note') or '',
+                'forward_to': rec.get('forward_to') or '',
+                'state': rec.get('state') or 'active',
+                'conflict': rec.get('conflict') or '',
+                'mailbox_account_id': rec.get('mailbox_account_id'),
+                'mailbox_email': rec.get('mailbox_email') or '',
+                'mailbox_status': rec.get('mailbox_status') or '',
+                'mailbox_group_id': rec.get('mailbox_group_id'),
+                'mailbox_group_name': rec.get('mailbox_group_name') or '',
+                'mailbox_group_color': rec.get('mailbox_group_color') or '#666666',
+                'usable': usable,
+            })
+        return items
 
     def save_account(self, data, account_id=None):
         old = self.account(account_id) if account_id else {

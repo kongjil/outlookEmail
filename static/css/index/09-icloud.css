@@ -15,6 +15,9 @@
 .icloud-table td:first-child { min-width: 190px; }
 #icloudMessage { min-height: 22px; font-size: 13px; }
 #icloudMessage[data-error="true"] { color: #ad3328; }
+#icAutoCreateStatus { margin-bottom: 8px; }
+.icloud-managed-item { border-left: 3px solid rgba(99, 102, 241, 0.45); }
+.icloud-managed-item.active { border-left-color: #6366f1; }
 @media (max-width: 720px) {
     .icloud-columns, .icloud-fields { grid-template-columns: 1fr; }
     .icloud-columns aside { border-right: 0; border-bottom: 1px solid var(--border-color, #ddd); padding: 0 0 12px; }

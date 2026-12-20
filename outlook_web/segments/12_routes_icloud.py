@@ -42,6 +42,14 @@ def fetch_icloud_isolated_emails(account, folder, skip, top, local_options=None)
             future.cancel()
             return {'success': False, 'scan_incomplete': True}
 
+    def _is_missing_folder_error(result):
+        if not isinstance(result, dict):
+            return False
+        if result.get('error_code') == 'IMAP_FOLDER_NOT_FOUND':
+            return True
+        err = result.get('error')
+        return isinstance(err, dict) and err.get('code') == 'IMAP_FOLDER_NOT_FOUND'
+
     try:
         folders = [folder] if local_options is not None or folder != 'all' else ['inbox', 'junkemail']
         results = []
@@ -50,11 +58,24 @@ def fetch_icloud_isolated_emails(account, folder, skip, top, local_options=None)
                 fetch = lambda offset, batch: bounded(fetch_retained_normal_mail_list, primary, selected, offset, batch, **local_options)
                 detail = None
             else:
-                fetch = lambda offset, batch: bounded(fetch_account_folder_emails, primary, selected, offset, batch,
-                    get_account_proxy_url(primary), get_account_proxy_failover_urls(primary))
-                def detail(item):
+                def fetch(offset, batch, _selected=selected):
+                    res = bounded(
+                        fetch_account_folder_emails, primary, _selected, offset, batch,
+                        get_account_proxy_url(primary), get_account_proxy_failover_urls(primary),
+                    )
+                    if (
+                        len(folders) > 1
+                        and _selected == 'junkemail'
+                        and offset == 0
+                        and not res.get('success')
+                        and _is_missing_folder_error(res)
+                    ):
+                        return {'success': True, 'emails': [], 'has_more': False, 'folder': _selected}
+                    return res
+
+                def detail(item, _selected=selected):
                     response = bounded(fetch_email_detail_for_account, primary, item['id'],
-                        'graph' if item.get('id_mode') == 'graph' else 'imap', item.get('folder', selected), item.get('id_mode', ''))
+                        'graph' if item.get('id_mode') == 'graph' else 'imap', item.get('folder', _selected), item.get('id_mode', ''))
                     return response.get('email', {}) if response.get('success') else {}
             result = scan_isolated_mail(fetch, address, 0 if len(folders) > 1 else skip,
                 skip + top if len(folders) > 1 else top, deadline=deadline, detail=detail)
@@ -78,9 +99,17 @@ def icloud_address_unavailable(error):
     return jsonify({'success': False, 'error': str(error), 'code': 'ICLOUD_ADDRESS_UNAVAILABLE'}), 404
 
 
+def icloud_enrich_public(public_account):
+    if isinstance(public_account, dict) and 'id' in public_account:
+        auto_cfg = dict(public_account.get('auto_create') or {})
+        auto_cfg.update(icloud_manager.auto_create_runtime_status(public_account['id']))
+        public_account['auto_create'] = auto_cfg
+    return public_account
+
+
 def icloud_status(account_id):
     store = icloud_store()
-    return store.public(store.account(account_id))
+    return icloud_enrich_public(store.public(store.account(account_id)))
 
 
 def icloud_wake(account_id):
@@ -90,12 +119,27 @@ def icloud_wake(account_id):
         icloud_manager.schedule(account_id)
 
 
+@app.route('/api/icloud/managed-mailboxes', methods=['GET'])
+@login_required
+def api_icloud_managed_mailboxes():
+    raw_group_id = request.args.get('group_id', '').strip()
+    group_id = None
+    if raw_group_id:
+        try:
+            group_id = int(raw_group_id)
+        except ValueError:
+            return jsonify({'success': False, 'error': '分组参数无效'}), 400
+    store = icloud_store()
+    mailboxes = store.list_managed_mailboxes(group_id=group_id)
+    return jsonify({'success': True, 'mailboxes': mailboxes, 'count': len(mailboxes)})
+
+
 @app.route('/api/icloud/accounts', methods=['GET', 'POST'])
 @login_required
 def api_icloud_accounts():
     store = icloud_store()
     if request.method == 'GET':
-        accounts = [store.public(dict(row)) for row in store.db.execute('SELECT * FROM icloud_accounts ORDER BY id')]
+        accounts = [icloud_enrich_public(store.public(dict(row))) for row in store.db.execute('SELECT * FROM icloud_accounts ORDER BY id')]
         mailboxes = [dict(row) for row in store.db.execute('SELECT id,email,status FROM accounts ORDER BY email')]
         return jsonify({'success': True, 'accounts': accounts, 'mailboxes': mailboxes})
     try:
@@ -171,6 +215,52 @@ def api_icloud_aliases(account_id):
         icloud_manager.aliases(account_id, action=data.get('action', 'sync'), alias_id=data.get('alias_id'),
                               label=str(data.get('label', '')), note=str(data.get('note', '')), confirmed=data.get('confirm') is True)
         return jsonify({'success': True, 'account': icloud_status(account_id)})
+    except AppleProtocolError as error:
+        return jsonify({'success': False, 'error': str(error), 'code': error.kind}), 502
+    except ValueError as error:
+        return jsonify({'success': False, 'error': str(error)}), 400
+
+
+@app.route('/api/icloud/accounts/<int:account_id>/auto-create', methods=['GET', 'PUT', 'POST'])
+@login_required
+def api_icloud_auto_create(account_id):
+    try:
+        store = icloud_store()
+        if request.method == 'GET':
+            account = icloud_status(account_id)
+            return jsonify({'success': True, 'auto_create': account['auto_create'], 'account': account})
+        data = icloud_payload()
+        if request.method == 'PUT':
+            store.save_auto_create_config(account_id, data)
+            icloud_wake(account_id)
+            account = icloud_status(account_id)
+            return jsonify({'success': True, 'auto_create': account['auto_create'], 'account': account})
+        action = str(data.get('action') or '').strip().lower()
+        if action == 'run_now':
+            overrides = {
+                k: data[k] for k in (
+                    'batch_size', 'alias_interval_seconds', 'max_active_aliases',
+                    'label_template', 'note_template',
+                ) if k in data
+            }
+            icloud_manager.start_auto_create_batch(account_id, overrides=overrides, manual=True)
+            account = icloud_status(account_id)
+            return jsonify({
+                'success': True,
+                'message': '已启动本批自动生成任务，面板将自动更新进度',
+                'auto_create': account['auto_create'],
+                'account': account,
+            }), 202
+        if action == 'stop':
+            stopped = icloud_manager.stop_auto_create_batch(account_id)
+            account = icloud_status(account_id)
+            return jsonify({
+                'success': True,
+                'message': '已请求停止当前自动生成任务' if stopped else '当前没有正在运行的自动生成任务',
+                'auto_create': account['auto_create'],
+                'account': account,
+            })
+        raise ValueError('自动生成操作无效')
     except AppleProtocolError as error:
         return jsonify({'success': False, 'error': str(error), 'code': error.kind}), 502
     except ValueError as error:

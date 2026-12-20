@@ -1,4 +1,4 @@
-        /* global ACCOUNT_LIST_DEFAULT_PAGE_SIZE, ACCOUNT_LIST_MAX_PAGE_SIZE, accountListPageSize, accountListRequestSeq, accountPaginationState, accountSelectionMode, accountsCache, closeAllModals, currentAccount, currentAccountListSource, currentAccountSummary, currentEmailDetail, currentEmailId, currentEmails, currentGroupId, currentSkip, currentSortBy, currentSortOrder, deleteAccount, editingGroupId, escapeHtml, excludedTagFilters, formatAbsoluteDateTime, generateTempEmail, groups, handleAccountRowSelectionClick, handleAccountSelectionCheckboxClick, handleApiError, hasActiveTagFilters, hasMoreEmails, hideModal, isMobileLayout, isTempEmailGroup, loadCloudflareChannelsForImport, loadTempEmails, localStorage, matchesSelectedTagFilters, normalizeTagFilterSelectionValue, openMobilePanel, renderEmptyStateMarkup, renderTempEmailList, resetSelectedAccountView, selectedColor, selectedTagFilters, setModalVisible, shouldShowAccountCreatedAt, shouldShowAccountSortOrder, showAddAccountModal, showGetRefreshTokenModal, showModal, showRefreshError, showTagManagementModal, showToast, suppressGroupClickUntil, syncAccountMoreActiveDot, syncAccountTagFilterOptions, tempEmailGroupId, toggleAccountSelectionMode, updateCurrentGroupHeader, updateGraphSendMailAvailability, updateMobileContext, updateTagFilterSummary */
+        /* global ACCOUNT_LIST_DEFAULT_PAGE_SIZE, ACCOUNT_LIST_MAX_PAGE_SIZE, accountListPageSize, accountListRequestSeq, accountPaginationState, accountSelectionMode, accountsCache, closeAllModals, currentAccount, currentAccountListSource, currentAccountSummary, currentEmailDetail, currentEmailId, currentEmails, currentGroupId, currentSkip, currentSortBy, currentSortOrder, deleteAccount, editingGroupId, escapeHtml, excludedTagFilters, formatAbsoluteDateTime, generateTempEmail, groups, handleAccountRowSelectionClick, handleAccountSelectionCheckboxClick, handleApiError, hasActiveTagFilters, hasMoreEmails, hideModal, icloudManagedMailboxes, isMobileLayout, isTempEmailGroup, loadCloudflareChannelsForImport, loadTempEmails, localStorage, matchesSelectedTagFilters, normalizeTagFilterSelectionValue, openMobilePanel, renderEmptyStateMarkup, renderTempEmailList, resetSelectedAccountView, selectedColor, selectedTagFilters, setModalVisible, shouldShowAccountCreatedAt, shouldShowAccountSortOrder, showAddAccountModal, showGetRefreshTokenModal, showICloudManagement, showModal, showRefreshError, showTagManagementModal, showToast, suppressGroupClickUntil, syncAccountMoreActiveDot, syncAccountTagFilterOptions, tempEmailGroupId, toggleAccountSelectionMode, updateCurrentGroupHeader, updateGraphSendMailAvailability, updateMobileContext, updateTagFilterSummary */
 
         // ==================== 分组相关 ====================
 
@@ -246,6 +246,117 @@
             return options.join('');
         }
 
+        // iCloud 托管隐私子邮箱集成辅助函数
+        async function loadICloudManagedMailboxes() {
+            try {
+                const response = await fetch('/api/icloud/managed-mailboxes');
+                const data = await response.json();
+                if (response.ok && data && data.success && Array.isArray(data.mailboxes)) {
+                    icloudManagedMailboxes = data.mailboxes;
+                    return icloudManagedMailboxes;
+                }
+            } catch (_error) {
+                // 不阻塞普通分组加载
+            }
+            return icloudManagedMailboxes || [];
+        }
+
+        function isICloudNamedGroup(group) {
+            return String(group?.name || '').trim().toLowerCase() === 'icloud';
+        }
+
+        function buildICloudManagedAccountItem(item) {
+            const address = String(item?.address || '').trim();
+            const label = String(item?.label || '').trim();
+            const note = String(item?.note || '').trim();
+            const forwardTo = String(item?.forward_to || '').trim();
+            return {
+                id: -100000 - (Number(item?.id) || 0),
+                email: address,
+                provider: 'icloud',
+                account_type: 'icloud_hme',
+                authorization_type: 'imap',
+                status: item?.usable ? 'active' : 'inactive',
+                group_id: item?.mailbox_group_id ?? null,
+                group_name: item?.mailbox_group_name || 'iCloud',
+                group_color: item?.mailbox_group_color || '#6366f1',
+                remark: [label ? `标签: ${label}` : '', note].filter(Boolean).join(' · '),
+                aliases: [],
+                tags: [],
+                created_at: '',
+                is_icloud_managed: true,
+                icloud_meta: {
+                    ...item,
+                    address,
+                    label,
+                    note,
+                    forward_to: forwardTo,
+                },
+            };
+        }
+
+        function getICloudManagedMailboxesForGroup(groupId) {
+            const normalizedId = Number(groupId);
+            if (!Number.isFinite(normalizedId) || normalizedId <= 0) {
+                return [];
+            }
+            const targetGroup = getGroupById(normalizedId);
+            const includeUnbound = isICloudNamedGroup(targetGroup);
+            const list = Array.isArray(icloudManagedMailboxes) ? icloudManagedMailboxes : [];
+            return list
+                .filter(item => {
+                    const boundGroupId = Number(item?.mailbox_group_id);
+                    if (Number.isFinite(boundGroupId) && boundGroupId > 0) {
+                        return boundGroupId === normalizedId;
+                    }
+                    return includeUnbound;
+                })
+                .map(buildICloudManagedAccountItem);
+        }
+
+        function getICloudManagedCountForGroupNode(node) {
+            if (!node) return 0;
+            const seen = new Set();
+            function collect(currentNode) {
+                getICloudManagedMailboxesForGroup(currentNode.id).forEach(item => {
+                    seen.add(String(item.email || '').toLowerCase());
+                });
+                (currentNode.children || []).forEach(child => collect(child));
+            }
+            collect(node);
+            return seen.size;
+        }
+
+        function isICloudTargetGroup(group) {
+            if (!group || isSystemGroup(group)) return false;
+            return isICloudNamedGroup(group) || getICloudManagedMailboxesForGroup(group.id).length > 0;
+        }
+
+        function mergeICloudManagedAccounts(accounts, managedItems) {
+            const base = Array.isArray(accounts) ? [...accounts] : [];
+            const seen = new Set(base.map(item => String(item?.email || '').trim().toLowerCase()));
+            (managedItems || []).forEach(item => {
+                const key = String(item?.email || '').trim().toLowerCase();
+                if (key && !seen.has(key)) {
+                    seen.add(key);
+                    base.push(item);
+                }
+            });
+            return base;
+        }
+
+        async function refreshICloudManagedMailboxes({ reloadList = true } = {}) {
+            await loadICloudManagedMailboxes();
+            if (Array.isArray(groups) && groups.length) {
+                renderGroupList(groups);
+                updateAccountPanelActions();
+            }
+            if (reloadList && !isTempEmailGroup && currentGroupId) {
+                delete accountsCache[currentGroupId];
+                await refreshVisibleAccountList(true);
+            }
+        }
+
         // 加载分组列表
         async function loadGroups() {
             const container = document.getElementById('groupList');
@@ -253,7 +364,10 @@
             container.innerHTML = '<div class="loading loading-small"><div class="loading-spinner"></div></div>';
 
             try {
-                const response = await fetch('/api/groups');
+                const [response] = await Promise.all([
+                    fetch('/api/groups'),
+                    loadICloudManagedMailboxes(),
+                ]);
                 const data = await response.json();
 
                 if (data.success) {
@@ -351,7 +465,8 @@
                 const collapsed = hasChildren && isGroupCollapsed(group.id);
                 const groupName = normalizeGroupName(group.name);
                 const groupIdBadgeText = formatGroupIdBadgeText(group.id);
-                const count = group.descendant_account_count ?? group.account_count ?? 0;
+                const managedCount = isTempGroup ? 0 : getICloudManagedCountForGroupNode(group);
+                const count = (group.descendant_account_count ?? group.account_count ?? 0) + managedCount;
                 const groupDescription = String(group.description || '').trim();
 
                 return `
@@ -978,8 +1093,14 @@
                     searchInput.placeholder = '搜索临时邮箱地址或标签...';
                 }
             } else {
+                const showICloudShortcut = isICloudTargetGroup(getGroupById(currentGroupId));
                 actions.innerHTML = `
                     ${renderAccountRefreshButton()}
+                    ${showICloudShortcut ? `
+                    <button class="panel-action-btn panel-action-btn-accent" onclick="showICloudManagement()" title="iCloud 隐私邮箱管理与自动生成">
+                        ☁️
+                    </button>
+                    ` : ''}
                     <button class="panel-action-btn panel-action-btn-accent" onclick="showGetRefreshTokenModal()" title="授权并保存 Outlook 账号">
                         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                             <circle cx="5.5" cy="10.5" r="3.5"></circle>
@@ -1353,11 +1474,21 @@
                 return;
             }
 
-            const offset = append ? currentAccountListSource.length : 0;
+            const offset = append
+                ? currentAccountListSource.filter(item => !item.is_icloud_managed).length
+                : 0;
             if (append) {
                 setAccountPaginationLoading(true);
             } else {
                 container.innerHTML = '<div class="loading loading-small"><div class="loading-spinner"></div></div>';
+            }
+
+            if (forceRefresh && !append) {
+                await loadICloudManagedMailboxes();
+                if (Array.isArray(groups) && groups.length) {
+                    renderGroupList(groups);
+                    updateAccountPanelActions();
+                }
             }
 
             const params = new URLSearchParams({
@@ -1377,9 +1508,15 @@
                 }
 
                 if (data.success) {
-                    const nextAccounts = append
-                        ? currentAccountListSource.concat(data.accounts || [])
+                    const realAccounts = append
+                        ? currentAccountListSource.filter(item => !item.is_icloud_managed).concat(data.accounts || [])
                         : (data.accounts || []);
+                    const managedItems = !hasAccountServerSideFilters()
+                        ? getICloudManagedMailboxesForGroup(groupId)
+                        : [];
+                    const nextAccounts = mergeICloudManagedAccounts(realAccounts, managedItems);
+                    const totalWithManaged = (Number.isFinite(Number(data?.total)) ? Number(data.total) : realAccounts.length)
+                        + (nextAccounts.length - realAccounts.length);
                     if (cacheAllowed && !data.has_more && nextAccounts.length <= getAccountPageSize()) {
                         accountsCache[groupId] = nextAccounts;
                     } else if (!append) {
@@ -1387,7 +1524,7 @@
                     } else if (nextAccounts.length > getAccountPageSize()) {
                         delete accountsCache[groupId];
                     }
-                    updateAccountPaginationState('group', String(groupId), data, nextAccounts.length);
+                    updateAccountPaginationState('group', String(groupId), { ...data, total: totalWithManaged }, nextAccounts.length);
                     renderFilteredAccountList(nextAccounts);
                 } else {
                     container.innerHTML = renderEmptyStateMarkup('⚠️', data.error || '加载失败', {
@@ -1515,6 +1652,18 @@
             if (isAccountRowInteractiveTarget(event?.target)) {
                 return;
             }
+            const managedItem = !isTemp
+                ? (currentAccountListSource || []).find(item => item.is_icloud_managed && item.email === email)
+                : null;
+            if (managedItem) {
+                if (!managedItem.icloud_meta?.usable) {
+                    const reason = managedItem.icloud_meta?.conflict || '请先在 iCloud 管理中完成收信绑定';
+                    showToast(`该隐私子邮箱暂不可收信：${reason}`, 'warning');
+                    return;
+                }
+                selectAccount(email, 0);
+                return;
+            }
             if (accountSelectionMode || event?.shiftKey) {
                 handleAccountRowSelectionClick(event);
                 return;
@@ -1553,7 +1702,47 @@
                 Array.from(container.querySelectorAll('.account-select-checkbox:checked'))
                     .map(checkbox => String(checkbox.value))
             );
-            container.innerHTML = accounts.map(acc => `
+            container.innerHTML = accounts.map(acc => {
+                if (acc.is_icloud_managed) {
+                    const meta = acc.icloud_meta || {};
+                    const usable = !!meta.usable;
+                    const labelText = String(meta.label || '').trim();
+                    const noteText = String(meta.note || '').trim();
+                    const forwardTo = String(meta.forward_to || '').trim();
+                    const conflictText = String(meta.conflict || '').trim();
+                    return `
+                <div class="account-item icloud-managed-item ${currentAccount === acc.email ? 'active' : ''} ${!usable ? 'inactive' : ''}"
+                     data-account-email="${escapeHtml(acc.email)}"
+                     data-icloud-alias-id="${Number(meta.id) || 0}"
+                     onclick="handleAccountItemClick(event, '${escapeJs(acc.email)}', false, 0)">
+                    <div class="account-body">
+                        <div class="account-title-row">
+                            <div class="account-email-wrap">
+                                <div class="account-email" title="${escapeHtml(acc.email)}">
+                                    ${escapeHtml(acc.email)}
+                                </div>
+                            </div>
+                        </div>
+                        <div class="account-meta-row">
+                            <span class="account-status-pill provider" style="--pill-accent: #6366f1">iCloud 隐私</span>
+                            ${labelText ? `<span class="account-status-pill outline" title="标签">${escapeHtml(labelText)}</span>` : ''}
+                            ${!usable ? `<span class="account-status-pill danger">${escapeHtml(conflictText || '未绑定收信')}</span>` : ''}
+                        </div>
+                        ${renderAccountGroupSummary(acc, showSearchGroupInfo)}
+                        ${forwardTo ? `<div class="account-aliases" title="转发至: ${escapeHtml(forwardTo)}">转发至: ${escapeHtml(forwardTo)}</div>` : ''}
+                        ${noteText ? `<div class="account-remark" title="${escapeHtml(noteText)}">${escapeHtml(noteText)}</div>` : ''}
+                    </div>
+                    <div class="account-menu-wrap">
+                        <button class="account-menu-trigger" type="button" data-account-menu-toggle="true" title="更多操作">⋯</button>
+                        <div class="account-menu-panel">
+                            <button class="account-action-btn" type="button" data-account-action="copy" data-account-email="${escapeHtml(acc.email)}">复制邮箱</button>
+                            <button class="account-action-btn" type="button" data-account-action="openICloud" data-account-email="${escapeHtml(acc.email)}">打开 iCloud 管理</button>
+                        </div>
+                    </div>
+                </div>
+                    `;
+                }
+                return `
                 <div class="account-item ${currentSortBy === 'manual' ? 'account-manual-sort' : ''} ${currentAccount === acc.email ? 'active' : ''} ${acc.status === 'inactive' ? 'inactive' : ''}"
                      data-account-id="${acc.id}"
                      data-account-email="${escapeHtml(acc.email)}"
@@ -1603,7 +1792,8 @@
                         </div>
                     </div>
                 </div>
-            `).join('') + renderAccountPaginationFooter(accounts.length);
+                `;
+            }).join('') + renderAccountPaginationFooter(accounts.length);
             if (checkedAccountIds.size) {
                 container.querySelectorAll('.account-select-checkbox').forEach(checkbox => {
                     checkbox.checked = checkedAccountIds.has(String(checkbox.value));
@@ -2144,7 +2334,10 @@
                         acc.email,
                         aliasText,
                         acc.remark,
-                        tagText
+                        tagText,
+                        acc.icloud_meta?.label,
+                        acc.icloud_meta?.note,
+                        acc.icloud_meta?.forward_to,
                     ], searchQuery);
                 });
             }
@@ -2156,6 +2349,14 @@
 
             // 2. 排序
             return result.sort((a, b) => {
+                if (currentSortBy !== 'email' && !!a.is_icloud_managed !== !!b.is_icloud_managed) {
+                    return a.is_icloud_managed ? 1 : -1;
+                }
+                if (a.is_icloud_managed && b.is_icloud_managed && currentSortBy !== 'email') {
+                    const idA = Number(a.icloud_meta?.id) || 0;
+                    const idB = Number(b.icloud_meta?.id) || 0;
+                    return currentSortOrder === 'asc' && currentSortBy === 'created_at' ? idA - idB : idB - idA;
+                }
                 if (currentSortBy === 'manual') {
                     const manualA = Number(a.manual_sort_order) || 0;
                     const manualB = Number(b.manual_sort_order) || 0;
@@ -2315,7 +2516,9 @@
                 return;
             }
 
-            const offset = append ? currentAccountListSource.length : 0;
+            const offset = append
+                ? currentAccountListSource.filter(item => !item.is_icloud_managed).length
+                : 0;
             if (append) {
                 setAccountPaginationLoading(true);
             } else {
@@ -2339,10 +2542,26 @@
                 }
 
                 if (data.success) {
-                    const nextAccounts = append
-                        ? currentAccountListSource.concat(data.accounts || [])
+                    const realAccounts = append
+                        ? currentAccountListSource.filter(item => !item.is_icloud_managed).concat(data.accounts || [])
                         : (data.accounts || []);
-                    updateAccountPaginationState('search', `${getAccountSearchScopeKey()}:${query}`, data, nextAccounts.length);
+                    let matchedManaged = [];
+                    if (!hasAccountServerSideFilters()) {
+                        const pool = (getAccountSearchScope() === 'group' && currentGroupId)
+                            ? getICloudManagedMailboxesForGroup(currentGroupId)
+                            : (Array.isArray(icloudManagedMailboxes) ? icloudManagedMailboxes : []).map(buildICloudManagedAccountItem);
+                        matchedManaged = pool.filter(item => matchesAccountSearchTerms([
+                            item.email,
+                            item.remark,
+                            item.icloud_meta?.label,
+                            item.icloud_meta?.note,
+                            item.icloud_meta?.forward_to,
+                        ], query));
+                    }
+                    const nextAccounts = mergeICloudManagedAccounts(realAccounts, matchedManaged);
+                    const totalWithManaged = (Number.isFinite(Number(data?.total)) ? Number(data.total) : realAccounts.length)
+                        + (nextAccounts.length - realAccounts.length);
+                    updateAccountPaginationState('search', `${getAccountSearchScopeKey()}:${query}`, { ...data, total: totalWithManaged }, nextAccounts.length);
                     renderFilteredAccountList(nextAccounts);
                 } else {
                     const message = data.error || '搜索失败';

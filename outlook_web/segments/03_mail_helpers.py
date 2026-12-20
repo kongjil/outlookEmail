@@ -2628,7 +2628,31 @@ def resolve_imap_folder(mail, provider: str, folder: str, readonly: bool = True)
         if folder_name and folder_name not in candidates:
             candidates.append(folder_name)
 
+    folder_key = str(folder or '').strip().lower()
     select_attempts = []
+
+    if folder_key != 'inbox':
+        available_folders = list_imap_mailboxes(mail)
+        if available_folders:
+            ranked_folders = rank_imap_listed_mailboxes(folder, candidates, available_folders)
+            for folder_name in ranked_folders:
+                selected, attempts = try_select_imap_folder(mail, folder_name, readonly=readonly)
+                select_attempts.extend(attempts)
+                if selected:
+                    return selected, {
+                        'tried_folders': candidates,
+                        'available_folders': available_folders[:20],
+                        'matched_folders': ranked_folders[:10],
+                        'fallback_mode': 'select' if any(not item.get('readonly', True) for item in attempts) else '',
+                        'select_attempts': select_attempts[-10:],
+                    }
+            diagnostics = {'tried_folders': candidates, 'available_folders': available_folders[:20]}
+            if ranked_folders:
+                diagnostics['matched_folders'] = ranked_folders[:10]
+            if select_attempts:
+                diagnostics['select_attempts'] = select_attempts[-10:]
+            return None, diagnostics
+
     for folder_name in candidates:
         selected, attempts = try_select_imap_folder(mail, folder_name, readonly=readonly)
         select_attempts.extend(attempts)

@@ -11,6 +11,7 @@
         let isListVisible = true;
         let groups = [];
         let accountsCache = {}; // 缓存各分组的邮箱列表
+        let icloudManagedMailboxes = []; // 缓存所有有效的 iCloud 托管隐私子邮箱
         let currentAccountListSource = []; // 当前账号列表的原始数据源（分组或搜索结果）
         const ACCOUNT_LIST_DEFAULT_PAGE_SIZE = 200;
         const ACCOUNT_LIST_MAX_PAGE_SIZE = 10000;
@@ -1947,6 +1948,10 @@
 
                     if (action === 'copy') {
                         copyEmail(accountEmail);
+                    } else if (action === 'openICloud') {
+                        if (typeof showICloudManagement === 'function') {
+                            showICloudManagement();
+                        }
                     } else if (action === 'share') {
                         showCreateEmailShareModal(accountId, accountEmail);
                     } else if (action === 'forwardingLogs') {

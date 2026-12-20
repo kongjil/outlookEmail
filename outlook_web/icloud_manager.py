@@ -20,6 +20,7 @@ class ICloudManager:
         self.proxy_resolver = proxy_resolver
         self.scheduler = None
         self.locks, self.running = {}, set()
+        self.auto_create_runs, self.auto_create_stops = {}, {}
         self.guard = threading.Lock()
         self.stopped = threading.Event()
         self.epoch = 0
@@ -87,7 +88,263 @@ class ICloudManager:
                 self.scheduler.add_job(self.dispatch, 'date', run_date=datetime.fromtimestamp(max(self.clock(), when), timezone.utc),
                     args=[account_id, channel], id=job_id, replace_existing=True, misfire_grace_time=None)
                 added = True
+
+            auto_job_id = f'icloud:{account_id}:auto_create'
+            auto_job = self.scheduler.get_job(auto_job_id)
+            if auto_job:
+                self.scheduler.remove_job(auto_job_id)
+            if account is not None and store.allowed(account) and not self.is_auto_create_running(account_id):
+                cfg = store.auto_create_config(account_id)
+                web_session = store.session(account_id, 'web')
+                if cfg.get('enabled') and web_session.get('state') == 'connected':
+                    when = cfg.get('next_run_at') or (self.clock() + int(cfg.get('interval_minutes') or 65) * 60)
+                    self.scheduler.add_job(
+                        self.dispatch_auto_create,
+                        'date',
+                        run_date=datetime.fromtimestamp(max(self.clock(), when), timezone.utc),
+                        args=[account_id],
+                        id=auto_job_id,
+                        replace_existing=True,
+                        misfire_grace_time=None,
+                    )
+                    added = True
         return added
+
+    def is_auto_create_running(self, account_id):
+        with self.guard:
+            return account_id in self.auto_create_runs
+
+    def auto_create_runtime_status(self, account_id):
+        with self.guard:
+            run = self.auto_create_runs.get(account_id)
+            if not run:
+                return {'running': False, 'current_index': 0, 'current_total': 0, 'current_created': 0, 'started_at': None}
+            return dict(run)
+
+    def stop_auto_create_batch(self, account_id):
+        with self.guard:
+            event = self.auto_create_stops.get(account_id)
+            if event is None:
+                return False
+            event.set()
+            return True
+
+    def dispatch_auto_create(self, account_id):
+        if self.stopped.is_set() or self.is_auto_create_running(account_id):
+            return
+        try:
+            with self.store() as store:
+                account = store.account(account_id)
+                if not store.allowed(account):
+                    return
+                cfg = store.auto_create_config(account_id)
+                if not cfg.get('enabled'):
+                    return
+                if cfg.get('next_run_at') and cfg['next_run_at'] > self.clock() + 1:
+                    self.schedule(account_id)
+                    return
+            self.start_auto_create_batch(account_id, manual=False)
+        except ValueError:
+            self.schedule(account_id)
+
+    def start_auto_create_batch(self, account_id, *, overrides=None, manual=True):
+        overrides = overrides if isinstance(overrides, dict) else {}
+        with self.store() as store:
+            account = store.account(account_id)
+            if not store.allowed(account):
+                raise ValueError('主号或绑定收信账号已停用')
+            web_session = store.session(account_id, 'web')
+            if web_session.get('state') != 'connected':
+                raise ValueError('iCloud Web 管理连接未就绪，请先人工登录并验证')
+            cfg = store.auto_create_config(account_id)
+            batch_size = store._parse_int_field(overrides, 'batch_size', cfg['batch_size'], 1, 20, '每批生成数量')
+            alias_interval = store._parse_int_field(
+                overrides, 'alias_interval_seconds', cfg['alias_interval_seconds'], 2, 300, '同批单条间隔秒数'
+            ) if 'alias_interval_seconds' in overrides else int(cfg['alias_interval_seconds'])
+            max_active = store._parse_int_field(
+                overrides, 'max_active_aliases', cfg['max_active_aliases'], 0, 750, '有效地址总量上限'
+            )
+            label_template = str(overrides.get('label_template', cfg['label_template']) or '').strip()
+            if not label_template:
+                raise ValueError('标签模板不能为空')
+            if len(label_template) > 120:
+                raise ValueError('标签模板不能超过 120 个字符')
+            note_template = str(overrides.get('note_template', cfg['note_template']) or '').strip()[:200]
+            active_count = store.count_active_aliases(account_id)
+            if max_active > 0 and active_count >= max_active:
+                store.update_auto_create_runtime(
+                    account_id,
+                    enabled=0,
+                    next_run_at=None,
+                    last_status='limit_reached',
+                    disabled_reason=f'已达到有效地址总量上限（{active_count}/{max_active}）',
+                )
+                if manual:
+                    raise ValueError(f'当前有效隐藏地址已达上限（{active_count}/{max_active}）')
+                return self.auto_create_runtime_status(account_id)
+            if max_active > 0:
+                batch_size = min(batch_size, max_active - active_count)
+            version = account['config_version']
+            interval_minutes = int(cfg['interval_minutes'] or 65)
+
+        stop_event = threading.Event()
+        now = self.clock()
+        run_state = {
+            'running': True,
+            'current_index': 0,
+            'current_total': batch_size,
+            'current_created': 0,
+            'started_at': now,
+        }
+        with self.guard:
+            if account_id in self.auto_create_runs:
+                raise ValueError('该主号已有自动生成任务正在运行')
+            self.auto_create_runs[account_id] = run_state
+            self.auto_create_stops[account_id] = stop_event
+
+        params = {
+            'batch_size': batch_size,
+            'alias_interval_seconds': alias_interval,
+            'interval_minutes': interval_minutes,
+            'max_active_aliases': max_active,
+            'label_template': label_template,
+            'note_template': note_template,
+            'version': version,
+            'epoch': self.epoch,
+            'manual': manual,
+        }
+        threading.Thread(
+            target=self._run_auto_create_batch,
+            args=(account_id, params, stop_event),
+            name=f'icloud-autocreate-{account_id}',
+            daemon=True,
+        ).start()
+        return self.auto_create_runtime_status(account_id)
+
+    def _run_auto_create_batch(self, account_id, params, stop_event):
+        batch_size = params['batch_size']
+        alias_interval = params['alias_interval_seconds']
+        interval_minutes = params['interval_minutes']
+        max_active = params['max_active_aliases']
+        label_template = params['label_template']
+        note_template = params['note_template']
+        version = params['version']
+        epoch = params['epoch']
+
+        created = 0
+        final_status = 'completed'
+        last_error = ''
+        disable_schedule = False
+        disabled_reason = ''
+        backoff_next_run = None
+        fatal_reasons = {
+            'session_expired': 'Apple 会话已失效，已自动暂停定时计划',
+            'authentication_failed': 'Apple ID 认证失败，已自动暂停定时计划',
+            'account_action_required': 'Apple 要求人工处理账户，已自动暂停定时计划',
+            'hme_unavailable': '隐藏邮件地址服务不可用，已自动暂停定时计划',
+            'configuration_required': '本地凭据异常，已自动暂停定时计划',
+            'session_identity_mismatch': '主号会话身份不匹配，已自动暂停定时计划',
+        }
+
+        try:
+            for index in range(1, batch_size + 1):
+                if stop_event.is_set() or self.stopped.is_set() or not self.current(account_id, version, epoch):
+                    final_status = 'stopped'
+                    break
+                with self.store() as store:
+                    if max_active > 0:
+                        active_count = store.count_active_aliases(account_id)
+                        if active_count >= max_active:
+                            final_status = 'limit_reached'
+                            disable_schedule = True
+                            disabled_reason = f'已达到有效地址总量上限（{active_count}/{max_active}）'
+                            break
+                    cfg = store.auto_create_config(account_id)
+                    seq = int(cfg.get('next_seq') or 1)
+                    label = store.render_auto_create_text(label_template, seq, self.clock(), fallback=f'隐私-{seq}')
+                    note = store.render_auto_create_text(note_template, seq, self.clock(), fallback='')
+
+                with self.guard:
+                    run = self.auto_create_runs.get(account_id)
+                    if run is not None:
+                        run['current_index'] = index
+
+                try:
+                    self.aliases(account_id, action='create', label=label, note=note)
+                    created += 1
+                    with self.guard:
+                        run = self.auto_create_runs.get(account_id)
+                        if run is not None:
+                            run['current_created'] = created
+                    with self.store() as store:
+                        store.update_auto_create_runtime(
+                            account_id,
+                            next_seq=seq + 1,
+                            last_success_at=self.clock(),
+                            last_batch_created=created,
+                            last_error='',
+                        )
+                except AppleProtocolError as error:
+                    last_error = error.kind
+                    if error.kind == 'cancelled':
+                        final_status = 'stopped'
+                    elif error.kind in {'rate_limited', 'service_error', 'temporary_failure'}:
+                        final_status = 'rate_limited' if error.kind == 'rate_limited' else 'service_error'
+                        retry_after = getattr(error, 'retry_after', 0) or 0
+                        backoff_next_run = self.clock() + max(interval_minutes * 60, retry_after, 3600 if error.kind == 'rate_limited' else 1800)
+                    else:
+                        final_status = 'paused'
+                        disable_schedule = True
+                        disabled_reason = fatal_reasons.get(error.kind, f'遇到异常（{error.kind}），已自动暂停定时计划')
+                    break
+                except ValueError as error:
+                    final_status = 'error'
+                    last_error = str(error)
+                    break
+
+                if index < batch_size:
+                    if stop_event.is_set() or self.stopped.is_set():
+                        final_status = 'stopped'
+                        break
+                    delay = float(alias_interval)
+                    if delay >= 3:
+                        delay += self.random.uniform(0, 1.5)
+                    if delay > 0 and stop_event.wait(delay):
+                        final_status = 'stopped'
+                        break
+
+            if final_status == 'completed' and max_active > 0:
+                with self.store() as store:
+                    active_count = store.count_active_aliases(account_id)
+                    if active_count >= max_active:
+                        final_status = 'limit_reached'
+                        disable_schedule = True
+                        disabled_reason = f'已达到有效地址总量上限（{active_count}/{max_active}）'
+        finally:
+            now = self.clock()
+            try:
+                with self.store() as store:
+                    cfg = store.auto_create_config(account_id)
+                    updates = {
+                        'last_run_at': now,
+                        'last_batch_requested': batch_size,
+                        'last_batch_created': created,
+                        'last_status': final_status,
+                        'last_error': last_error,
+                    }
+                    if disable_schedule:
+                        updates['enabled'] = 0
+                        updates['next_run_at'] = None
+                        updates['disabled_reason'] = disabled_reason
+                    elif cfg.get('enabled'):
+                        updates['next_run_at'] = backoff_next_run or (now + int(cfg.get('interval_minutes') or interval_minutes) * 60)
+                    store.update_auto_create_runtime(account_id, **updates)
+            except ValueError:
+                pass
+            with self.guard:
+                self.auto_create_runs.pop(account_id, None)
+                self.auto_create_stops.pop(account_id, None)
+            self.schedule(account_id)
 
     def dispatch(self, account_id, channel):
         with self.guard:
@@ -328,3 +585,6 @@ class ICloudManager:
         self.stopped.set()
         self.epoch += 1
         self.scheduler = None
+        with self.guard:
+            for event in list(self.auto_create_stops.values()):
+                event.set()
