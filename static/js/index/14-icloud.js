@@ -1,4 +1,4 @@
-/* global escapeHtml, showModal, hideModal, showConfirmModal */
+/* global escapeHtml, showModal, hideModal, showConfirmModal, showToast */
 
 const icloudUI = {accounts: [], mailboxes: [], selected: null, busy: false};
 const icElement = id => document.getElementById(id);
@@ -6,10 +6,31 @@ const icTime = value => value ? new Date(value * 1000).toLocaleString() : '—';
 const icStateLabel = state => ({connected: '管理连接可用', verification_required: '等待验证码',
     signed_out: '未登录', expired: '会话失效', retry: '等待重试', manual_required: '需要人工处理',
     service_pending: '正在建立管理连接', active: '有效', inactive: '已停用', removed: '远端移除', pending: '待核对'}[state] || state);
+const icErrorLabel = code => ({
+    account_action_required: 'Apple 要求人工处理（account_action_required）：请先登录 icloud.com 同意最新条款，并确认 iOS 已开启「在网页上访问 iCloud 数据」',
+    invalid_code: '验证码无效或已过期（invalid_code），请核对 6 位验证码后重试',
+    authentication_failed: 'Apple ID 认证失败（authentication_failed），请检查密码与区域设置',
+    session_expired: 'Apple 管理会话已失效（session_expired），请重新点击「人工登录 / 接管」',
+    invalid_session: '当前会话不在等待验证码状态（invalid_session），请先点击「人工登录 / 接管」再提交新验证码',
+    hme_unavailable: '隐藏邮件地址服务不可用（hme_unavailable），请确认已开通 iCloud+ 且 Web 通道已连接',
+    rate_limited: '触发 Apple 频率限制（rate_limited），请稍后重试',
+    temporary_failure: '连接 Apple 服务暂时失败（temporary_failure），请稍后重试',
+    session_identity_mismatch: 'Apple 账号或区域与主号不一致（session_identity_mismatch），请检查国际区/中国大陆设置',
+    configuration_required: '本地加密凭据无法读取（configuration_required），请重新输入密码并登录',
+}[code] || '');
 
-function icMessage(message, error = false) {
-    icElement('icloudMessage').textContent = message;
-    icElement('icloudMessage').dataset.error = String(error);
+function icMessage(message, error = false, {toast = false} = {}) {
+    const el = icElement('icloudMessage');
+    if (el) {
+        el.textContent = message;
+        el.dataset.error = String(error);
+        if (error && typeof el.scrollIntoView === 'function') {
+            el.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+        }
+    }
+    if ((error || toast) && typeof showToast === 'function' && message) {
+        showToast(message, error ? 'error' : 'info');
+    }
 }
 
 async function icRequest(path, method = 'GET', body) {
@@ -18,7 +39,12 @@ async function icRequest(path, method = 'GET', body) {
         ...(body === undefined ? {} : {body: JSON.stringify(body)}),
     });
     const data = await response.json();
-    if (!response.ok || !data.success) throw new Error(data.error || 'iCloud 操作失败');
+    if (!response.ok || !data.success) {
+        const friendly = icErrorLabel(data.code);
+        const err = new Error(friendly || data.error || 'iCloud 操作失败');
+        err.code = data.code || '';
+        throw err;
+    }
     return data;
 }
 
@@ -55,7 +81,7 @@ function renderICloudState() {
     icElement('icloudSessions').innerHTML = selected.sessions.map(row => `<div class="icloud-session">
         <strong>${row.channel === 'web' ? 'iCloud Web' : 'Apple Account'} · ${e(icStateLabel(row.state))}</strong>
         <small>最近成功 ${e(icTime(row.last_success))} · 下次尝试 ${e(icTime(row.next_attempt))}</small>
-        <small>最近尝试 ${e(icTime(row.last_attempt))} · 失败次数 ${row.failures} · ${e(row.last_error || '无错误')}</small>
+        <small>最近尝试 ${e(icTime(row.last_attempt))} · 失败次数 ${row.failures} · ${e(icErrorLabel(row.last_error) || row.last_error || '无错误')}</small>
         </div>`).join('');
     icElement('icloudAliases').innerHTML = selected.aliases.map(alias => `<tr>
         <td>${e(alias.address)}<br>${e(alias.label)}<br>${e(alias.note)}</td><td>${e(alias.forward_to || '—')}</td>
@@ -134,19 +160,29 @@ async function icAction(action, id) {
         if (['login', 'verify', 'logout'].includes(action)) {
             if (action === 'logout' && !await showConfirmModal(account.auto_login
                 ? '自动重登仍开启，退出后将重新登录。确认退出当前会话？' : '确认退出 Apple 会话？', {title: '退出 Apple 会话'})) return;
-            const result = await icRequest(`/${accountId}/${action}`, 'POST', {
-                channel: icElement('icChannel').value, password: icElement('icLoginPassword').value, code: icElement('icCode').value,
-            });
-            icElement('icLoginPassword').value = ''; icElement('icCode').value = '';
-            await loadICloudState();
-            icMessage(result.message || (result.state === 'verification_required' ? 'Apple 要求双重验证，请输入本次验证码。' : '管理连接状态已更新。'));
+            try {
+                const result = await icRequest(`/${accountId}/${action}`, 'POST', {
+                    channel: icElement('icChannel').value, password: icElement('icLoginPassword').value, code: icElement('icCode').value,
+                });
+                icElement('icLoginPassword').value = ''; icElement('icCode').value = '';
+                await loadICloudState();
+                icMessage(result.message || (result.state === 'verification_required' ? 'Apple 要求双重验证，请输入本次验证码。' : '管理连接状态已更新。'), false, {toast: true});
+            } catch (error) {
+                await loadICloudState().catch(() => {});
+                throw error;
+            }
             return;
         }
         if (action === 'delete' && !await showConfirmModal('永久删除后无法恢复。确认从 Apple 永久删除该已停用地址？', {title: '永久删除隐藏地址'})) return;
-        await icRequest(`/${accountId}/aliases`, 'POST', {action, alias_id: id,
-            label: icElement('icAliasLabel').value, note: icElement('icAliasNote').value, confirm: action === 'delete'});
-        await loadICloudState();
-        icMessage('隐藏地址状态已更新。');
+        try {
+            await icRequest(`/${accountId}/aliases`, 'POST', {action, alias_id: id,
+                label: icElement('icAliasLabel').value, note: icElement('icAliasNote').value, confirm: action === 'delete'});
+            await loadICloudState();
+            icMessage('隐藏地址状态已更新。', false, {toast: true});
+        } catch (error) {
+            await loadICloudState().catch(() => {});
+            throw error;
+        }
     });
 }
 

@@ -227,6 +227,122 @@ class V38MergeAuditRegressionTestCase(unittest.TestCase):
         self.assertGreaterEqual(temp_js.count("querySelector('#emailDetailToolbar .raw-email-btn')"), 2)
         self.assertIn('if (currentAccount !== requestAccount || currentEmailId !== messageId)', temp_js)
 
+    def test_icloud_pending_verification_accepts_http_202(self):
+        """Apple PUT /verify/trusteddevice/securitycode 返回 HTTP 202 Accepted 时应正常进入等待验证码状态。"""
+        import requests as _requests
+        from outlook_web.icloud_client import ICloudClient
+
+        class StubResp:
+            status_code = 202
+            headers = {'scnt': 'scnt-202', 'X-Apple-ID-Session-Id': 'sid-202'}
+
+            def iter_content(self, _chunk_size):
+                yield b'{"trustedDeviceCount": 1}'
+
+            def close(self):
+                pass
+
+        class StubHttp:
+            def __init__(self):
+                self.cookies = _requests.cookies.RequestsCookieJar()
+                self.calls = []
+
+            def request(self, method, url, **_kwargs):
+                self.calls.append((method, url))
+                return StubResp()
+
+            def close(self):
+                pass
+
+        stub = StubHttp()
+        client = ICloudClient('user@example.com', 'global', 'web', http_factory=lambda: stub)
+        snap = client._pending_verification()
+        self.assertEqual(snap['state'], 'verification_required')
+        self.assertEqual(stub.calls[0][0], 'PUT')
+        self.assertTrue(stub.calls[0][1].endswith('/verify/trusteddevice/securitycode'))
+
+    def test_icloud_frontend_shows_toast_and_refreshes_session_on_verify_error(self):
+        """iCloud verify 返回 account_action_required 时需弹出可读中文 Toast、滚动提示并刷新会话卡片。"""
+        import json as _json
+        import subprocess as _subprocess
+
+        script = r'''
+const fs = require('fs'), vm = require('vm');
+const elements = new Map(), buttons = [{disabled: false}], requests = [], toasts = [];
+let scrolled = false;
+function element(id) {
+    if (!elements.has(id)) {
+        elements.set(id, {
+            value: '', checked: false, hidden: false, dataset: {},
+            innerHTML: '', textContent: '',
+            querySelectorAll: () => buttons,
+            addEventListener() {},
+            scrollIntoView() { if (id === 'icloudMessage') scrolled = true; },
+        });
+    }
+    return elements.get(id);
+}
+const updatedAccount = {
+    id: 2, apple_id: 'user@example.com', region: 'global', enabled: 1, auto_login: false,
+    mailbox_account_id: null,
+    sessions: [{channel: 'web', state: 'manual_required', failures: 2, last_error: 'account_action_required'}],
+    aliases: [],
+};
+const context = {
+    console, Date, Set,
+    document: {getElementById: element, addEventListener() {}},
+    escapeHtml: v => String(v ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;'),
+    showModal() {}, hideModal() {}, showConfirmModal: async () => true,
+    showToast(msg, type) { toasts.push({msg, type}); },
+    fetch: async (url, options) => {
+        requests.push({url, method: options.method});
+        if (options.method === 'POST') {
+            return {
+                ok: false,
+                json: async () => ({
+                    success: false,
+                    code: 'account_action_required',
+                    error: 'Apple web_validate: account_action_required (HTTP 412)',
+                }),
+            };
+        }
+        return {ok: true, json: async () => ({success: true, accounts: [updatedAccount], mailboxes: []})};
+    },
+    requests, element, toasts, updatedAccount,
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync('static/js/index/14-icloud.js', 'utf8'), context);
+(async () => {
+    await vm.runInContext(`(async () => {
+        icloudUI.accounts = [updatedAccount];
+        icloudUI.selected = 2;
+        element('icChannel').value = 'web';
+        element('icCode').value = '123456';
+        await icAction('verify');
+    })()`, context);
+    console.log(JSON.stringify({
+        requests,
+        toasts,
+        scrolled,
+        message: element('icloudMessage').textContent,
+        sessionsHtml: element('icloudSessions').innerHTML,
+    }));
+})().catch(e => { console.error(e); process.exitCode = 1; });
+'''
+        res = _subprocess.run(['node', '-e', script], cwd=ROOT_DIR, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = _json.loads(res.stdout)
+        self.assertEqual(out['requests'], [
+            {'url': '/api/icloud/accounts/2/verify', 'method': 'POST'},
+            {'url': '/api/icloud/accounts', 'method': 'GET'},
+        ])
+        self.assertTrue(out['scrolled'])
+        self.assertEqual(len(out['toasts']), 1)
+        self.assertEqual(out['toasts'][0]['type'], 'error')
+        self.assertIn('icloud.com', out['toasts'][0]['msg'])
+        self.assertIn('需要人工处理', out['sessionsHtml'])
+        self.assertIn('icloud.com', out['sessionsHtml'])
+
 
 if __name__ == '__main__':
     unittest.main()

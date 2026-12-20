@@ -207,7 +207,7 @@ class ICloudClient:
     def _pending_verification(self):
         self._set_state('verification_required')
         if self.channel == 'web':
-            self.request('PUT', AUTH_ROOT + '/verify/trusteddevice/securitycode', auth=True, step='sign_in', allow=(200, 204, 405))
+            self.request('PUT', AUTH_ROOT + '/verify/trusteddevice/securitycode', auth=True, step='sign_in', allow=(200, 202, 204, 405))
         else:
             self.request('GET', AUTH_ROOT, auth=True, step='sign_in', document=True)
         return self.snapshot()
