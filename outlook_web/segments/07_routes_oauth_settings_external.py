@@ -672,6 +672,12 @@ def api_get_settings():
     settings['external_api_key'] = get_external_api_key()
     # 返回对外 API Key 权限级别（未配置时默认 readonly）
     settings['external_api_key_permission'] = get_external_api_key_permission()
+    # 返回对外 API 分组与邮箱后缀调用范围控制
+    settings['external_api_restrict_groups'] = 'true' if get_external_api_restrict_groups() else 'false'
+    settings['external_api_allowed_group_ids'] = get_external_api_allowed_group_ids()
+    external_allowed_suffixes = get_external_api_allowed_suffixes()
+    settings['external_api_allowed_suffixes'] = ', '.join(external_allowed_suffixes)
+    settings['external_api_allowed_suffix_list'] = external_allowed_suffixes
     # 返回 DuckMail 设置
     settings['duckmail_base_url'] = get_duckmail_base_url()
     settings['duckmail_api_key'] = get_duckmail_api_key()
@@ -1058,6 +1064,45 @@ def api_update_settings():
             return jsonify({'success': False, 'error': '对外 API Key 权限必须是 readonly 或 readwrite'}), 400
         stage_plain('external_api_key_permission', new_permission)
         updated.append('对外 API Key 权限')
+
+    # 更新对外 API 分组限制开关与允许分组列表
+    if 'external_api_restrict_groups' in data:
+        raw_restrict = data.get('external_api_restrict_groups')
+        if isinstance(raw_restrict, bool):
+            restrict_flag = 'true' if raw_restrict else 'false'
+        else:
+            norm_restrict = str(raw_restrict or '').strip().lower()
+            if norm_restrict in ('true', '1', 'yes', 'on'):
+                restrict_flag = 'true'
+            elif norm_restrict in ('false', '0', 'no', 'off', ''):
+                restrict_flag = 'false'
+            else:
+                return jsonify({'success': False, 'error': '对外 API 分组限制开关必须是 true 或 false'}), 400
+        stage_plain('external_api_restrict_groups', restrict_flag)
+        updated.append('对外 API 分组限制开关')
+
+    if 'external_api_allowed_group_ids' in data:
+        try:
+            allowed_group_ids = parse_external_api_allowed_group_ids(
+                data.get('external_api_allowed_group_ids'),
+                strict=True,
+            )
+        except ValueError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 400
+        stage_plain('external_api_allowed_group_ids', json.dumps(allowed_group_ids, ensure_ascii=False))
+        updated.append('对外 API 允许调用分组')
+
+    # 更新对外 API 允许调用邮箱后缀白名单
+    if 'external_api_allowed_suffixes' in data:
+        try:
+            allowed_suffixes = parse_external_api_allowed_suffixes(
+                data.get('external_api_allowed_suffixes'),
+                strict=True,
+            )
+        except ValueError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 400
+        stage_plain('external_api_allowed_suffixes', ','.join(allowed_suffixes))
+        updated.append('对外 API 允许调用邮箱后缀' if allowed_suffixes else '对外 API 允许调用邮箱后缀（不限）')
 
     # 更新 DuckMail 设置
     if 'duckmail_base_url' in data:
@@ -1520,6 +1565,9 @@ def api_external_get_emails():
     account = resolve_account_for_email_api(email_addr)
     if not account:
         return jsonify({'success': False, 'error': '邮箱账号不存在'}), 404
+    allowed, deny_reason = check_external_api_account_access(account, email_addr=email_addr)
+    if not allowed:
+        return jsonify({'success': False, 'error': deny_reason, 'code': 'EXTERNAL_API_SCOPE_DENIED'}), 403
 
     # 获取代理设置：账号级配置优先，未配置时继承分组代理
     proxy_url = get_account_proxy_url(account)
@@ -1618,6 +1666,22 @@ def api_external_upload_outlook():
         }]
     else:
         return jsonify({'success': False, 'error': '请求体需包含 email/password 或非空 accounts 数组'}), 400
+
+    policy = get_external_api_scope_policy()
+    if policy.get('allowed_suffixes'):
+        blocked_emails = [
+            str(item.get('email') or '').strip()
+            for item in items
+            if str(item.get('email') or '').strip()
+            and not is_email_suffix_allowed_for_external_api(str(item.get('email') or ''), policy)
+        ]
+        if blocked_emails:
+            return jsonify({
+                'success': False,
+                'error': '部分或全部上传邮箱的后缀未在对外 API 允许调用的后缀白名单中',
+                'code': 'EXTERNAL_API_SCOPE_DENIED',
+                'blocked_count': len(blocked_emails),
+            }), 403
 
     summary = add_upload_accounts_bulk(items)
     return jsonify({'success': True, **summary})

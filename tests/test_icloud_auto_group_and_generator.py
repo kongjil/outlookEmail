@@ -125,6 +125,7 @@ def icloud_client(tmp_path, monkeypatch):
     database = str(tmp_path / 'app.db')
     monkeypatch.setattr(web, 'DATABASE', database)
     monkeypatch.setattr(web.icloud_manager, 'database', database)
+    monkeypatch.setattr(web.icloud_manager, 'stopped', threading.Event())
     monkeypatch.setattr(web, 'icloud_wake', lambda _: None)
     monkeypatch.setattr(web.icloud_manager, 'schedule', lambda _: False)
     network = Mock(side_effect=AssertionError('offline test must not connect to IMAP'))

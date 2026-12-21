@@ -2466,6 +2466,13 @@ def api_external_get_emails_v2():
     account = resolve_account_for_email_api(email_addr)
     if not account:
         return jsonify({'success': False, 'error': '邮箱账号不存在'}), 404
+    allowed, deny_reason = check_external_api_account_access(account, email_addr=email_addr)
+    if not allowed:
+        return jsonify({
+            'success': False,
+            'error': deny_reason,
+            'code': 'EXTERNAL_API_SCOPE_DENIED',
+        }), 403
     result = fetch_account_emails(account, folder, skip, top)
     if result.get('success'):
         if subject_contains or from_contains or keyword:

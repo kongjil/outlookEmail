@@ -2820,3 +2820,101 @@
                 display: none;
             }
         }
+
+        .external-api-scope-box {
+            margin-top: 10px;
+            padding: 12px;
+            border: 1px solid var(--border-color, #e5e7eb);
+            border-radius: 8px;
+            background: var(--bg-secondary, #f9fafb);
+        }
+
+        .external-api-scope-box[hidden] {
+            display: none;
+        }
+
+        .external-api-scope-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 10px;
+            flex-wrap: wrap;
+        }
+
+        .external-api-scope-toolbar-actions {
+            display: flex;
+            gap: 6px;
+        }
+
+        .external-api-group-list {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            max-height: 220px;
+            overflow-y: auto;
+        }
+
+        .external-api-group-option {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 10px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 13px;
+            transition: background-color 0.15s ease;
+        }
+
+        .external-api-group-option:hover {
+            background: rgba(99, 102, 241, 0.08);
+        }
+
+        .external-api-group-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 3px;
+            flex: 0 0 auto;
+        }
+
+        .external-api-group-name {
+            flex: 1;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .external-api-group-meta {
+            font-size: 11px;
+            color: #6b7280;
+            flex: 0 0 auto;
+        }
+
+        .external-api-suffix-presets {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-bottom: 8px;
+        }
+
+        .external-api-suffix-chip {
+            padding: 4px 10px;
+            border-radius: 999px;
+            border: 1px solid var(--border-color, #d1d5db);
+            background: var(--bg-primary, #ffffff);
+            color: inherit;
+            font-size: 12px;
+            cursor: pointer;
+            transition: all 0.15s ease;
+        }
+
+        .external-api-suffix-chip:hover {
+            border-color: #6366f1;
+        }
+
+        .external-api-suffix-chip.is-active {
+            background: #1a1a1a;
+            color: #ffffff;
+            border-color: #1a1a1a;
+        }

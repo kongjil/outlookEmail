@@ -3871,12 +3871,205 @@ def get_external_api_key() -> str:
 
 
 EXTERNAL_API_KEY_PERMISSIONS = ('readonly', 'readwrite')
+EXTERNAL_API_SUFFIX_PATTERN = re.compile(
+    r'^(?:\*\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$'
+)
 
 
 def get_external_api_key_permission() -> str:
     """获取对外 API Key 权限级别（非法值与未配置均按只读兜底）"""
     permission = str(get_setting('external_api_key_permission', 'readonly') or '').strip().lower()
     return permission if permission in EXTERNAL_API_KEY_PERMISSIONS else 'readonly'
+
+
+def get_external_api_restrict_groups() -> bool:
+    """是否限制对外 API 仅可调用指定分组（默认关闭以保持向后兼容）"""
+    return str(get_setting('external_api_restrict_groups', 'false') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def parse_external_api_allowed_group_ids(raw_value: Any, *, strict: bool = False) -> List[int]:
+    """解析对外 API 允许调用的分组 ID 列表，去重并保序。"""
+    if raw_value is None or raw_value == '':
+        return []
+    items: Any = raw_value
+    if isinstance(raw_value, str):
+        text = raw_value.strip()
+        if not text:
+            return []
+        if text.startswith('['):
+            try:
+                items = json.loads(text)
+            except Exception:
+                if strict:
+                    raise ValueError('对外 API 允许调用分组格式无效') from None
+                return []
+        else:
+            items = [part.strip() for part in re.split(r'[,，;\s]+', text) if part.strip()]
+    if not isinstance(items, (list, tuple, set)):
+        if strict:
+            raise ValueError('对外 API 允许调用分组必须为整数数组')
+        return []
+
+    result: List[int] = []
+    seen = set()
+    for item in items:
+        if isinstance(item, bool):
+            if strict:
+                raise ValueError('对外 API 允许调用分组包含无效编号')
+            continue
+        try:
+            gid = int(item)
+        except (TypeError, ValueError):
+            if strict:
+                raise ValueError('对外 API 允许调用分组包含无效编号') from None
+            continue
+        if gid <= 0:
+            if strict:
+                raise ValueError('对外 API 允许调用分组编号必须大于 0')
+            continue
+        if gid not in seen:
+            seen.add(gid)
+            result.append(gid)
+    return result
+
+
+def get_external_api_allowed_group_ids() -> List[int]:
+    """读取已保存的对外 API 允许调用分组 ID 列表。"""
+    return parse_external_api_allowed_group_ids(get_setting('external_api_allowed_group_ids', '[]'), strict=False)
+
+
+def normalize_external_api_email_suffix(raw_token: Any) -> str:
+    """规范化单个邮箱后缀（支持 outlook.com / @outlook.uk / *.example.com）。"""
+    token = str(raw_token or '').strip().lower()
+    if not token:
+        return ''
+    if token.startswith('@'):
+        token = token[1:].strip()
+    if token.startswith('*.'):
+        pass
+    else:
+        token = token.lstrip('.')
+    token = token.rstrip('.')
+    return token
+
+
+def parse_external_api_allowed_suffixes(raw_value: Any, *, strict: bool = False) -> List[str]:
+    """解析对外 API 允许调用的邮箱后缀白名单（支持逗号、分号、斜杠、换行、空格或数组）。"""
+    if raw_value is None or raw_value == '':
+        return []
+    if isinstance(raw_value, str):
+        tokens = [part.strip() for part in re.split(r'[,，;；/\r\n\s]+', raw_value) if part.strip()]
+    elif isinstance(raw_value, (list, tuple, set)):
+        tokens = []
+        for entry in raw_value:
+            if isinstance(entry, str):
+                tokens.extend([part.strip() for part in re.split(r'[,，;；/\r\n\s]+', entry) if part.strip()])
+            elif entry is not None:
+                if strict:
+                    raise ValueError('对外 API 邮箱后缀格式无效')
+    else:
+        if strict:
+            raise ValueError('对外 API 邮箱后缀格式无效')
+        return []
+
+    result: List[str] = []
+    seen = set()
+    for raw_token in tokens:
+        normalized = normalize_external_api_email_suffix(raw_token)
+        if not normalized:
+            continue
+        if not EXTERNAL_API_SUFFIX_PATTERN.match(normalized):
+            if strict:
+                raise ValueError(f'邮箱后缀「{raw_token}」格式无效，请输入有效域名后缀（如 outlook.com、outlook.uk、icloud.com）')
+            continue
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+    return result
+
+
+def get_external_api_allowed_suffixes() -> List[str]:
+    """读取已保存的对外 API 允许调用邮箱后缀列表（空列表表示不限制后缀）。"""
+    return parse_external_api_allowed_suffixes(get_setting('external_api_allowed_suffixes', ''), strict=False)
+
+
+def extract_email_domain(email_addr: str) -> str:
+    """提取邮箱地址的小写域名部分。"""
+    text = str(email_addr or '').strip().lower()
+    if '@' not in text:
+        return ''
+    return text.rsplit('@', 1)[1].strip().rstrip('.')
+
+
+def get_external_api_scope_policy() -> Dict[str, Any]:
+    """返回当前对外 API 的分组与邮箱后缀访问控制策略快照。"""
+    restrict_groups = get_external_api_restrict_groups()
+    allowed_group_ids = get_external_api_allowed_group_ids() if restrict_groups else []
+    allowed_suffixes = get_external_api_allowed_suffixes()
+    return {
+        'restrict_groups': restrict_groups,
+        'allowed_group_ids': allowed_group_ids,
+        'allowed_group_id_set': set(allowed_group_ids) if restrict_groups else None,
+        'allowed_suffixes': allowed_suffixes,
+    }
+
+
+def is_group_allowed_for_external_api(group_id: Any, policy: Optional[Dict[str, Any]] = None) -> bool:
+    """判断指定分组是否允许被对外 API 调用。"""
+    effective = policy if policy is not None else get_external_api_scope_policy()
+    if not effective.get('restrict_groups'):
+        return True
+    allowed_set = effective.get('allowed_group_id_set')
+    if not allowed_set:
+        return False
+    try:
+        gid = int(group_id)
+    except (TypeError, ValueError):
+        return False
+    return gid in allowed_set
+
+
+def is_email_suffix_allowed_for_external_api(email_addr: str, policy: Optional[Dict[str, Any]] = None) -> bool:
+    """判断指定邮箱地址的后缀是否允许被对外 API 调用。"""
+    effective = policy if policy is not None else get_external_api_scope_policy()
+    allowed_suffixes = effective.get('allowed_suffixes') or []
+    if not allowed_suffixes:
+        return True
+    domain = extract_email_domain(email_addr)
+    if not domain:
+        return False
+    for suffix in allowed_suffixes:
+        if suffix.startswith('*.'):
+            base = suffix[1:]  # '.example.com'
+            if domain.endswith(base) and len(domain) > len(base):
+                return True
+        elif domain == suffix:
+            return True
+    return False
+
+
+def check_external_api_account_access(
+    account: Optional[Dict[str, Any]],
+    email_addr: str = '',
+    policy: Optional[Dict[str, Any]] = None,
+) -> tuple[bool, str]:
+    """校验单个邮箱账号是否满足对外 API 的分组与后缀访问范围。"""
+    effective = policy if policy is not None else get_external_api_scope_policy()
+    if effective.get('restrict_groups'):
+        group_id = account.get('group_id') if isinstance(account, dict) else None
+        if not is_group_allowed_for_external_api(group_id, effective):
+            return False, '该邮箱所属分组未授权给对外 API 调用'
+    if effective.get('allowed_suffixes'):
+        target_email = str(
+            email_addr
+            or (account.get('icloud_address') if isinstance(account, dict) else '')
+            or (account.get('matched_alias') if isinstance(account, dict) else '')
+            or (account.get('email') if isinstance(account, dict) else '')
+        ).strip()
+        if not is_email_suffix_allowed_for_external_api(target_email, effective):
+            domain = extract_email_domain(target_email) or '未知'
+            return False, f'邮箱后缀 @{domain} 未在对外 API 允许调用的后缀白名单中'
+    return True, ''
 
 
 def get_duckmail_base_url() -> str:

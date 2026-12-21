@@ -915,25 +915,82 @@ def api_reorder_accounts():
 @csrf_exempt
 @api_key_required
 def api_external_get_accounts():
-    """对外 API：通过 API Key 获取邮箱账号列表"""
+    """对外 API：通过 API Key 获取邮箱账号列表（受对外 API 分组与后缀范围约束）"""
+    policy = get_external_api_scope_policy()
     group_id = request.args.get('group_id', type=int)
+    include_icloud_managed = str(request.args.get('include_icloud_managed', '') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+    raw_suffix_filter = str(request.args.get('suffix', '') or '').strip()
+    try:
+        query_suffixes = parse_external_api_allowed_suffixes(raw_suffix_filter, strict=True) if raw_suffix_filter else []
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    query_suffix_policy = {'allowed_suffixes': query_suffixes} if query_suffixes else None
+
+    if group_id is not None and not is_group_allowed_for_external_api(group_id, policy):
+        return jsonify({
+            'success': False,
+            'error': f'分组 {group_id} 未授权给对外 API 调用',
+            'code': 'EXTERNAL_API_SCOPE_DENIED',
+        }), 403
+
     accounts = load_accounts(group_id, include_descendants=False)
 
     safe_accounts = []
     for acc in accounts:
-        safe_accounts.append(
-            serialize_account_summary(
-                acc,
-                {},
-                include_client_meta=False,
-                include_imap_meta=False
-            )
+        if not is_group_allowed_for_external_api(acc.get('group_id'), policy):
+            continue
+        email_val = str(acc.get('email') or '').strip()
+        if not is_email_suffix_allowed_for_external_api(email_val, policy):
+            continue
+        if query_suffix_policy and not is_email_suffix_allowed_for_external_api(email_val, query_suffix_policy):
+            continue
+        summary = serialize_account_summary(
+            acc,
+            {},
+            include_client_meta=False,
+            include_imap_meta=False
         )
+        if policy.get('allowed_suffixes') and isinstance(summary.get('aliases'), list):
+            filtered_aliases = [
+                alias for alias in summary['aliases']
+                if is_email_suffix_allowed_for_external_api(str(alias or ''), policy)
+            ]
+            summary['aliases'] = filtered_aliases
+            summary['alias_count'] = len(filtered_aliases)
+        safe_accounts.append(summary)
+
+    if include_icloud_managed:
+        store = icloud_store()
+        for item in store.list_managed_mailboxes(group_id=group_id):
+            if not item.get('usable'):
+                continue
+            if not is_group_allowed_for_external_api(item.get('mailbox_group_id'), policy):
+                continue
+            addr = str(item.get('address') or '').strip()
+            if not is_email_suffix_allowed_for_external_api(addr, policy):
+                continue
+            if query_suffix_policy and not is_email_suffix_allowed_for_external_api(addr, query_suffix_policy):
+                continue
+            safe_accounts.append({
+                'id': item.get('mailbox_account_id'),
+                'icloud_alias_id': item.get('id'),
+                'email': addr,
+                'group_id': item.get('mailbox_group_id'),
+                'group_name': item.get('mailbox_group_name') or '',
+                'group_color': item.get('mailbox_group_color') or '#6366f1',
+                'remark': item.get('note') or '',
+                'label': item.get('label') or '',
+                'forward_to': item.get('forward_to') or '',
+                'status': 'active',
+                'account_type': 'icloud_hme',
+                'provider': 'icloud',
+                'is_icloud_managed': True,
+            })
 
     return jsonify({
         'success': True,
         'total': len(safe_accounts),
-        'accounts': safe_accounts
+        'accounts': safe_accounts,
     })
 
 
@@ -974,6 +1031,14 @@ def api_external_import_accounts():
     if is_temp_group_row(group):
         return jsonify({'success': False, 'error': '不能导入正式账号到临时邮箱系统分组'}), 400
 
+    policy = get_external_api_scope_policy()
+    if not is_group_allowed_for_external_api(group_id, policy):
+        return jsonify({
+            'success': False,
+            'error': f'分组 {group_id} 未授权给对外 API 调用',
+            'code': 'EXTERNAL_API_SCOPE_DENIED',
+        }), 403
+
     imap_host = (data.get('imap_host', '') or '').strip()
     try:
         imap_port = int(data.get('imap_port', 993) or 993)
@@ -988,12 +1053,28 @@ def api_external_import_accounts():
 
     parsed_accounts = []
     invalid_count = 0
+    blocked_count = 0
     for line in lines:
         parsed = parse_account_import(line, account_format, provider, imap_host, imap_port)
         if parsed:
-            parsed_accounts.append(parsed)
+            if not is_email_suffix_allowed_for_external_api(parsed.get('email', ''), policy):
+                blocked_count += 1
+            else:
+                parsed_accounts.append(parsed)
         else:
             invalid_count += 1
+
+    if blocked_count > 0 and not parsed_accounts:
+        return jsonify({
+            'success': False,
+            'error': '待导入邮箱的后缀均未在对外 API 允许调用的后缀白名单中',
+            'code': 'EXTERNAL_API_SCOPE_DENIED',
+            'added_count': 0,
+            'skipped_count': 0,
+            'invalid_count': invalid_count,
+            'blocked_count': blocked_count,
+            'tagged_count': 0,
+        }), 403
 
     result = add_accounts_bulk(
         parsed_accounts,
@@ -1014,22 +1095,28 @@ def api_external_import_accounts():
     )
 
     if added_count > 0:
-        return jsonify({
+        resp_body = {
             'success': True,
             'message': f'成功导入 {added_count} 个账号',
             'added_count': added_count,
             'skipped_count': skipped_count,
             'invalid_count': invalid_count,
             'tagged_count': tagged_count,
-        })
-    return jsonify({
+        }
+        if blocked_count > 0:
+            resp_body['blocked_count'] = blocked_count
+        return jsonify(resp_body)
+    err_body = {
         'success': False,
         'error': '没有新账号被导入（可能格式错误或已存在）',
         'added_count': added_count,
         'skipped_count': skipped_count,
         'invalid_count': invalid_count,
         'tagged_count': tagged_count,
-    }), 400
+    }
+    if blocked_count > 0:
+        err_body['blocked_count'] = blocked_count
+    return jsonify(err_body), 400
 
 
 @app.route('/api/external/accounts/email/<email_addr>', methods=['DELETE'])
@@ -1051,6 +1138,13 @@ def api_external_delete_account_by_email(email_addr):
         return jsonify({'success': False, 'error': f'邮箱账号 {email_addr} 不存在'}), 404
 
     stored_email = account.get('email', email_addr)
+    allowed, deny_reason = check_external_api_account_access(account, email_addr=stored_email)
+    if not allowed:
+        return jsonify({
+            'success': False,
+            'error': deny_reason,
+            'code': 'EXTERNAL_API_SCOPE_DENIED',
+        }), 403
     if not delete_account_by_email(stored_email):
         return jsonify({'success': False, 'error': '删除失败'}), 500
 
@@ -1087,19 +1181,36 @@ def api_external_batch_update_account_group():
     if group.get('is_system'):
         return jsonify({'success': False, 'error': '不能移动到系统分组'}), 400
 
+    policy = get_external_api_scope_policy()
+    if not is_group_allowed_for_external_api(group_id, policy):
+        return jsonify({
+            'success': False,
+            'error': f'目标分组 {group_id} 未授权给对外 API 调用',
+            'code': 'EXTERNAL_API_SCOPE_DENIED',
+        }), 403
+
     db = get_db()
     try:
-        updated_count = 0
+        matched_rows = []
         for chunk_ids in chunk_account_ids(account_ids, 500):
             placeholders = ','.join('?' * len(chunk_ids))
-            updated_count += int(
+            matched_rows.extend(
                 db.execute(
-                    f'SELECT COUNT(*) AS count FROM accounts WHERE id IN ({placeholders})',
+                    f'SELECT id, email, group_id FROM accounts WHERE id IN ({placeholders})',
                     chunk_ids,
-                ).fetchone()['count']
+                ).fetchall()
             )
+        updated_count = len(matched_rows)
         if not updated_count:
             return jsonify({'success': False, 'error': '没有匹配的账号'}), 400
+        for row in matched_rows:
+            allowed, deny_reason = check_external_api_account_access(dict(row), email_addr=row['email'], policy=policy)
+            if not allowed:
+                return jsonify({
+                    'success': False,
+                    'error': deny_reason,
+                    'code': 'EXTERNAL_API_SCOPE_DENIED',
+                }), 403
         for chunk_ids in chunk_account_ids(account_ids, 500):
             placeholders = ','.join('?' * len(chunk_ids))
             db.execute(
@@ -1158,14 +1269,31 @@ def api_external_get_project(project_key):
 @csrf_exempt
 @api_key_required
 def api_external_get_project_accounts(project_key):
-    """对外 API：查询项目邮箱池（支持 status/group_id/provider/keyword 过滤）"""
+    """对外 API：查询项目邮箱池（支持 status/group_id/provider/keyword 过滤，受对外 API 分组与后缀范围约束）"""
+    policy = get_external_api_scope_policy()
     status = request.args.get('status', '').strip()
     group_id = request.args.get('group_id', type=int)
     provider = request.args.get('provider', '').strip()
     keyword = request.args.get('keyword', '').strip()
+    if group_id is not None and not is_group_allowed_for_external_api(group_id, policy):
+        return jsonify({
+            'success': False,
+            'error': f'分组 {group_id} 未授权给对外 API 调用',
+            'code': 'EXTERNAL_API_SCOPE_DENIED',
+        }), 403
     result = load_project_accounts(project_key, status=status, group_id=group_id, provider=provider, keyword=keyword)
     if not result:
         return jsonify({'success': False, 'error': '项目不存在'}), 404
+    if policy.get('restrict_groups') or policy.get('allowed_suffixes'):
+        filtered_accounts = [
+            item for item in result.get('accounts', [])
+            if is_group_allowed_for_external_api(item.get('group_id'), policy)
+            and is_email_suffix_allowed_for_external_api(
+                str(item.get('email') or item.get('normalized_email') or ''),
+                policy,
+            )
+        ]
+        result = dict(result, accounts=filtered_accounts)
     return jsonify({
         'success': True,
         'total': len(result['accounts']),
@@ -1226,7 +1354,7 @@ def _parse_project_account_locator(data):
 @csrf_exempt
 @api_key_write_required
 def api_external_start_project():
-    """对外 API：启动/同步项目（需读写权限）"""
+    """对外 API：启动/同步项目（需读写权限；受对外 API 分组范围约束）"""
     data = get_request_json_dict()
     if data is None:
         return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
@@ -1237,6 +1365,30 @@ def api_external_start_project():
     group_ids = data.get('group_ids', []) if group_ids_provided else None
     use_alias_email_provided = 'use_alias_email' in data
     use_alias_email = data.get('use_alias_email') if use_alias_email_provided else None
+
+    policy = get_external_api_scope_policy()
+    if policy.get('restrict_groups'):
+        allowed_gids = policy.get('allowed_group_ids') or []
+        allowed_set = policy.get('allowed_group_id_set') or set()
+        if not allowed_gids:
+            return jsonify({
+                'success': False,
+                'error': '对外 API 已开启分组限制，但尚未勾选任何允许调用的分组',
+                'code': 'EXTERNAL_API_SCOPE_DENIED',
+            }), 403
+        normalized_req_gids = normalize_project_group_ids(group_ids) if group_ids_provided else []
+        if normalized_req_gids:
+            disallowed = [gid for gid in normalized_req_gids if gid not in allowed_set]
+            if disallowed:
+                return jsonify({
+                    'success': False,
+                    'error': f'请求的分组 {disallowed} 未授权给对外 API 调用',
+                    'code': 'EXTERNAL_API_SCOPE_DENIED',
+                }), 403
+            group_ids = normalized_req_gids
+        else:
+            group_ids = list(allowed_gids)
+            group_ids_provided = True
 
     try:
         project = start_project(
@@ -1268,7 +1420,7 @@ def api_external_start_project():
 @csrf_exempt
 @api_key_write_required
 def api_external_claim_project_account(project_key):
-    """对外 API：随机领取一个项目邮箱（需读写权限）"""
+    """对外 API：随机领取一个项目邮箱（需读写权限；受对外 API 分组与后缀范围约束）"""
     data = get_request_json_dict()
     if data is None:
         return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
@@ -1279,8 +1431,16 @@ def api_external_claim_project_account(project_key):
     if not get_project_by_key(project_key):
         return jsonify({'success': False, 'error': '项目不存在'}), 404
 
+    policy = get_external_api_scope_policy()
     try:
-        account = claim_project_account(project_key, caller_id, task_id, lease_seconds)
+        account = claim_project_account(
+            project_key,
+            caller_id,
+            task_id,
+            lease_seconds,
+            allowed_group_ids=policy.get('allowed_group_id_set'),
+            allowed_suffixes=policy.get('allowed_suffixes') or None,
+        )
     except ValueError as exc:
         return jsonify({'success': False, 'error': str(exc)}), 400
     except Exception as exc:
@@ -1387,6 +1547,63 @@ def api_external_release_project_account(project_key):
     return jsonify({'success': False, 'error': '项目账号状态不匹配'}), 400
 
 
+def _check_external_project_locator_scope(project_key, account_id, project_account_id, email):
+    """校验对外项目单账号操作是否处于允许调用的分组与后缀范围内。"""
+    policy = get_external_api_scope_policy()
+    if not policy.get('restrict_groups') and not policy.get('allowed_suffixes'):
+        return None
+    db = get_db()
+    project = get_project_by_key(project_key, db=db)
+    if not project:
+        return None
+    row = None
+    if project_account_id is not None:
+        row = db.execute(
+            '''
+            SELECT pa.normalized_email, pa.source_group_id, a.email, a.group_id
+            FROM project_accounts pa
+            LEFT JOIN accounts a ON a.id = pa.account_id
+            WHERE pa.project_id = ? AND pa.id = ?
+            LIMIT 1
+            ''',
+            (project['id'], project_account_id),
+        ).fetchone()
+    elif email:
+        row = db.execute(
+            '''
+            SELECT pa.normalized_email, pa.source_group_id, a.email, a.group_id
+            FROM project_accounts pa
+            LEFT JOIN accounts a ON a.id = pa.account_id
+            WHERE pa.project_id = ? AND LOWER(pa.normalized_email) = LOWER(?)
+            LIMIT 1
+            ''',
+            (project['id'], email),
+        ).fetchone()
+    elif account_id is not None:
+        row = db.execute(
+            '''
+            SELECT pa.normalized_email, pa.source_group_id, a.email, a.group_id
+            FROM project_accounts pa
+            LEFT JOIN accounts a ON a.id = pa.account_id
+            WHERE pa.project_id = ? AND pa.account_id = ?
+            LIMIT 1
+            ''',
+            (project['id'], account_id),
+        ).fetchone()
+    if not row:
+        return None
+    effective_group_id = row['group_id'] if row['group_id'] is not None else row['source_group_id']
+    effective_email = str(row['normalized_email'] or row['email'] or '').strip()
+    allowed, deny_reason = check_external_api_account_access(
+        {'group_id': effective_group_id, 'email': effective_email},
+        email_addr=effective_email,
+        policy=policy,
+    )
+    if not allowed:
+        return jsonify({'success': False, 'error': deny_reason, 'code': 'EXTERNAL_API_SCOPE_DENIED'}), 403
+    return None
+
+
 @app.route('/api/external/projects/<project_key>/reset-failed', methods=['POST'])
 @csrf_exempt
 @api_key_write_required
@@ -1400,6 +1617,9 @@ def api_external_reset_project_failed(project_key):
     account_id, project_account_id, email, error_response = _parse_project_account_locator(data)
     if error_response:
         return error_response
+    scope_error = _check_external_project_locator_scope(project_key, account_id, project_account_id, email)
+    if scope_error:
+        return scope_error
 
     if reset_project_account_failed(
         project_key,
@@ -1431,6 +1651,9 @@ def api_external_remove_project_account(project_key):
     account_id, project_account_id, email, error_response = _parse_project_account_locator(data)
     if error_response:
         return error_response
+    scope_error = _check_external_project_locator_scope(project_key, account_id, project_account_id, email)
+    if scope_error:
+        return scope_error
 
     if remove_project_account(
         project_key,
@@ -1462,6 +1685,9 @@ def api_external_restore_project_account(project_key):
     account_id, project_account_id, email, error_response = _parse_project_account_locator(data)
     if error_response:
         return error_response
+    scope_error = _check_external_project_locator_scope(project_key, account_id, project_account_id, email)
+    if scope_error:
+        return scope_error
 
     if restore_project_account(
         project_key,

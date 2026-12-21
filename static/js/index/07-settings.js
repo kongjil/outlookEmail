@@ -660,6 +660,142 @@
             showToast('已生成随机 API Key，请保存设置', 'success');
         }
 
+        const EXTERNAL_API_SUFFIX_PRESETS = [
+            'outlook.com', 'hotmail.com', 'live.com', 'outlook.uk', 'outlook.jp', 'outlook.de',
+            'icloud.com', 'me.com', 'gmail.com', 'qq.com', '163.com', '126.com', 'aliyun.com',
+        ];
+
+        function parseExternalApiSuffixInput(rawText) {
+            const tokens = String(rawText || '').split(/[,，;；/\r\n\s]+/);
+            const seen = new Set();
+            const list = [];
+            tokens.forEach(raw => {
+                let token = String(raw || '').trim().toLowerCase();
+                if (!token) return;
+                if (token.startsWith('@')) token = token.slice(1).trim();
+                if (!token.startsWith('*.')) token = token.replace(/^\.+/, '');
+                token = token.replace(/\.+$/, '');
+                if (token && !seen.has(token)) {
+                    seen.add(token);
+                    list.push(token);
+                }
+            });
+            return list;
+        }
+
+        function getSelectedExternalApiGroupIds() {
+            return Array.from(document.querySelectorAll('#settingsExternalApiGroupList .external-api-group-checkbox:checked'))
+                .map(el => parseInt(el.value, 10))
+                .filter(id => Number.isFinite(id) && id > 0);
+        }
+
+        function updateExternalApiGroupSummary() {
+            const summary = document.getElementById('settingsExternalApiGroupSummary');
+            if (!summary) return;
+            const total = document.querySelectorAll('#settingsExternalApiGroupList .external-api-group-checkbox').length;
+            const selectedCount = getSelectedExternalApiGroupIds().length;
+            summary.textContent = selectedCount > 0
+                ? `已允许 ${selectedCount} / ${total} 个分组（未勾选的分组对外 API 将返回 403 拒绝）`
+                : `当前未勾选任何分组（开启限制后将拒绝全部对外 API 分组调用）`;
+        }
+
+        function renderExternalApiGroupScopeList(selectedGroupIds = []) {
+            const container = document.getElementById('settingsExternalApiGroupList');
+            if (!container) return;
+            const selectedSet = new Set(
+                (Array.isArray(selectedGroupIds) ? selectedGroupIds : [])
+                    .map(id => Number(id))
+                    .filter(id => Number.isFinite(id) && id > 0)
+            );
+            const rawGroups = Array.isArray(groups) ? groups : [];
+            const orderedGroups = (typeof flattenGroupTree === 'function' && typeof buildGroupTree === 'function')
+                ? flattenGroupTree(buildGroupTree(rawGroups))
+                : rawGroups;
+            const selectableGroups = orderedGroups.filter(group => {
+                if (typeof isSystemGroup === 'function') return !isSystemGroup(group);
+                return !(group && (group.is_system === 1 || group.name === '临时邮箱'));
+            });
+
+            if (!selectableGroups.length) {
+                container.innerHTML = '<div class="form-hint">暂无可选分组</div>';
+                updateExternalApiGroupSummary();
+                return;
+            }
+
+            container.innerHTML = selectableGroups.map(group => {
+                const gid = Number(group.id);
+                const level = typeof normalizeGroupLevel === 'function' ? normalizeGroupLevel(group) : Number(group.level || 1);
+                const paddingLeft = 10 + Math.max(0, level - 1) * 16;
+                const color = typeof sanitizeCssColor === 'function' ? sanitizeCssColor(group.color, '#666666') : (group.color || '#666666');
+                const label = typeof getGroupOptionLabel === 'function' ? getGroupOptionLabel(group) : String(group.name || '');
+                const count = group.account_count ?? 0;
+                const checked = selectedSet.has(gid) ? 'checked' : '';
+                return `
+                    <label class="external-api-group-option" style="padding-left: ${paddingLeft}px;">
+                        <input type="checkbox" class="external-api-group-checkbox" value="${gid}" ${checked} onchange="updateExternalApiGroupSummary()">
+                        <span class="external-api-group-dot" style="background-color: ${color};"></span>
+                        <span class="external-api-group-name">${escapeHtml(label)}</span>
+                        <span class="external-api-group-meta">ID:${gid} · ${count}</span>
+                    </label>
+                `;
+            }).join('');
+            updateExternalApiGroupSummary();
+        }
+
+        function syncExternalApiScopeUI() {
+            const restrictCheckbox = document.getElementById('settingsExternalApiRestrictGroups');
+            const wrap = document.getElementById('settingsExternalApiGroupWrap');
+            if (!restrictCheckbox || !wrap) return;
+            wrap.hidden = !restrictCheckbox.checked;
+            updateExternalApiGroupSummary();
+        }
+
+        function selectAllExternalApiGroups(checked) {
+            document.querySelectorAll('#settingsExternalApiGroupList .external-api-group-checkbox').forEach(cb => {
+                cb.checked = !!checked;
+            });
+            updateExternalApiGroupSummary();
+        }
+
+        function renderExternalApiSuffixPresets() {
+            const container = document.getElementById('settingsExternalApiSuffixPresets');
+            if (!container) return;
+            container.innerHTML = EXTERNAL_API_SUFFIX_PRESETS.map(suffix => `
+                <button type="button" class="external-api-suffix-chip" data-suffix="${escapeHtml(suffix)}"
+                        onclick="toggleExternalApiSuffixPreset('${escapeHtml(suffix)}')">${escapeHtml(suffix)}</button>
+            `).join('');
+        }
+
+        function syncExternalApiSuffixPresetsUI() {
+            const input = document.getElementById('settingsExternalApiAllowedSuffixes');
+            const summary = document.getElementById('settingsExternalApiSuffixSummary');
+            const activeList = parseExternalApiSuffixInput(input?.value || '');
+            const activeSet = new Set(activeList);
+            document.querySelectorAll('#settingsExternalApiSuffixPresets .external-api-suffix-chip').forEach(btn => {
+                btn.classList.toggle('is-active', activeSet.has(btn.dataset.suffix));
+            });
+            if (summary) {
+                summary.textContent = activeList.length
+                    ? `当前仅允许 ${activeList.length} 个后缀被对外 API 调用：${activeList.join(', ')}`
+                    : '当前不限制邮箱后缀（全部后缀均可调用）。';
+            }
+        }
+
+        function toggleExternalApiSuffixPreset(suffix) {
+            const input = document.getElementById('settingsExternalApiAllowedSuffixes');
+            if (!input) return;
+            const current = parseExternalApiSuffixInput(input.value);
+            const target = String(suffix || '').trim().toLowerCase();
+            const idx = current.indexOf(target);
+            if (idx >= 0) {
+                current.splice(idx, 1);
+            } else if (target) {
+                current.push(target);
+            }
+            input.value = current.join(', ');
+            syncExternalApiSuffixPresetsUI();
+        }
+
         // 切换刷新策略
         function toggleRefreshStrategy() {
             const strategy = document.querySelector('input[name="refreshStrategy"]:checked').value;
@@ -1798,6 +1934,18 @@
                     document.getElementById('settingsExternalApiKey').value = data.settings.external_api_key || '';
                     document.getElementById('settingsExternalApiKeyPermission').value =
                         data.settings.external_api_key_permission === 'readwrite' ? 'readwrite' : 'readonly';
+                    const extRestrictEl = document.getElementById('settingsExternalApiRestrictGroups');
+                    if (extRestrictEl) {
+                        extRestrictEl.checked = String(data.settings.external_api_restrict_groups) === 'true';
+                    }
+                    renderExternalApiGroupScopeList(data.settings.external_api_allowed_group_ids || []);
+                    syncExternalApiScopeUI();
+                    const extSuffixesEl = document.getElementById('settingsExternalApiAllowedSuffixes');
+                    if (extSuffixesEl) {
+                        extSuffixesEl.value = data.settings.external_api_allowed_suffixes || '';
+                    }
+                    renderExternalApiSuffixPresets();
+                    syncExternalApiSuffixPresetsUI();
                     document.getElementById('settingsDuckmailBaseUrl').value = data.settings.duckmail_base_url || '';
                     document.getElementById('settingsDuckmailApiKey').value = data.settings.duckmail_api_key || '';
                     document.getElementById('settingsCloudflareAiEnabled').checked = String(data.settings.cloudflare_ai_username_enabled) === 'true';
@@ -1941,6 +2089,9 @@
             settings.gptmail_api_key = apiKey;
             settings.external_api_key = externalApiKey;
             settings.external_api_key_permission = document.getElementById('settingsExternalApiKeyPermission')?.value || 'readonly';
+            settings.external_api_restrict_groups = !!document.getElementById('settingsExternalApiRestrictGroups')?.checked;
+            settings.external_api_allowed_group_ids = getSelectedExternalApiGroupIds();
+            settings.external_api_allowed_suffixes = document.getElementById('settingsExternalApiAllowedSuffixes')?.value.trim() || '';
             settings.duckmail_base_url = document.getElementById('settingsDuckmailBaseUrl').value.trim();
             settings.duckmail_api_key = document.getElementById('settingsDuckmailApiKey').value.trim();
             settings.cloudflare_ai_username_enabled = !!document.getElementById('settingsCloudflareAiEnabled')?.checked;

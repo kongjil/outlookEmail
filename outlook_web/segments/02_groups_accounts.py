@@ -3031,7 +3031,15 @@ def recycle_expired_project_claims(db=None) -> int:
     return recycled
 
 
-def claim_project_account(project_key: str, caller_id: str, task_id: str, lease_seconds: int = 600) -> Optional[Dict[str, Any]]:
+def claim_project_account(
+    project_key: str,
+    caller_id: str,
+    task_id: str,
+    lease_seconds: int = 600,
+    *,
+    allowed_group_ids: Optional[set] = None,
+    allowed_suffixes: Optional[List[str]] = None,
+) -> Optional[Dict[str, Any]]:
     normalized_key = normalize_project_key(project_key)
     if not normalized_key:
         raise ValueError('project_key 不能为空')
@@ -3066,8 +3074,7 @@ def claim_project_account(project_key: str, caller_id: str, task_id: str, lease_
             db.rollback()
             raise ValueError('项目已停用（archived），无法领取项目邮箱')
 
-        row = db.execute(
-            '''
+        sql = '''
             SELECT
                 pa.id AS project_account_id,
                 pa.project_id,
@@ -3101,11 +3108,33 @@ def claim_project_account(project_key: str, caller_id: str, task_id: str, lease_
                       AND pa2.status = 'claiming'
                       AND pa2.id != pa.id
               )
-            ORDER BY pa.updated_at ASC, pa.id ASC
-            LIMIT 1
-            ''',
-            (project['id'],)
-        ).fetchone()
+        '''
+        params: List[Any] = [project['id']]
+        if allowed_group_ids is not None:
+            sorted_gids = sorted(int(gid) for gid in allowed_group_ids)
+            if not sorted_gids:
+                db.rollback()
+                return None
+            placeholders = ','.join('?' * len(sorted_gids))
+            sql += f' AND a.group_id IN ({placeholders})'
+            params.extend(sorted_gids)
+
+        sql += ' ORDER BY pa.updated_at ASC, pa.id ASC'
+        if allowed_suffixes:
+            candidates = db.execute(sql, params).fetchall()
+            suffix_policy = {'allowed_suffixes': list(allowed_suffixes)}
+            row = None
+            for cand in candidates:
+                effective_email = (
+                    cand['normalized_email']
+                    if parse_bool_flag(cand['use_alias_email'], False)
+                    else (cand['email'] or cand['normalized_email'])
+                )
+                if is_email_suffix_allowed_for_external_api(str(effective_email or ''), suffix_policy):
+                    row = cand
+                    break
+        else:
+            row = db.execute(sql + ' LIMIT 1', params).fetchone()
 
         if not row:
             db.rollback()

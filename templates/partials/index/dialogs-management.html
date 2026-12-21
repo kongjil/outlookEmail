@@ -98,6 +98,31 @@
                                     </select>
                                     <div class="form-hint">只读保持现有对外查询与上传暂存能力；读写额外开放正式账号的导入与删除端点。</div>
                                 </div>
+                                <div class="form-group settings-form-span-full">
+                                    <label class="settings-toggle settings-toggle--card">
+                                        <input type="checkbox" id="settingsExternalApiRestrictGroups" onchange="syncExternalApiScopeUI()">
+                                        <span class="form-label">限制对外 API 仅可调用指定分组</span>
+                                    </label>
+                                    <div class="form-hint">关闭时所有分组均可被对外 API 调用；开启后，仅下方勾选的分组允许被外部 API / 注册机查询、领取、拉信或修改，未勾选的分组一律返回 403 拒绝。</div>
+                                    <div class="external-api-scope-box" id="settingsExternalApiGroupWrap" hidden>
+                                        <div class="external-api-scope-toolbar">
+                                            <span class="form-hint" id="settingsExternalApiGroupSummary">已选 0 个分组</span>
+                                            <div class="external-api-scope-toolbar-actions">
+                                                <button type="button" class="btn btn-secondary btn-sm" onclick="selectAllExternalApiGroups(true)">全选</button>
+                                                <button type="button" class="btn btn-secondary btn-sm" onclick="selectAllExternalApiGroups(false)">清空</button>
+                                            </div>
+                                        </div>
+                                        <div class="external-api-group-list" id="settingsExternalApiGroupList"></div>
+                                    </div>
+                                </div>
+                                <div class="form-group settings-form-span-full">
+                                    <label class="form-label" for="settingsExternalApiAllowedSuffixes">对外 API 允许调用的邮箱后缀（白名单）</label>
+                                    <div class="external-api-suffix-presets" id="settingsExternalApiSuffixPresets"></div>
+                                    <textarea class="form-input" id="settingsExternalApiAllowedSuffixes" rows="2"
+                                        placeholder="留空不限制后缀；支持逗号、斜杠(/)或换行分隔，例如：outlook.com, hotmail.com, icloud.com, outlook.uk"
+                                        oninput="syncExternalApiSuffixPresetsUI()"></textarea>
+                                    <div class="form-hint" id="settingsExternalApiSuffixSummary">当前不限制邮箱后缀（全部后缀均可调用）。</div>
+                                </div>
                                 <div class="form-group">
                                     <label class="form-label" for="settingsAppTimezone">时区</label>
                                     <select class="form-select" id="settingsAppTimezone"></select>
