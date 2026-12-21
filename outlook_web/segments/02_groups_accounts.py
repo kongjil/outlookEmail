@@ -2668,7 +2668,40 @@ def get_project_scope_accounts(project_id: int, db=None) -> List[sqlite3.Row]:
         ).fetchall()
 
     if not parse_bool_flag(project_row['use_alias_email'], False):
-        return [dict(row) for row in account_rows]
+        scope_accounts: List[Dict[str, Any]] = []
+        for row in account_rows:
+            scope_accounts.append({
+                'id': row['id'],
+                'email': row['email'],
+                'group_id': row['group_id'],
+            })
+            # 自动纳入该收信底号关联的可用 iCloud 隐私子邮箱，确保 icloud 分组无需手动开 use_alias_email 也能被项目与 API 完整识别
+            managed_rows = database.execute(
+                '''
+                SELECT aa.alias_email
+                FROM account_aliases aa
+                JOIN icloud_hme_aliases h ON h.id = aa.icloud_alias_id
+                JOIN icloud_accounts ia ON ia.id = h.account_id
+                WHERE aa.account_id = ?
+                  AND aa.icloud_alias_id IS NOT NULL
+                  AND h.state = 'active'
+                  AND h.conflict = ''
+                  AND ia.enabled = 1
+                  AND ia.binding_lost = 0
+                ORDER BY aa.id ASC
+                ''',
+                (int(row['id']),),
+            ).fetchall()
+            for managed_row in managed_rows:
+                normalized_alias = normalize_email_address(managed_row['alias_email'])
+                if not normalized_alias:
+                    continue
+                scope_accounts.append({
+                    'id': row['id'],
+                    'email': normalized_alias,
+                    'group_id': row['group_id'],
+                })
+        return scope_accounts
 
     scope_accounts: List[Dict[str, Any]] = []
     for row in account_rows:
@@ -3088,7 +3121,13 @@ def claim_project_account(
                 a.remark,
                 a.status AS account_status,
                 a.provider,
-                a.account_type
+                a.account_type,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM account_aliases aa_m
+                    WHERE aa_m.account_id = pa.account_id
+                      AND LOWER(aa_m.alias_email) = pa.normalized_email
+                      AND aa_m.icloud_alias_id IS NOT NULL
+                ) THEN 1 ELSE 0 END AS is_icloud_managed
             FROM project_accounts pa
             JOIN projects p ON p.id = pa.project_id
             JOIN accounts a ON a.id = pa.account_id
@@ -3104,9 +3143,20 @@ def claim_project_account(
                           AND ia.enabled=1 AND ia.binding_lost=0))
               AND NOT EXISTS (
                     SELECT 1 FROM project_accounts pa2
-                    WHERE pa2.account_id = pa.account_id
-                      AND pa2.status = 'claiming'
+                    WHERE pa2.status = 'claiming'
                       AND pa2.id != pa.id
+                      AND (
+                            pa2.normalized_email = pa.normalized_email
+                            OR (
+                                pa2.account_id = pa.account_id
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM account_aliases aa_ic
+                                    WHERE aa_ic.account_id = pa.account_id
+                                      AND LOWER(aa_ic.alias_email) = pa.normalized_email
+                                      AND aa_ic.icloud_alias_id IS NOT NULL
+                                )
+                            )
+                      )
               )
         '''
         params: List[Any] = [project['id']]
@@ -3127,7 +3177,7 @@ def claim_project_account(
             for cand in candidates:
                 effective_email = (
                     cand['normalized_email']
-                    if parse_bool_flag(cand['use_alias_email'], False)
+                    if (parse_bool_flag(cand['use_alias_email'], False) or bool(cand['is_icloud_managed']))
                     else (cand['email'] or cand['normalized_email'])
                 )
                 if is_email_suffix_allowed_for_external_api(str(effective_email or ''), suffix_policy):
@@ -3183,12 +3233,14 @@ def claim_project_account(
         )
         db.commit()
         use_alias_email = parse_bool_flag(row['use_alias_email'], False)
+        is_icloud_managed = bool(row['is_icloud_managed'])
         return {
             'project_key': normalized_key,
             'project_account_id': row['project_account_id'],
             'account_id': row['account_id'],
-            'email': row['email_snapshot'] if use_alias_email else (row['email'] or row['email_snapshot']),
+            'email': row['email_snapshot'] if (use_alias_email or is_icloud_managed) else (row['email'] or row['email_snapshot']),
             'primary_email': row['email'] or '',
+            'is_icloud_managed': is_icloud_managed,
             'group_id': row['group_id'] if row['group_id'] is not None else row['source_group_id'],
             'provider': row['provider'] or '',
             'account_type': row['account_type'] or '',
@@ -3573,7 +3625,13 @@ def load_project_accounts(project_key: str, status: str = '', group_id: Optional
             a.status AS account_status,
             a.remark,
             g_current.name AS current_group_name,
-            g_source.name AS source_group_name
+            g_source.name AS source_group_name,
+            CASE WHEN EXISTS (
+                SELECT 1 FROM account_aliases aa_m
+                WHERE aa_m.account_id = pa.account_id
+                  AND LOWER(aa_m.alias_email) = pa.normalized_email
+                  AND aa_m.icloud_alias_id IS NOT NULL
+            ) THEN 1 ELSE 0 END AS is_icloud_managed
         FROM project_accounts pa
         LEFT JOIN accounts a ON a.id = pa.account_id
         LEFT JOIN groups g_current ON g_current.id = a.group_id
@@ -3608,11 +3666,13 @@ def load_project_accounts(project_key: str, status: str = '', group_id: Optional
     accounts = []
     use_alias_email = parse_bool_flag(project.get('use_alias_email'), False)
     for row in rows:
+        is_icloud_managed = bool(row['is_icloud_managed'])
         accounts.append({
             'project_account_id': row['project_account_id'],
             'account_id': row['account_id'],
-            'email': row['email_snapshot'] if use_alias_email else (row['current_email'] or row['email_snapshot']),
+            'email': row['email_snapshot'] if (use_alias_email or is_icloud_managed) else (row['current_email'] or row['email_snapshot']),
             'primary_email': row['current_email'] or '',
+            'is_icloud_managed': is_icloud_managed,
             'normalized_email': row['normalized_email'],
             'provider': row['provider'] or '',
             'account_type': row['account_type'] or '',

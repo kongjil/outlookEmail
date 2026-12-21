@@ -62,6 +62,7 @@ def env_client(tmp_path, monkeypatch):
         ic_main = store.save_account({'apple_id': 'apple@example.com', 'region': 'global', 'mailbox_account_id': ic_box['id']})
         store.sync(ic_main['id'], DirectorySnapshot('web', (
             HiddenAddress('h1', 'hidden1@icloud.com', 'receiver@icloud.com', True, '注册1', ''),
+            HiddenAddress('h2', 'hidden2@icloud.com', 'receiver@icloud.com', True, '注册2', ''),
         ), True))
 
     client = web.app.test_client()
@@ -112,19 +113,27 @@ def test_external_accounts_emails_and_writes_enforce_group_and_suffix_policy(env
     })
     assert resp_save.status_code == 200
 
-    # 1. GET /api/external/accounts returns only matching group + suffix
+    # 1. GET /api/external/accounts returns matching group + suffix, INCLUDING active usable iCloud privacy sub-mailboxes by default
     r_list = env_client.get('/api/external/accounts', headers=env_client.ext_headers)
     assert r_list.status_code == 200
     emails = {item['email'] for item in r_list.get_json()['accounts']}
-    assert emails == {'bot2@outlook.uk', 'receiver@icloud.com'}
+    assert emails == {'bot2@outlook.uk', 'receiver@icloud.com', 'hidden1@icloud.com', 'hidden2@icloud.com'}
     assert 'bot5@evil-outlook.com' not in emails
     assert 'private@outlook.com' not in emails
 
-    # Include usable iCloud hidden sub-mailboxes when requested
-    r_with_ic = env_client.get('/api/external/accounts?include_icloud_managed=true', headers=env_client.ext_headers)
-    assert r_with_ic.status_code == 200
-    emails_ic = {item['email'] for item in r_with_ic.get_json()['accounts']}
-    assert 'hidden1@icloud.com' in emails_ic
+    # Opt-out via include_icloud_managed=false excludes managed sub-mailboxes
+    r_without_ic = env_client.get('/api/external/accounts?include_icloud_managed=false', headers=env_client.ext_headers)
+    assert r_without_ic.status_code == 200
+    emails_no_ic = {item['email'] for item in r_without_ic.get_json()['accounts']}
+    assert emails_no_ic == {'bot2@outlook.uk', 'receiver@icloud.com'}
+
+    # GET /api/groups reports icloud_managed_count accurately
+    groups_payload = env_client.get('/api/groups').get_json()['groups']
+    icloud_group_row = next(g for g in groups_payload if g['id'] == env_client.g_icloud)
+    reg_group_row = next(g for g in groups_payload if g['id'] == env_client.g_reg)
+    assert icloud_group_row['account_count'] == 1
+    assert icloud_group_row['icloud_managed_count'] == 2
+    assert reg_group_row['icloud_managed_count'] == 0
 
     # Explicit unauthorized group_id returns 403
     r_bad_grp = env_client.get(f'/api/external/accounts?group_id={env_client.g_priv}', headers=env_client.ext_headers)
@@ -227,6 +236,133 @@ def test_external_projects_respect_group_and_suffix_policy(env_client):
     assert env_client.post('/api/external/projects/start', headers=env_client.ext_headers, json={'project_key': 'none'}).status_code == 403
 
 
+def test_multi_external_api_keys_crud_isolation_and_icloud_project_pool(env_client, monkeypatch):
+    fetch_mock = Mock(return_value={'success': True, 'emails': [], 'method': 'IMAP', 'has_more': False})
+    monkeypatch.setattr(web, 'fetch_account_emails', fetch_mock)
+
+    # Initial list empty with no-store header
+    r_init = env_client.get('/api/external-api-keys')
+    assert r_init.status_code == 200
+    assert 'no-store' in r_init.headers.get('Cache-Control', '')
+    assert r_init.get_json()['keys'] == []
+
+    # Validation checks
+    assert env_client.post('/api/external-api-keys', json={'name': ''}).status_code == 400
+    assert env_client.post('/api/external-api-keys', json={'name': '短Key', 'api_key': '1234'}).status_code == 400
+    assert env_client.post('/api/external-api-keys', json={'name': '重复主Key', 'api_key': API_KEY}).status_code == 400
+    assert env_client.post('/api/external-api-keys', json={'name': '非法权限', 'permission': 'admin'}).status_code == 400
+    assert env_client.post('/api/external-api-keys', json={'name': '非法后缀', 'allowed_suffixes': 'bad_domain'}).status_code == 400
+
+    # Create Key A: readonly, auto-generated key, g_reg only, hotmail.com only
+    r_a = env_client.post('/api/external-api-keys', json={
+        'name': '注册机A-Hotmail只读',
+        'permission': 'readonly',
+        'enabled': True,
+        'restrict_groups': True,
+        'allowed_group_ids': [env_client.g_reg],
+        'allowed_suffixes': 'hotmail.com',
+    })
+    assert r_a.status_code == 200
+    key_a = r_a.get_json()['key']
+    assert len(key_a['api_key']) == 32
+    assert key_a['permission'] == 'readonly'
+    assert key_a['allowed_group_ids'] == [env_client.g_reg]
+    assert key_a['allowed_suffix_list'] == ['hotmail.com']
+
+    # Create Key B: readwrite, custom key, g_icloud only, icloud.com only
+    custom_b = 'icloud-key-custom-00001111'
+    r_b = env_client.post('/api/external-api-keys', json={
+        'name': 'iCloud隐私专用Key',
+        'api_key': custom_b,
+        'permission': 'readwrite',
+        'enabled': True,
+        'restrict_groups': True,
+        'allowed_group_ids': [env_client.g_icloud],
+        'allowed_suffixes': '@icloud.com',
+    })
+    assert r_b.status_code == 200
+    key_b = r_b.get_json()['key']
+    assert key_b['api_key'] == custom_b
+
+    # Duplicate key rejected both in multi-key create and legacy /api/settings
+    assert env_client.post('/api/external-api-keys', json={'name': '重复', 'api_key': custom_b}).status_code == 400
+    assert env_client.put('/api/settings', json={'external_api_key': custom_b}).status_code == 400
+
+    headers_a = {'X-API-Key': key_a['api_key']}
+    headers_b = {'X-API-Key': custom_b}
+
+    # Key A only sees bot3@hotmail.com; forbidden from g_icloud and write endpoints
+    r_a_acc = env_client.get('/api/external/accounts', headers=headers_a)
+    assert r_a_acc.status_code == 200
+    assert {item['email'] for item in r_a_acc.get_json()['accounts']} == {'bot3@hotmail.com'}
+    assert env_client.get(f'/api/external/accounts?group_id={env_client.g_icloud}', headers=headers_a).status_code == 403
+    assert env_client.get('/api/external/emails?email=hidden1@icloud.com', headers=headers_a).status_code == 403
+    assert env_client.post('/api/external/projects/start', headers=headers_a, json={'project_key': 'deny-ro'}).status_code == 403
+
+    # Key B sees receiver + ALL active usable iCloud privacy sub-mailboxes (3 total)
+    r_b_acc = env_client.get(f'/api/external/accounts?group_id={env_client.g_icloud}', headers=headers_b)
+    assert r_b_acc.status_code == 200
+    assert r_b_acc.get_json()['total'] == 3
+    assert {item['email'] for item in r_b_acc.get_json()['accounts']} == {
+        'receiver@icloud.com', 'hidden1@icloud.com', 'hidden2@icloud.com',
+    }
+    assert env_client.get('/api/external/emails?email=hidden1@icloud.com', headers=headers_b).status_code == 200
+    assert env_client.get('/api/external/emails?email=bot3@hotmail.com', headers=headers_b).status_code == 403
+
+    # Key B starts a project WITHOUT use_alias_email=True -> automatically includes all iCloud privacy sub-mailboxes & supports concurrent claims
+    r_start_ic = env_client.post('/api/external/projects/start', headers=headers_b, json={
+        'project_key': 'icloud-auto-pool',
+    })
+    assert r_start_ic.status_code == 200
+    assert r_start_ic.get_json()['data']['group_ids'] == [env_client.g_icloud]
+    assert r_start_ic.get_json()['data']['total_count'] == 3
+
+    r_ic_pool = env_client.get('/api/external/projects/icloud-auto-pool/accounts', headers=headers_b)
+    assert r_ic_pool.status_code == 200
+    assert {item['email'] for item in r_ic_pool.get_json()['data']['accounts']} == {
+        'receiver@icloud.com', 'hidden1@icloud.com', 'hidden2@icloud.com',
+    }
+
+    # Concurrent claim of multiple iCloud addresses in the same group (without releasing first!)
+    claimed_ic = []
+    for idx in range(3):
+        r_c = env_client.post('/api/external/projects/icloud-auto-pool/claim-random', headers=headers_b, json={
+            'caller_id': f'ic-worker-{idx}', 'task_id': f'ic-task-{idx}',
+        })
+        assert r_c.status_code == 200
+        body = r_c.get_json()
+        assert body['success'] is True, body
+        claimed_ic.append(body['data']['email'])
+    assert set(claimed_ic) == {'receiver@icloud.com', 'hidden1@icloud.com', 'hidden2@icloud.com'}
+
+    # last_used_at recorded for both keys
+    keys_after = {item['id']: item for item in env_client.get('/api/external-api-keys').get_json()['keys']}
+    assert keys_after[key_a['id']]['last_used_at'] != ''
+    assert keys_after[key_b['id']]['last_used_at'] != ''
+
+    # Disable Key A -> 401
+    r_dis = env_client.put(f"/api/external-api-keys/{key_a['id']}", json={'enabled': False})
+    assert r_dis.status_code == 200
+    assert r_dis.get_json()['key']['enabled'] is False
+    r_a_disabled = env_client.get('/api/external/accounts', headers=headers_a)
+    assert r_a_disabled.status_code == 401
+
+    # Re-enable Key A & expand suffix to outlook.com + hotmail.com
+    r_upd = env_client.put(f"/api/external-api-keys/{key_a['id']}", json={
+        'enabled': True,
+        'allowed_suffixes': 'outlook.com, hotmail.com',
+    })
+    assert r_upd.status_code == 200
+    r_a_acc2 = env_client.get('/api/external/accounts', headers=headers_a)
+    assert {item['email'] for item in r_a_acc2.get_json()['accounts']} == {'bot1@outlook.com', 'bot3@hotmail.com'}
+
+    # Delete Key A -> 401; legacy key still works with its own policy
+    r_del = env_client.delete(f"/api/external-api-keys/{key_a['id']}")
+    assert r_del.status_code == 200
+    assert env_client.get('/api/external/accounts', headers=headers_a).status_code == 401
+    assert env_client.get('/api/external/accounts', headers=env_client.ext_headers).status_code == 200
+
+
 def test_frontend_settings_js_external_scope_helpers():
     script = r'''
 const fs = require('fs'), vm = require('vm');
@@ -251,9 +387,10 @@ const ctx = {
     },
     escapeHtml: v => String(v ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;'),
     groups: [
-        { id: 1, name: '默认分组', is_system: 0, level: 1, account_count: 2 },
-        { id: 2, name: '临时邮箱', is_system: 1, level: 1, account_count: 5 },
-        { id: 18, name: 'icloud', is_system: 0, level: 2, parent_id: 1, account_count: 1 },
+        { id: 1, name: '默认分组', is_system: 0, level: 1, account_count: 2, icloud_managed_count: 0 },
+        { id: 2, name: '临时邮箱', is_system: 1, level: 1, account_count: 5, icloud_managed_count: 0 },
+        { id: 5, name: '二手号', is_system: 0, level: 1, account_count: 100, icloud_managed_count: 0 },
+        { id: 18, name: 'icloud', is_system: 0, level: 2, parent_id: 1, account_count: 1, icloud_managed_count: 83 },
     ],
     elements, getEl,
 };
@@ -268,7 +405,31 @@ const res = vm.runInContext(`(() => {
     const afterRemove = getEl('settingsExternalApiAllowedSuffixes').value;
     renderExternalApiGroupScopeList([18]);
     const listHtml = getEl('settingsExternalApiGroupList').innerHTML;
-    return { parsed, afterAdd, afterRemove, hasDefault: listHtml.includes('默认分组'), hasTemp: listHtml.includes('临时邮箱'), hasIcloudChecked: listHtml.includes('value="18" checked') };
+    externalApiKeysList = [{
+        id: 7, name: 'iCloud专用', api_key: 'abcdef1234567890abcdef1234567890',
+        permission: 'readwrite', enabled: true, restrict_groups: true,
+        allowed_group_ids: [18], allowed_suffixes: 'icloud.com', allowed_suffix_list: ['icloud.com'],
+        last_used_at: '2026-12-21 19:30:00',
+    }];
+    renderExternalApiKeysList();
+    const cardsMasked = getEl('externalApiKeyList').innerHTML;
+    toggleRevealExternalApiKey(7);
+    const cardsRevealed = getEl('externalApiKeyList').innerHTML;
+    openExternalApiKeyEditor(7);
+    const editorVisible = !getEl('externalApiKeyEditorCard').hidden;
+    const editorGroupHtml = getEl('extKeyGroupList').innerHTML;
+    return {
+        parsed, afterAdd, afterRemove,
+        hasDefault: listHtml.includes('默认分组'),
+        hasTemp: listHtml.includes('临时邮箱'),
+        hasIcloudChecked: listHtml.includes('value="18" checked'),
+        hasIcloudTotalCount: listHtml.includes('ID:18 · 84（含 83 隐私）'),
+        hasSecondHandCount: listHtml.includes('ID:5 · 100'),
+        cardsMaskedHasMask: cardsMasked.includes('abcdef••••••7890') && cardsMasked.includes('icloud(84)'),
+        cardsRevealedHasPlain: cardsRevealed.includes('abcdef1234567890abcdef1234567890'),
+        editorVisible,
+        editorHasIcloudTotal: editorGroupHtml.includes('ID:18 · 84（含 83 隐私）'),
+    };
 })()`, ctx);
 console.log(JSON.stringify(res));
 '''
@@ -281,3 +442,9 @@ console.log(JSON.stringify(res));
     assert out['hasDefault'] is True
     assert out['hasTemp'] is False
     assert out['hasIcloudChecked'] is True
+    assert out['hasIcloudTotalCount'] is True
+    assert out['hasSecondHandCount'] is True
+    assert out['cardsMaskedHasMask'] is True
+    assert out['cardsRevealedHasPlain'] is True
+    assert out['editorVisible'] is True
+    assert out['editorHasIcloudTotal'] is True

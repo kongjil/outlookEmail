@@ -4613,7 +4613,7 @@ def normalize_api_key(value: Any) -> str:
 
 
 def api_key_required(f):
-    """API Key 验证装饰器（用于对外 API）"""
+    """API Key 验证装饰器（支持多对外 API Key 与兼容默认主 Key）"""
     @wraps(f)
     def decorated_function(*args, **kwargs):
         # 从 Header 或查询参数获取 API Key
@@ -4625,27 +4625,35 @@ def api_key_required(f):
         if not api_key:
             return jsonify({'success': False, 'error': '缺少 API Key，请通过 Header X-API-Key 或查询参数 api_key 提供'}), 401
 
-        # 验证 API Key
-        stored_key = normalize_api_key(get_external_api_key())
-        if not stored_key:
-            return jsonify({'success': False, 'error': '未配置对外 API Key，请在系统设置中配置'}), 403
-
-        if not secrets.compare_digest(api_key, stored_key):
+        # 验证 API Key（依次匹配多 API Key 表与默认主 Key）
+        key_context, fail_reason = resolve_external_api_key_context(api_key)
+        if not key_context:
+            if fail_reason == 'not_configured':
+                return jsonify({'success': False, 'error': '未配置对外 API Key，请在系统设置中配置'}), 403
+            if fail_reason == 'disabled':
+                return jsonify({'success': False, 'error': '该对外 API Key 已被停用'}), 401
             return jsonify({'success': False, 'error': 'API Key 无效'}), 401
 
+        g.external_api_key_context = key_context
         return f(*args, **kwargs)
     decorated_function._requires_api_key = True
     return decorated_function
 
 
 def api_key_write_required(f):
-    """API Key 写权限验证装饰器（只读权限时拒绝对外写操作）"""
+    """API Key 写权限验证装饰器（按当前调用 API Key 的独立权限判断，只读时拒绝写操作）"""
     def permission_gate(*args, **kwargs):
-        if get_external_api_key_permission() != 'readwrite':
+        ctx = get_request_external_api_key_context()
+        effective_permission = (
+            str(ctx.get('permission') or '').strip().lower()
+            if isinstance(ctx, dict)
+            else get_external_api_key_permission()
+        )
+        if effective_permission != 'readwrite':
             return jsonify({
                 'success': False,
                 'error': '当前对外 API Key 权限为只读（readonly），无权执行该写操作；'
-                         '请在 Web 系统设置的「对外 API Key 权限」切换为读写（readwrite）后重试'
+                         '请在 Web 系统设置中将该 API Key 的权限切换为读写（readwrite）后重试'
             }), 403
         return f(*args, **kwargs)
 

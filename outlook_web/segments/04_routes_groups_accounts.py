@@ -279,21 +279,45 @@ def get_csrf_token():
 
 # ==================== 分组 API ====================
 
+def _get_group_icloud_managed_counts() -> Dict[int, int]:
+    """统计每个分组下当前可用的 iCloud 隐私子邮箱数量。"""
+    db = get_db()
+    rows = db.execute(
+        '''
+        SELECT m.group_id, COUNT(DISTINCT LOWER(h.address)) AS cnt
+        FROM icloud_hme_aliases h
+        JOIN icloud_accounts a ON a.id = h.account_id
+        JOIN accounts m ON m.id = a.mailbox_account_id
+        WHERE h.state = 'active'
+          AND h.conflict = ''
+          AND a.enabled = 1
+          AND a.binding_lost = 0
+          AND m.status = 'active'
+          AND m.group_id IS NOT NULL
+        GROUP BY m.group_id
+        '''
+    ).fetchall()
+    return {int(row['group_id']): int(row['cnt'] or 0) for row in rows if row['group_id'] is not None}
+
+
 @app.route('/api/groups', methods=['GET'])
 @login_required
 def api_get_groups():
     """获取所有分组"""
     groups = load_groups()
+    icloud_counts = _get_group_icloud_managed_counts()
     # 添加每个分组的邮箱数量
     for group in groups:
         if group['name'] == '临时邮箱':
             # 临时邮箱分组从 temp_emails 表获取数量
             group['account_count'] = get_temp_email_count()
             group['descendant_account_count'] = group['account_count']
+            group['icloud_managed_count'] = 0
             group['sort_position'] = None
         else:
             group['account_count'] = get_group_account_count(group['id'])
             group['descendant_account_count'] = get_group_account_count(group['id'], recursive=True)
+            group['icloud_managed_count'] = icloud_counts.get(int(group['id']), 0)
             group['sort_position'] = get_group_sort_position(group['id'])
     return jsonify({'success': True, 'groups': groups})
 
@@ -308,10 +332,13 @@ def api_get_group(group_id):
     if is_temp_group_row(group):
         group['account_count'] = get_temp_email_count()
         group['descendant_account_count'] = group['account_count']
+        group['icloud_managed_count'] = 0
         group['sort_position'] = None
     else:
+        icloud_counts = _get_group_icloud_managed_counts()
         group['account_count'] = get_group_account_count(group_id)
         group['descendant_account_count'] = get_group_account_count(group_id, recursive=True)
+        group['icloud_managed_count'] = icloud_counts.get(int(group_id), 0)
         group['sort_position'] = get_group_sort_position(group_id)
     return jsonify({'success': True, 'group': group})
 
@@ -918,7 +945,12 @@ def api_external_get_accounts():
     """对外 API：通过 API Key 获取邮箱账号列表（受对外 API 分组与后缀范围约束）"""
     policy = get_external_api_scope_policy()
     group_id = request.args.get('group_id', type=int)
-    include_icloud_managed = str(request.args.get('include_icloud_managed', '') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+    raw_include_icloud = request.args.get('include_icloud_managed')
+    if raw_include_icloud is None or str(raw_include_icloud).strip() == '':
+        # 默认包含已绑定且可用的 iCloud 隐私子邮箱，确保 icloud 分组下全部隐私地址可直接被外部 API 识别
+        include_icloud_managed = True
+    else:
+        include_icloud_managed = str(raw_include_icloud).strip().lower() not in ('0', 'false', 'no', 'off')
     raw_suffix_filter = str(request.args.get('suffix', '') or '').strip()
     try:
         query_suffixes = parse_external_api_allowed_suffixes(raw_suffix_filter, strict=True) if raw_suffix_filter else []
@@ -936,6 +968,7 @@ def api_external_get_accounts():
     accounts = load_accounts(group_id, include_descendants=False)
 
     safe_accounts = []
+    seen_emails = set()
     for acc in accounts:
         if not is_group_allowed_for_external_api(acc.get('group_id'), policy):
             continue
@@ -957,6 +990,7 @@ def api_external_get_accounts():
             ]
             summary['aliases'] = filtered_aliases
             summary['alias_count'] = len(filtered_aliases)
+        seen_emails.add(email_val.lower())
         safe_accounts.append(summary)
 
     if include_icloud_managed:
@@ -967,10 +1001,13 @@ def api_external_get_accounts():
             if not is_group_allowed_for_external_api(item.get('mailbox_group_id'), policy):
                 continue
             addr = str(item.get('address') or '').strip()
+            if not addr or addr.lower() in seen_emails:
+                continue
             if not is_email_suffix_allowed_for_external_api(addr, policy):
                 continue
             if query_suffix_policy and not is_email_suffix_allowed_for_external_api(addr, query_suffix_policy):
                 continue
+            seen_emails.add(addr.lower())
             safe_accounts.append({
                 'id': item.get('mailbox_account_id'),
                 'icloud_alias_id': item.get('id'),

@@ -5,6 +5,8 @@
         let settingsScrollSyncFrame = 0;
         let lastLoadedWebdavBackupSettings = null;
         let cloudflareSettingsChannels = [];
+        let externalApiKeysList = [];
+        const externalApiKeyRevealedIds = new Set();
         let lastNormalMailRetentionStatus = null;
         let lastLoadedSkinSettings = null;
         let normalMailRetentionStatusPollTimer = null;
@@ -652,11 +654,14 @@
         }
 
         // 生成随机对外 API Key
-        function generateExternalApiKey() {
+        function generateRandomHexApiKey() {
             const array = new Uint8Array(16);
             crypto.getRandomValues(array);
-            const key = Array.from(array, b => b.toString(16).padStart(2, '0')).join('');
-            document.getElementById('settingsExternalApiKey').value = key;
+            return Array.from(array, b => b.toString(16).padStart(2, '0')).join('');
+        }
+
+        function generateExternalApiKey() {
+            document.getElementById('settingsExternalApiKey').value = generateRandomHexApiKey();
             showToast('已生成随机 API Key，请保存设置', 'success');
         }
 
@@ -683,25 +688,26 @@
             return list;
         }
 
-        function getSelectedExternalApiGroupIds() {
-            return Array.from(document.querySelectorAll('#settingsExternalApiGroupList .external-api-group-checkbox:checked'))
-                .map(el => parseInt(el.value, 10))
-                .filter(id => Number.isFinite(id) && id > 0);
+        function getExternalApiGroupDisplayCounts(group) {
+            const gid = Number(group?.id);
+            const baseCount = Number(group?.account_count ?? 0) || 0;
+            let managedCount = Number(group?.icloud_managed_count ?? 0) || 0;
+            if (typeof getICloudManagedMailboxesForGroup === 'function' && Number.isFinite(gid) && gid > 0) {
+                const liveManaged = getICloudManagedMailboxesForGroup(gid).length;
+                if (liveManaged > managedCount) {
+                    managedCount = liveManaged;
+                }
+            }
+            return {
+                baseCount,
+                managedCount,
+                totalCount: baseCount + managedCount,
+            };
         }
 
-        function updateExternalApiGroupSummary() {
-            const summary = document.getElementById('settingsExternalApiGroupSummary');
-            if (!summary) return;
-            const total = document.querySelectorAll('#settingsExternalApiGroupList .external-api-group-checkbox').length;
-            const selectedCount = getSelectedExternalApiGroupIds().length;
-            summary.textContent = selectedCount > 0
-                ? `已允许 ${selectedCount} / ${total} 个分组（未勾选的分组对外 API 将返回 403 拒绝）`
-                : `当前未勾选任何分组（开启限制后将拒绝全部对外 API 分组调用）`;
-        }
-
-        function renderExternalApiGroupScopeList(selectedGroupIds = []) {
-            const container = document.getElementById('settingsExternalApiGroupList');
-            if (!container) return;
+        function renderExternalApiGroupCheckboxes(containerId, checkboxClass, onChangeHandlerName, selectedGroupIds = []) {
+            const container = document.getElementById(containerId);
+            if (!container) return 0;
             const selectedSet = new Set(
                 (Array.isArray(selectedGroupIds) ? selectedGroupIds : [])
                     .map(id => Number(id))
@@ -718,8 +724,7 @@
 
             if (!selectableGroups.length) {
                 container.innerHTML = '<div class="form-hint">暂无可选分组</div>';
-                updateExternalApiGroupSummary();
-                return;
+                return 0;
             }
 
             container.innerHTML = selectableGroups.map(group => {
@@ -728,17 +733,46 @@
                 const paddingLeft = 10 + Math.max(0, level - 1) * 16;
                 const color = typeof sanitizeCssColor === 'function' ? sanitizeCssColor(group.color, '#666666') : (group.color || '#666666');
                 const label = typeof getGroupOptionLabel === 'function' ? getGroupOptionLabel(group) : String(group.name || '');
-                const count = group.account_count ?? 0;
+                const counts = getExternalApiGroupDisplayCounts(group);
+                const countMeta = counts.managedCount > 0
+                    ? `ID:${gid} · ${counts.totalCount}（含 ${counts.managedCount} 隐私）`
+                    : `ID:${gid} · ${counts.totalCount}`;
                 const checked = selectedSet.has(gid) ? 'checked' : '';
                 return `
                     <label class="external-api-group-option" style="padding-left: ${paddingLeft}px;">
-                        <input type="checkbox" class="external-api-group-checkbox" value="${gid}" ${checked} onchange="updateExternalApiGroupSummary()">
+                        <input type="checkbox" class="${checkboxClass}" value="${gid}" ${checked} onchange="${onChangeHandlerName}()">
                         <span class="external-api-group-dot" style="background-color: ${color};"></span>
                         <span class="external-api-group-name">${escapeHtml(label)}</span>
-                        <span class="external-api-group-meta">ID:${gid} · ${count}</span>
+                        <span class="external-api-group-meta">${escapeHtml(countMeta)}</span>
                     </label>
                 `;
             }).join('');
+            return selectableGroups.length;
+        }
+
+        function getSelectedExternalApiGroupIds() {
+            return Array.from(document.querySelectorAll('#settingsExternalApiGroupList .external-api-group-checkbox:checked'))
+                .map(el => parseInt(el.value, 10))
+                .filter(id => Number.isFinite(id) && id > 0);
+        }
+
+        function updateExternalApiGroupSummary() {
+            const summary = document.getElementById('settingsExternalApiGroupSummary');
+            if (!summary) return;
+            const total = document.querySelectorAll('#settingsExternalApiGroupList .external-api-group-checkbox').length;
+            const selectedCount = getSelectedExternalApiGroupIds().length;
+            summary.textContent = selectedCount > 0
+                ? `已允许 ${selectedCount} / ${total} 个分组（未勾选的分组默认主 Key 将返回 403 拒绝）`
+                : `当前未勾选任何分组（开启限制后将拒绝全部默认主 Key 分组调用）`;
+        }
+
+        function renderExternalApiGroupScopeList(selectedGroupIds = []) {
+            renderExternalApiGroupCheckboxes(
+                'settingsExternalApiGroupList',
+                'external-api-group-checkbox',
+                'updateExternalApiGroupSummary',
+                selectedGroupIds
+            );
             updateExternalApiGroupSummary();
         }
 
@@ -776,7 +810,7 @@
             });
             if (summary) {
                 summary.textContent = activeList.length
-                    ? `当前仅允许 ${activeList.length} 个后缀被对外 API 调用：${activeList.join(', ')}`
+                    ? `当前仅允许 ${activeList.length} 个后缀被默认主 Key 调用：${activeList.join(', ')}`
                     : '当前不限制邮箱后缀（全部后缀均可调用）。';
             }
         }
@@ -794,6 +828,342 @@
             }
             input.value = current.join(', ');
             syncExternalApiSuffixPresetsUI();
+        }
+
+        function maskExternalApiKeyValue(rawKey) {
+            const key = String(rawKey || '').trim();
+            if (!key) return '';
+            if (key.length <= 10) return '•'.repeat(Math.max(4, key.length));
+            return `${key.slice(0, 6)}••••••${key.slice(-4)}`;
+        }
+
+        function generateExternalApiKeyItemValue() {
+            const input = document.getElementById('extKeyValue');
+            if (!input) return;
+            input.value = generateRandomHexApiKey();
+            showToast('已生成随机 API Key，请点击「保存 API Key」生效', 'success');
+        }
+
+        function getSelectedExternalApiKeyEditorGroupIds() {
+            return Array.from(document.querySelectorAll('#extKeyGroupList .ext-key-group-checkbox:checked'))
+                .map(el => parseInt(el.value, 10))
+                .filter(id => Number.isFinite(id) && id > 0);
+        }
+
+        function updateExternalApiKeyEditorGroupSummary() {
+            const summary = document.getElementById('extKeyGroupSummary');
+            if (!summary) return;
+            const total = document.querySelectorAll('#extKeyGroupList .ext-key-group-checkbox').length;
+            const selectedCount = getSelectedExternalApiKeyEditorGroupIds().length;
+            summary.textContent = selectedCount > 0
+                ? `此 Key 已允许 ${selectedCount} / ${total} 个分组（未勾选的分组返回 403）`
+                : '当前未勾选任何分组（开启限制后此 Key 将拒绝全部分组调用）';
+        }
+
+        function syncExternalApiKeyEditorScopeUI() {
+            const restrictEl = document.getElementById('extKeyRestrictGroups');
+            const wrap = document.getElementById('extKeyGroupWrap');
+            if (!restrictEl || !wrap) return;
+            wrap.hidden = !restrictEl.checked;
+            updateExternalApiKeyEditorGroupSummary();
+        }
+
+        function selectAllExternalApiKeyEditorGroups(checked) {
+            document.querySelectorAll('#extKeyGroupList .ext-key-group-checkbox').forEach(cb => {
+                cb.checked = !!checked;
+            });
+            updateExternalApiKeyEditorGroupSummary();
+        }
+
+        function renderExternalApiKeyEditorSuffixPresets() {
+            const container = document.getElementById('extKeySuffixPresets');
+            if (!container) return;
+            container.innerHTML = EXTERNAL_API_SUFFIX_PRESETS.map(suffix => `
+                <button type="button" class="external-api-suffix-chip" data-suffix="${escapeHtml(suffix)}"
+                        onclick="toggleExternalApiKeyEditorSuffixPreset('${escapeHtml(suffix)}')">${escapeHtml(suffix)}</button>
+            `).join('');
+        }
+
+        function syncExternalApiKeyEditorSuffixPresetsUI() {
+            const input = document.getElementById('extKeyAllowedSuffixes');
+            const summary = document.getElementById('extKeySuffixSummary');
+            const activeList = parseExternalApiSuffixInput(input?.value || '');
+            const activeSet = new Set(activeList);
+            document.querySelectorAll('#extKeySuffixPresets .external-api-suffix-chip').forEach(btn => {
+                btn.classList.toggle('is-active', activeSet.has(btn.dataset.suffix));
+            });
+            if (summary) {
+                summary.textContent = activeList.length
+                    ? `此 Key 仅允许 ${activeList.length} 个后缀：${activeList.join(', ')}`
+                    : '当前不限制邮箱后缀（全部后缀均可调用）。';
+            }
+        }
+
+        function toggleExternalApiKeyEditorSuffixPreset(suffix) {
+            const input = document.getElementById('extKeyAllowedSuffixes');
+            if (!input) return;
+            const current = parseExternalApiSuffixInput(input.value);
+            const target = String(suffix || '').trim().toLowerCase();
+            const idx = current.indexOf(target);
+            if (idx >= 0) {
+                current.splice(idx, 1);
+            } else if (target) {
+                current.push(target);
+            }
+            input.value = current.join(', ');
+            syncExternalApiKeyEditorSuffixPresetsUI();
+        }
+
+        function openExternalApiKeyEditor(keyId = null) {
+            const card = document.getElementById('externalApiKeyEditorCard');
+            if (!card) return;
+            const item = keyId !== null && keyId !== undefined
+                ? externalApiKeysList.find(k => Number(k.id) === Number(keyId)) || null
+                : null;
+            document.getElementById('extKeyEditId').value = item ? String(item.id) : '';
+            document.getElementById('extKeyEditorTitle').textContent = item ? `编辑 API Key：${item.name}` : '新增独立 API Key';
+            document.getElementById('extKeyName').value = item ? (item.name || '') : '';
+            document.getElementById('extKeyValue').value = item ? (item.api_key || '') : '';
+            document.getElementById('extKeyPermission').value = item && item.permission === 'readwrite' ? 'readwrite' : 'readonly';
+            document.getElementById('extKeyEnabled').checked = item ? !!item.enabled : true;
+            document.getElementById('extKeyRestrictGroups').checked = item ? !!item.restrict_groups : false;
+            renderExternalApiGroupCheckboxes(
+                'extKeyGroupList',
+                'ext-key-group-checkbox',
+                'updateExternalApiKeyEditorGroupSummary',
+                item ? (item.allowed_group_ids || []) : []
+            );
+            syncExternalApiKeyEditorScopeUI();
+            document.getElementById('extKeyAllowedSuffixes').value = item ? (item.allowed_suffixes || '') : '';
+            renderExternalApiKeyEditorSuffixPresets();
+            syncExternalApiKeyEditorSuffixPresetsUI();
+            card.hidden = false;
+            if (typeof card.scrollIntoView === 'function') {
+                card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+        }
+
+        function closeExternalApiKeyEditor() {
+            const card = document.getElementById('externalApiKeyEditorCard');
+            if (card) card.hidden = true;
+            const idEl = document.getElementById('extKeyEditId');
+            if (idEl) idEl.value = '';
+        }
+
+        function formatExternalApiKeyGroupSummaryText(item) {
+            if (!item || !item.restrict_groups) return '分组：全部允许';
+            const ids = Array.isArray(item.allowed_group_ids) ? item.allowed_group_ids : [];
+            if (!ids.length) return '分组：限制已开（未勾选任何分组）';
+            const groupMap = new Map((Array.isArray(groups) ? groups : []).map(g => [Number(g.id), g]));
+            const names = ids.map(gid => {
+                const g = groupMap.get(Number(gid));
+                if (!g) return `ID:${gid}`;
+                const counts = getExternalApiGroupDisplayCounts(g);
+                return `${g.name}(${counts.totalCount})`;
+            });
+            return `分组：仅允许 ${names.join('、')}`;
+        }
+
+        function renderExternalApiKeysList() {
+            const container = document.getElementById('externalApiKeyList');
+            if (!container) return;
+            if (!Array.isArray(externalApiKeysList) || !externalApiKeysList.length) {
+                container.innerHTML = '<div class="external-api-key-empty">尚未创建独立 API Key；点击右上角「+ 新增 API Key」即可为不同注册机/脚本分配独立密钥与范围。</div>';
+                return;
+            }
+            container.innerHTML = externalApiKeysList.map(item => {
+                const id = Number(item.id);
+                const revealed = externalApiKeyRevealedIds.has(id);
+                const keyDisplay = revealed ? item.api_key : maskExternalApiKeyValue(item.api_key);
+                const permLabel = item.permission === 'readwrite' ? '读写 (readwrite)' : '只读 (readonly)';
+                const permClass = item.permission === 'readwrite' ? 'is-readwrite' : 'is-readonly';
+                const stateLabel = item.enabled ? '已启用' : '已停用';
+                const stateClass = item.enabled ? 'is-enabled' : 'is-disabled';
+                const groupText = formatExternalApiKeyGroupSummaryText(item);
+                const suffixList = Array.isArray(item.allowed_suffix_list) ? item.allowed_suffix_list : [];
+                const suffixText = suffixList.length ? `后缀：${suffixList.join(', ')}` : '后缀：不限';
+                const lastUsed = item.last_used_at ? `最近调用：${item.last_used_at}` : '尚未调用';
+                return `
+                    <div class="external-api-key-card ${item.enabled ? '' : 'is-disabled-card'}" data-key-id="${id}">
+                        <div class="external-api-key-card-top">
+                            <div class="external-api-key-title-wrap">
+                                <strong class="external-api-key-name">${escapeHtml(item.name || `Key #${id}`)}</strong>
+                                <span class="external-api-key-badge ${stateClass}">${stateLabel}</span>
+                                <span class="external-api-key-badge ${permClass}">${permLabel}</span>
+                            </div>
+                            <div class="external-api-key-actions">
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="openExternalApiKeyEditor(${id})">编辑</button>
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="toggleExternalApiKeyEnabled(${id}, ${item.enabled ? 'false' : 'true'})">${item.enabled ? '停用' : '启用'}</button>
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="deleteExternalApiKeyItem(${id})">删除</button>
+                            </div>
+                        </div>
+                        <div class="external-api-key-secret-row">
+                            <code class="external-api-key-code">${escapeHtml(keyDisplay)}</code>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="toggleRevealExternalApiKey(${id})">${revealed ? '隐藏' : '显示'}</button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="copyExternalApiKeyValue(${id})">复制</button>
+                        </div>
+                        <div class="external-api-key-scope-tags">
+                            <span class="external-api-key-scope-pill">${escapeHtml(groupText)}</span>
+                            <span class="external-api-key-scope-pill">${escapeHtml(suffixText)}</span>
+                            <span class="external-api-key-meta">${escapeHtml(lastUsed)}</span>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function loadExternalApiKeys() {
+            const container = document.getElementById('externalApiKeyList');
+            try {
+                const response = await fetch('/api/external-api-keys');
+                const data = await response.json();
+                if (data.success) {
+                    externalApiKeysList = Array.isArray(data.keys) ? data.keys : [];
+                    renderExternalApiKeysList();
+                } else if (container) {
+                    container.innerHTML = `<div class="form-hint error-text">${escapeHtml(data.error || '加载多 API Key 列表失败')}</div>`;
+                }
+            } catch (error) {
+                if (container) {
+                    container.innerHTML = '<div class="form-hint error-text">加载多 API Key 列表失败</div>';
+                }
+            }
+        }
+
+        async function saveExternalApiKeyItem() {
+            const editId = document.getElementById('extKeyEditId')?.value.trim() || '';
+            const name = document.getElementById('extKeyName')?.value.trim() || '';
+            const apiKey = document.getElementById('extKeyValue')?.value.trim() || '';
+            const permission = document.getElementById('extKeyPermission')?.value || 'readonly';
+            const enabled = !!document.getElementById('extKeyEnabled')?.checked;
+            const restrictGroups = !!document.getElementById('extKeyRestrictGroups')?.checked;
+            const allowedGroupIds = getSelectedExternalApiKeyEditorGroupIds();
+            const allowedSuffixes = document.getElementById('extKeyAllowedSuffixes')?.value.trim() || '';
+
+            if (!name) {
+                showToast('请填写 API Key 名称或备注', 'error');
+                return;
+            }
+            const payload = {
+                name,
+                permission,
+                enabled,
+                restrict_groups: restrictGroups,
+                allowed_group_ids: allowedGroupIds,
+                allowed_suffixes: allowedSuffixes,
+            };
+            if (apiKey) {
+                payload.api_key = apiKey;
+            }
+            const btn = document.getElementById('saveExternalApiKeyBtn');
+            const origText = btn?.textContent || '保存 API Key';
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = '保存中…';
+            }
+            try {
+                const url = editId ? `/api/external-api-keys/${encodeURIComponent(editId)}` : '/api/external-api-keys';
+                const response = await fetch(url, {
+                    method: editId ? 'PUT' : 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const data = await response.json();
+                if (!response.ok || !data.success) {
+                    handleApiError(data, '保存 API Key 失败');
+                    return;
+                }
+                showToast(data.message || 'API Key 已保存', 'success');
+                closeExternalApiKeyEditor();
+                if (data.key && data.key.id) {
+                    externalApiKeyRevealedIds.add(Number(data.key.id));
+                }
+                await loadExternalApiKeys();
+            } catch (error) {
+                showToast('保存 API Key 失败', 'error');
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.textContent = origText;
+                }
+            }
+        }
+
+        async function toggleExternalApiKeyEnabled(keyId, enabled) {
+            try {
+                const response = await fetch(`/api/external-api-keys/${encodeURIComponent(keyId)}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: !!enabled }),
+                });
+                const data = await response.json();
+                if (!response.ok || !data.success) {
+                    handleApiError(data, '切换 API Key 状态失败');
+                    return;
+                }
+                showToast(enabled ? '已启用该 API Key' : '已停用该 API Key', 'success');
+                await loadExternalApiKeys();
+            } catch (error) {
+                showToast('切换 API Key 状态失败', 'error');
+            }
+        }
+
+        async function deleteExternalApiKeyItem(keyId) {
+            const item = externalApiKeysList.find(k => Number(k.id) === Number(keyId));
+            const titleLabel = item ? `「${item.name}」` : `#${keyId}`;
+            if (!(await showConfirmModal(`确定要删除 API Key ${titleLabel} 吗？删除后使用该 Key 的外部脚本将立即失效。`, { title: '删除 API Key', confirmText: '确认删除' }))) {
+                return;
+            }
+            try {
+                const response = await fetch(`/api/external-api-keys/${encodeURIComponent(keyId)}`, {
+                    method: 'DELETE',
+                });
+                const data = await response.json();
+                if (!response.ok || !data.success) {
+                    handleApiError(data, '删除 API Key 失败');
+                    return;
+                }
+                externalApiKeyRevealedIds.delete(Number(keyId));
+                if (document.getElementById('extKeyEditId')?.value === String(keyId)) {
+                    closeExternalApiKeyEditor();
+                }
+                showToast(data.message || 'API Key 已删除', 'success');
+                await loadExternalApiKeys();
+            } catch (error) {
+                showToast('删除 API Key 失败', 'error');
+            }
+        }
+
+        function toggleRevealExternalApiKey(keyId) {
+            const id = Number(keyId);
+            if (externalApiKeyRevealedIds.has(id)) {
+                externalApiKeyRevealedIds.delete(id);
+            } else {
+                externalApiKeyRevealedIds.add(id);
+            }
+            renderExternalApiKeysList();
+        }
+
+        async function copyExternalApiKeyValue(keyId) {
+            const item = externalApiKeysList.find(k => Number(k.id) === Number(keyId));
+            if (!item || !item.api_key) return;
+            try {
+                if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    await navigator.clipboard.writeText(item.api_key);
+                } else {
+                    const ta = document.createElement('textarea');
+                    ta.value = item.api_key;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    document.body.removeChild(ta);
+                }
+                showToast(`已复制 API Key「${item.name}」`, 'success');
+            } catch (error) {
+                showToast('复制失败，请点击「显示」后手动复制', 'error');
+            }
         }
 
         // 切换刷新策略
@@ -2035,6 +2405,7 @@
                     toggleRefreshStrategy();
                     syncSmtpProviderUI(false);
                     syncForwardExecutionModeUI();
+                    await loadExternalApiKeys();
                     await loadCloudflareChannelsForSettings();
                     await loadNormalMailRetentionStatus();
                     if (typeof loadLegacyRefreshStrategyStatus === 'function') {

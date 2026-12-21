@@ -1054,6 +1054,8 @@ def api_update_settings():
     if 'external_api_key' in data:
         new_ext_key = _setting_text(data['external_api_key'], '对外 API Key', errors)
         if new_ext_key is not None:
+            if new_ext_key and external_api_key_exists_in_multi_table(new_ext_key):
+                return jsonify({'success': False, 'error': '默认对外 API Key 不能与多 API Key 列表中的已有 Key 重复'}), 400
             stage_plain('external_api_key', new_ext_key)
             updated.append('对外 API Key' if new_ext_key else '对外 API Key（已清空）')
 
@@ -1540,6 +1542,99 @@ def api_delete_skin(skin_id):
     if not success:
         return jsonify({'success': False, 'error': error or '删除皮肤失败'})
     return jsonify({'success': True, 'message': '皮肤已删除'})
+
+
+# ==================== 多对外 API Key 管理 API ====================
+
+def _no_store_json(payload: Dict[str, Any], status_code: int = 200):
+    response = make_response(jsonify(payload), status_code)
+    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    response.headers['Pragma'] = 'no-cache'
+    return response
+
+
+@app.route('/api/external-api-keys', methods=['GET'])
+@login_required
+def api_list_external_api_keys():
+    """获取全部独立对外 API Key 列表（需 Web 登录）。"""
+    return _no_store_json({'success': True, 'keys': list_external_api_keys()})
+
+
+@app.route('/api/external-api-keys', methods=['POST'])
+@login_required
+def api_create_external_api_key():
+    """创建新的独立对外 API Key（支持按 Key 独立配置权限、允许分组与允许邮箱后缀）。"""
+    data = get_request_json_dict()
+    if data is None:
+        return _no_store_json({'success': False, 'error': '请求体必须为 JSON 对象'}, 400)
+    try:
+        item = create_external_api_key(data)
+    except ValueError as exc:
+        return _no_store_json({'success': False, 'error': str(exc)}, 400)
+    except Exception:
+        app.logger.exception('创建对外 API Key 失败')
+        return _no_store_json({'success': False, 'error': '创建对外 API Key 失败，请稍后重试'}, 500)
+
+    log_audit(
+        'create',
+        'external_api_key',
+        str(item['id']),
+        f"创建对外 API Key '{item['name']}'（permission={item['permission']}，"
+        f"restrict_groups={item['restrict_groups']}，groups={item['allowed_group_ids']}，"
+        f"suffixes={item['allowed_suffixes'] or '不限'}）",
+    )
+    return _no_store_json({'success': True, 'message': '已创建 API Key', 'key': item})
+
+
+@app.route('/api/external-api-keys/<int:key_id>', methods=['PUT'])
+@login_required
+def api_update_external_api_key(key_id):
+    """更新指定 ID 的独立对外 API Key。"""
+    data = get_request_json_dict()
+    if data is None:
+        return _no_store_json({'success': False, 'error': '请求体必须为 JSON 对象'}, 400)
+    try:
+        item = update_external_api_key(key_id, data)
+    except ValueError as exc:
+        return _no_store_json({'success': False, 'error': str(exc)}, 400)
+    except Exception:
+        app.logger.exception('更新对外 API Key 失败')
+        return _no_store_json({'success': False, 'error': '更新对外 API Key 失败，请稍后重试'}, 500)
+
+    if not item:
+        return _no_store_json({'success': False, 'error': 'API Key 不存在'}, 404)
+
+    log_audit(
+        'update',
+        'external_api_key',
+        str(item['id']),
+        f"更新对外 API Key '{item['name']}'（enabled={item['enabled']}，permission={item['permission']}，"
+        f"restrict_groups={item['restrict_groups']}，groups={item['allowed_group_ids']}，"
+        f"suffixes={item['allowed_suffixes'] or '不限'}）",
+    )
+    return _no_store_json({'success': True, 'message': 'API Key 已更新', 'key': item})
+
+
+@app.route('/api/external-api-keys/<int:key_id>', methods=['DELETE'])
+@login_required
+def api_delete_external_api_key(key_id):
+    """删除指定 ID 的独立对外 API Key。"""
+    try:
+        deleted = delete_external_api_key(key_id)
+    except Exception:
+        app.logger.exception('删除对外 API Key 失败')
+        return _no_store_json({'success': False, 'error': '删除对外 API Key 失败，请稍后重试'}, 500)
+
+    if not deleted:
+        return _no_store_json({'success': False, 'error': 'API Key 不存在'}, 404)
+
+    log_audit(
+        'delete',
+        'external_api_key',
+        str(key_id),
+        f"删除对外 API Key '{deleted['name']}'",
+    )
+    return _no_store_json({'success': True, 'message': 'API Key 已删除'})
 
 
 # ==================== 对外 API ====================

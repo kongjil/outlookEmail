@@ -1466,6 +1466,23 @@ def init_db_schema(conn):
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
+
+    # 创建多对外 API Key 表（每个 Key 独立配置权限、允许分组与允许邮箱后缀）
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS external_api_keys (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL DEFAULT '',
+            api_key TEXT UNIQUE NOT NULL,
+            permission TEXT NOT NULL DEFAULT 'readonly',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            restrict_groups INTEGER NOT NULL DEFAULT 0,
+            allowed_group_ids TEXT NOT NULL DEFAULT '[]',
+            allowed_suffixes TEXT NOT NULL DEFAULT '',
+            last_used_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
     
     # 创建分组表
     cursor.execute('''
@@ -4001,8 +4018,31 @@ def extract_email_domain(email_addr: str) -> str:
     return text.rsplit('@', 1)[1].strip().rstrip('.')
 
 
+def get_request_external_api_key_context() -> Optional[Dict[str, Any]]:
+    """获取当前请求已鉴权通过的对外 API Key 上下文（非请求期返回 None）。"""
+    try:
+        ctx = getattr(g, 'external_api_key_context', None)
+    except RuntimeError:
+        return None
+    return ctx if isinstance(ctx, dict) else None
+
+
 def get_external_api_scope_policy() -> Dict[str, Any]:
-    """返回当前对外 API 的分组与邮箱后缀访问控制策略快照。"""
+    """返回当前对外 API 的分组与邮箱后缀访问控制策略快照（多 Key 优先读取当前 Key 独立策略）。"""
+    ctx = get_request_external_api_key_context()
+    if ctx is not None:
+        restrict_groups = bool(ctx.get('restrict_groups'))
+        allowed_group_ids = list(ctx.get('allowed_group_ids') or []) if restrict_groups else []
+        allowed_suffixes = list(ctx.get('allowed_suffixes') or [])
+        return {
+            'restrict_groups': restrict_groups,
+            'allowed_group_ids': allowed_group_ids,
+            'allowed_group_id_set': set(allowed_group_ids) if restrict_groups else None,
+            'allowed_suffixes': allowed_suffixes,
+            'key_source': ctx.get('source', 'legacy'),
+            'key_id': ctx.get('id'),
+            'key_name': ctx.get('name', ''),
+        }
     restrict_groups = get_external_api_restrict_groups()
     allowed_group_ids = get_external_api_allowed_group_ids() if restrict_groups else []
     allowed_suffixes = get_external_api_allowed_suffixes()
@@ -4011,7 +4051,351 @@ def get_external_api_scope_policy() -> Dict[str, Any]:
         'allowed_group_ids': allowed_group_ids,
         'allowed_group_id_set': set(allowed_group_ids) if restrict_groups else None,
         'allowed_suffixes': allowed_suffixes,
+        'key_source': 'legacy',
+        'key_id': None,
+        'key_name': '默认主 API Key',
     }
+
+
+def generate_random_external_api_key() -> str:
+    """生成 32 位十六进制随机对外 API Key。"""
+    return secrets.token_hex(16)
+
+
+def parse_external_api_key_bool(value: Any, *, label: str, default: bool = False) -> bool:
+    """严格解析对外 API Key 的布尔开关字段。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ('true', '1', 'yes', 'on'):
+        return True
+    if text in ('false', '0', 'no', 'off', ''):
+        return False
+    raise ValueError(f'{label}必须是 true 或 false')
+
+
+def validate_external_api_key_value(raw_key: Any) -> str:
+    """校验自定义或生成的对外 API Key 文本格式。"""
+    if raw_key is None:
+        return ''
+    if isinstance(raw_key, (dict, list, tuple, set, bool)):
+        raise ValueError('API Key 格式无效')
+    key = str(raw_key).strip()
+    if not key:
+        return ''
+    if len(key) < 8 or len(key) > 128:
+        raise ValueError('API Key 长度需在 8 到 128 个字符之间')
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in key):
+        raise ValueError('API Key 不能包含空白或控制字符')
+    return key
+
+
+def serialize_external_api_key_row(row: Any) -> Dict[str, Any]:
+    """将 external_api_keys 数据行序列化为前后端统一字典。"""
+    permission = str(row['permission'] or 'readonly').strip().lower()
+    if permission not in EXTERNAL_API_KEY_PERMISSIONS:
+        permission = 'readonly'
+    allowed_group_ids = parse_external_api_allowed_group_ids(row['allowed_group_ids'], strict=False)
+    allowed_suffix_list = parse_external_api_allowed_suffixes(row['allowed_suffixes'], strict=False)
+    return {
+        'id': int(row['id']),
+        'name': str(row['name'] or '').strip(),
+        'api_key': str(row['api_key'] or '').strip(),
+        'permission': permission,
+        'enabled': bool(int(row['enabled'] if row['enabled'] is not None else 1)),
+        'restrict_groups': bool(int(row['restrict_groups'] or 0)),
+        'allowed_group_ids': allowed_group_ids,
+        'allowed_suffixes': ', '.join(allowed_suffix_list),
+        'allowed_suffix_list': allowed_suffix_list,
+        'last_used_at': str(row['last_used_at'] or ''),
+        'created_at': str(row['created_at'] or ''),
+        'updated_at': str(row['updated_at'] or ''),
+    }
+
+
+def list_external_api_keys(db=None) -> List[Dict[str, Any]]:
+    """查询全部多对外 API Key 列表（按新建倒序）。"""
+    database = db or get_db()
+    rows = database.execute(
+        '''
+        SELECT id, name, api_key, permission, enabled, restrict_groups,
+               allowed_group_ids, allowed_suffixes, last_used_at, created_at, updated_at
+        FROM external_api_keys
+        ORDER BY id DESC
+        '''
+    ).fetchall()
+    return [serialize_external_api_key_row(row) for row in rows]
+
+
+def get_external_api_key_record_by_id(key_id: int, db=None) -> Optional[Dict[str, Any]]:
+    """按 ID 获取单个多对外 API Key 记录。"""
+    database = db or get_db()
+    row = database.execute(
+        '''
+        SELECT id, name, api_key, permission, enabled, restrict_groups,
+               allowed_group_ids, allowed_suffixes, last_used_at, created_at, updated_at
+        FROM external_api_keys
+        WHERE id = ?
+        LIMIT 1
+        ''',
+        (int(key_id),),
+    ).fetchone()
+    return serialize_external_api_key_row(row) if row else None
+
+
+def external_api_key_exists_in_multi_table(api_key: str, *, exclude_id: Optional[int] = None, db=None) -> bool:
+    """检查给定 API Key 是否已存在于 external_api_keys 表中。"""
+    candidate = str(api_key or '').strip()
+    if not candidate:
+        return False
+    database = db or get_db()
+    if exclude_id is not None:
+        row = database.execute(
+            'SELECT 1 FROM external_api_keys WHERE api_key = ? AND id != ? LIMIT 1',
+            (candidate, int(exclude_id)),
+        ).fetchone()
+    else:
+        row = database.execute(
+            'SELECT 1 FROM external_api_keys WHERE api_key = ? LIMIT 1',
+            (candidate,),
+        ).fetchone()
+    return row is not None
+
+
+def create_external_api_key(data: Dict[str, Any], db=None) -> Dict[str, Any]:
+    """创建新的独立对外 API Key。"""
+    database = db or get_db()
+    raw_name = data.get('name')
+    if isinstance(raw_name, (dict, list, tuple, set, bool)):
+        raise ValueError('API Key 名称必须为文本')
+    name = sanitize_input(str(raw_name or '').strip(), max_length=80)
+    if not name:
+        raise ValueError('请填写 API Key 名称或备注')
+
+    api_key = validate_external_api_key_value(data.get('api_key'))
+    if not api_key:
+        for _ in range(8):
+            candidate = generate_random_external_api_key()
+            legacy_key = str(get_external_api_key() or '').strip()
+            if candidate != legacy_key and not external_api_key_exists_in_multi_table(candidate, db=database):
+                api_key = candidate
+                break
+        if not api_key:
+            raise RuntimeError('生成唯一 API Key 失败，请重试')
+
+    legacy_key = str(get_external_api_key() or '').strip()
+    if legacy_key and secrets.compare_digest(api_key, legacy_key):
+        raise ValueError('该 API Key 与系统默认主 Key 重复，请更换')
+    if external_api_key_exists_in_multi_table(api_key, db=database):
+        raise ValueError('该 API Key 已存在，请更换')
+
+    permission = str(data.get('permission', 'readonly') or 'readonly').strip().lower()
+    if permission not in EXTERNAL_API_KEY_PERMISSIONS:
+        raise ValueError('权限级别必须是 readonly 或 readwrite')
+
+    enabled = parse_external_api_key_bool(data.get('enabled', True), label='启用状态', default=True)
+    restrict_groups = parse_external_api_key_bool(
+        data.get('restrict_groups', False),
+        label='分组限制开关',
+        default=False,
+    )
+    allowed_group_ids = parse_external_api_allowed_group_ids(data.get('allowed_group_ids', []), strict=True)
+    allowed_suffixes = parse_external_api_allowed_suffixes(data.get('allowed_suffixes', ''), strict=True)
+
+    try:
+        key_id = insert_id(
+            database,
+            '''
+            INSERT INTO external_api_keys (
+                name, api_key, permission, enabled, restrict_groups,
+                allowed_group_ids, allowed_suffixes, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ''',
+            (
+                name,
+                api_key,
+                permission,
+                1 if enabled else 0,
+                1 if restrict_groups else 0,
+                json.dumps(allowed_group_ids, ensure_ascii=False),
+                ','.join(allowed_suffixes),
+            ),
+        )
+        database.commit()
+    except sqlite3.IntegrityError:
+        database.rollback()
+        raise ValueError('该 API Key 已存在，请更换') from None
+
+    created = get_external_api_key_record_by_id(int(key_id), db=database)
+    if not created:
+        raise RuntimeError('读取新建 API Key 失败')
+    return created
+
+
+def update_external_api_key(key_id: int, data: Dict[str, Any], db=None) -> Optional[Dict[str, Any]]:
+    """更新指定 ID 的独立对外 API Key 配置。"""
+    database = db or get_db()
+    existing = get_external_api_key_record_by_id(key_id, db=database)
+    if not existing:
+        return None
+
+    name = existing['name']
+    if 'name' in data:
+        raw_name = data.get('name')
+        if isinstance(raw_name, (dict, list, tuple, set, bool)):
+            raise ValueError('API Key 名称必须为文本')
+        name = sanitize_input(str(raw_name or '').strip(), max_length=80)
+        if not name:
+            raise ValueError('API Key 名称不能为空')
+
+    api_key = existing['api_key']
+    if 'api_key' in data and str(data.get('api_key') or '').strip():
+        api_key = validate_external_api_key_value(data.get('api_key'))
+        legacy_key = str(get_external_api_key() or '').strip()
+        if legacy_key and secrets.compare_digest(api_key, legacy_key):
+            raise ValueError('该 API Key 与系统默认主 Key 重复，请更换')
+        if external_api_key_exists_in_multi_table(api_key, exclude_id=key_id, db=database):
+            raise ValueError('该 API Key 已存在，请更换')
+
+    permission = existing['permission']
+    if 'permission' in data:
+        permission = str(data.get('permission') or '').strip().lower()
+        if permission not in EXTERNAL_API_KEY_PERMISSIONS:
+            raise ValueError('权限级别必须是 readonly 或 readwrite')
+
+    enabled = existing['enabled']
+    if 'enabled' in data:
+        enabled = parse_external_api_key_bool(data.get('enabled'), label='启用状态', default=enabled)
+
+    restrict_groups = existing['restrict_groups']
+    if 'restrict_groups' in data:
+        restrict_groups = parse_external_api_key_bool(
+            data.get('restrict_groups'),
+            label='分组限制开关',
+            default=restrict_groups,
+        )
+
+    allowed_group_ids = existing['allowed_group_ids']
+    if 'allowed_group_ids' in data:
+        allowed_group_ids = parse_external_api_allowed_group_ids(data.get('allowed_group_ids'), strict=True)
+
+    allowed_suffixes = existing['allowed_suffix_list']
+    if 'allowed_suffixes' in data:
+        allowed_suffixes = parse_external_api_allowed_suffixes(data.get('allowed_suffixes'), strict=True)
+
+    try:
+        database.execute(
+            '''
+            UPDATE external_api_keys
+            SET name = ?,
+                api_key = ?,
+                permission = ?,
+                enabled = ?,
+                restrict_groups = ?,
+                allowed_group_ids = ?,
+                allowed_suffixes = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            ''',
+            (
+                name,
+                api_key,
+                permission,
+                1 if enabled else 0,
+                1 if restrict_groups else 0,
+                json.dumps(allowed_group_ids, ensure_ascii=False),
+                ','.join(allowed_suffixes),
+                int(key_id),
+            ),
+        )
+        database.commit()
+    except sqlite3.IntegrityError:
+        database.rollback()
+        raise ValueError('该 API Key 已存在，请更换') from None
+
+    return get_external_api_key_record_by_id(key_id, db=database)
+
+
+def delete_external_api_key(key_id: int, db=None) -> Optional[Dict[str, Any]]:
+    """删除指定 ID 的独立对外 API Key，返回被删记录。"""
+    database = db or get_db()
+    existing = get_external_api_key_record_by_id(key_id, db=database)
+    if not existing:
+        return None
+    database.execute('DELETE FROM external_api_keys WHERE id = ?', (int(key_id),))
+    database.commit()
+    return existing
+
+
+def resolve_external_api_key_context(provided_key: str) -> tuple[Optional[Dict[str, Any]], str]:
+    """按常量时间比对多 API Key 表与兼容默认主 Key，返回 (上下文, 失败原因)。"""
+    candidate = str(provided_key or '').strip()
+    db = get_db()
+    rows = db.execute(
+        '''
+        SELECT id, name, api_key, permission, enabled, restrict_groups,
+               allowed_group_ids, allowed_suffixes, last_used_at, created_at, updated_at
+        FROM external_api_keys
+        ORDER BY id ASC
+        '''
+    ).fetchall()
+
+    matched_row = None
+    for row in rows:
+        stored = str(row['api_key'] or '').strip()
+        if stored and secrets.compare_digest(candidate, stored):
+            matched_row = row
+
+    if matched_row is not None:
+        item = serialize_external_api_key_row(matched_row)
+        if not item['enabled']:
+            return None, 'disabled'
+        try:
+            db.execute(
+                'UPDATE external_api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?',
+                (item['id'],),
+            )
+            db.commit()
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        return {
+            'source': 'multi',
+            'id': item['id'],
+            'name': item['name'],
+            'permission': item['permission'],
+            'restrict_groups': item['restrict_groups'],
+            'allowed_group_ids': item['allowed_group_ids'] if item['restrict_groups'] else [],
+            'allowed_group_id_set': set(item['allowed_group_ids']) if item['restrict_groups'] else None,
+            'allowed_suffixes': item['allowed_suffix_list'],
+        }, ''
+
+    legacy_key = str(get_external_api_key() or '').strip()
+    if legacy_key and secrets.compare_digest(candidate, legacy_key):
+        restrict_groups = get_external_api_restrict_groups()
+        allowed_group_ids = get_external_api_allowed_group_ids() if restrict_groups else []
+        allowed_suffixes = get_external_api_allowed_suffixes()
+        return {
+            'source': 'legacy',
+            'id': None,
+            'name': '默认主 API Key',
+            'permission': get_external_api_key_permission(),
+            'restrict_groups': restrict_groups,
+            'allowed_group_ids': allowed_group_ids,
+            'allowed_group_id_set': set(allowed_group_ids) if restrict_groups else None,
+            'allowed_suffixes': allowed_suffixes,
+        }, ''
+
+    if not legacy_key and not rows:
+        return None, 'not_configured'
+    return None, 'invalid'
 
 
 def is_group_allowed_for_external_api(group_id: Any, policy: Optional[Dict[str, Any]] = None) -> bool:
