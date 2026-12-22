@@ -23,20 +23,28 @@
             const accountId = Number(account?.id || 0);
             const accountEmail = String(account?.email || '').trim();
             const currentEmail = String(currentAccount || '').trim();
+            const accountType = String(account?.account_type || '').toLowerCase();
             if (
                 isTempEmailGroup
-                || !Number.isInteger(accountId)
-                || accountId <= 0
                 || !accountEmail
                 || accountEmail.toLowerCase() !== currentEmail.toLowerCase()
-                || String(account?.account_type || '').toLowerCase() !== 'outlook'
-                || String(account?.provider || '').toLowerCase() !== 'outlook'
-                || String(account?.authorization_type || '').toLowerCase() === 'imap'
                 || String(account?.status || '').toLowerCase() !== 'active'
             ) {
                 return null;
             }
-            return { id: accountId, email: accountEmail };
+            if (accountType === 'freemail') {
+                return { id: accountId, email: accountEmail, channel: 'freemail' };
+            }
+            if (
+                !Number.isInteger(accountId)
+                || accountId <= 0
+                || accountType !== 'outlook'
+                || String(account?.provider || '').toLowerCase() !== 'outlook'
+                || String(account?.authorization_type || '').toLowerCase() === 'imap'
+            ) {
+                return null;
+            }
+            return { id: accountId, email: accountEmail, channel: 'graph' };
         }
 
         function updateGraphSendMailAvailability() {
@@ -247,6 +255,33 @@
             clearGraphSendMailFeedback();
             setGraphSendMailSubmitting(true);
             try {
+                if (graphSendMailAccountSnapshot.channel === 'freemail') {
+                    const response = await fetchWithTimeout('/api/freemail/send', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            from: graphSendMailAccountSnapshot.email,
+                            to: recipientResult.recipients,
+                            subject,
+                            text: body,
+                        }),
+                        timeoutMs: GRAPH_SEND_MAIL_REQUEST_TIMEOUT_MS,
+                        timeoutMessage: 'Freemail 邮件提交超时，请确认发件记录后再重试',
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (response.ok && data?.success === true) {
+                        if (recipientsInput) recipientsInput.value = '';
+                        if (subjectInput) subjectInput.value = '';
+                        if (bodyInput) bodyInput.value = '';
+                        const msg = data.message || 'Freemail 邮件已提交发送';
+                        showGraphSendMailFeedback(msg, 'success');
+                        showToast(msg, 'success');
+                        return;
+                    }
+                    showGraphSendMailFeedback(data?.error || 'Freemail 发送失败，请检查发件渠道配置', 'error');
+                    return;
+                }
+
                 const response = await fetchWithTimeout('/api/outlook/send-mail', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -1206,7 +1241,10 @@
                             </div>
                             <div class="email-date">${escapeHtml(formatDate(email.date))}</div>
                         </div>
-                        <div class="email-subject">${escapeHtml(email.subject || '无主题')}</div>
+                        <div class="email-subject">
+                            ${escapeHtml(email.subject || '无主题')}
+                            ${email.verification_code ? `<button type="button" class="email-verification-code-chip" data-copy-code="${escapeHtml(String(email.verification_code))}" title="点击复制验证码">🔑 ${escapeHtml(String(email.verification_code))}</button>` : ''}
+                        </div>
                         <div class="email-preview">${escapeHtml((email.body_preview || '').trim() || '暂无预览内容')}</div>
                     </div>
                 </div>
@@ -1216,6 +1254,19 @@
         }
 
         function handleEmailListClick(event) {
+            const copyCodeBtn = event.target.closest('.email-verification-code-chip[data-copy-code]');
+            if (copyCodeBtn) {
+                event.stopPropagation();
+                const codeVal = copyCodeBtn.dataset.copyCode || '';
+                if (codeVal) {
+                    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                        navigator.clipboard.writeText(codeVal).then(() => showToast(`已复制验证码：${codeVal}`, 'success')).catch(() => showToast(`验证码：${codeVal}`, 'info'));
+                    } else {
+                        showToast(`验证码：${codeVal}`, 'info');
+                    }
+                }
+                return;
+            }
             const checkboxWrapper = event.target.closest('.email-checkbox-wrapper[data-email-id]');
             if (checkboxWrapper) {
                 event.stopPropagation();

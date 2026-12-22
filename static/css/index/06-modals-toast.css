@@ -3079,3 +3079,104 @@
             color: #6b7280;
             margin-left: auto;
         }
+
+        .freemail-stat-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+            gap: 8px;
+            margin-bottom: 12px;
+        }
+
+        .freemail-stat-card {
+            padding: 10px 12px;
+            border: 1px solid var(--border-color, #e5e7eb);
+            border-radius: 8px;
+            background: var(--bg-secondary, #f9fafb);
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .freemail-stat-card span {
+            font-size: 11px;
+            color: #6b7280;
+        }
+
+        .freemail-stat-card strong {
+            font-size: 15px;
+        }
+
+        .freemail-tabs {
+            display: flex;
+            gap: 6px;
+            margin-bottom: 12px;
+            border-bottom: 1px solid var(--border-color, #e5e7eb);
+            padding-bottom: 8px;
+            flex-wrap: wrap;
+        }
+
+        .freemail-tab-btn {
+            padding: 6px 12px;
+            border-radius: 8px;
+            border: 1px solid var(--border-color, #d1d5db);
+            background: var(--bg-primary, #ffffff);
+            color: inherit;
+            font-size: 13px;
+            cursor: pointer;
+        }
+
+        .freemail-tab-btn.is-active {
+            background: #0d9488;
+            border-color: #0d9488;
+            color: #ffffff;
+            font-weight: 600;
+        }
+
+        .freemail-tab-pane[hidden] {
+            display: none;
+        }
+
+        .freemail-section-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 8px;
+            flex-wrap: wrap;
+        }
+
+        .freemail-domain-chips {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-bottom: 14px;
+        }
+
+        .freemail-domain-chip {
+            padding: 3px 9px;
+            border-radius: 999px;
+            font-size: 12px;
+            background: rgba(13, 148, 136, 0.12);
+            color: #0f766e;
+            border: 1px solid rgba(13, 148, 136, 0.25);
+        }
+
+        .email-verification-code-chip {
+            display: inline-flex;
+            align-items: center;
+            margin-left: 6px;
+            padding: 1px 7px;
+            border-radius: 999px;
+            border: 1px solid rgba(13, 148, 136, 0.35);
+            background: rgba(13, 148, 136, 0.14);
+            color: #0f766e;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+            vertical-align: middle;
+        }
+
+        .email-verification-code-chip:hover {
+            background: #0d9488;
+            color: #ffffff;
+        }

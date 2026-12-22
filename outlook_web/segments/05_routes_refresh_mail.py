@@ -1208,8 +1208,11 @@ def api_refresh_account(account_id):
         )
         return jsonify({'success': False, 'error': error_payload})
 
-    if (account['account_type'] or '').strip().lower() == 'imap':
+    acc_type_norm = (account['account_type'] or '').strip().lower()
+    if acc_type_norm == 'imap':
         return jsonify({'success': False, 'error': 'IMAP 账号无需刷新 Token'})
+    if acc_type_norm == 'freemail':
+        return jsonify({'success': False, 'error': 'Freemail 域名邮箱无需刷新 Token'})
 
     cleanup_refresh_logs()
     result = refresh_outlook_account_token(account, 'manual')
@@ -1302,12 +1305,13 @@ def api_refresh_selected_accounts():
         })
 
     for account in accounts:
-        if (account['account_type'] or '').strip().lower() == 'imap':
+        acc_type_norm = (account['account_type'] or '').strip().lower()
+        if acc_type_norm in ('imap', 'freemail'):
             skipped_count += 1
             skipped_list.append({
                 'id': account['id'],
                 'email': account['email'],
-                'reason': 'IMAP 账号无需刷新 Token'
+                'reason': 'Freemail 域名邮箱无需刷新 Token' if acc_type_norm == 'freemail' else 'IMAP 账号无需刷新 Token'
             })
             continue
         refreshable_accounts.append(account)
@@ -5217,6 +5221,8 @@ def fetch_account_folder_emails(account: Dict[str, Any], folder: str, skip: int,
 def fetch_account_emails(account: Dict[str, Any], folder: str, skip: int, top: int) -> Dict[str, Any]:
     if account.get('icloud_address'):
         return fetch_icloud_isolated_emails(account, folder, skip, top)
+    if account.get('account_type') == 'freemail':
+        return fetch_freemail_account_emails(account, folder, skip, top)
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
     folder_name = normalize_folder_name(folder)
@@ -5460,6 +5466,8 @@ def api_mark_emails_read():
 
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
+    if account.get('account_type') == 'freemail':
+        return jsonify({'success': True, 'success_count': len(items), 'failed_count': 0, 'failed_ids': []})
     if account.get('account_type') == 'imap':
         return jsonify(mark_imap_account_emails_read(account, items, proxy_url))
 
@@ -5531,6 +5539,8 @@ def api_delete_emails():
 
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
+    if account.get('account_type') == 'freemail':
+        return jsonify(delete_freemail_account_emails(account, items))
     if account.get('account_type') == 'imap':
         return jsonify(delete_imap_account_emails(account, items, proxy_url))
 
@@ -5584,7 +5594,9 @@ def api_get_raw_email(email_addr, message_id):
     is_imap_uid_like = is_encoded_imap_id or msg_id_str.isdigit()
 
     raw_content = None
-    if account.get('account_type') == 'imap':
+    if account.get('account_type') == 'freemail':
+        raw_content = fetch_freemail_raw_email(account, message_id)
+    elif account.get('account_type') == 'imap':
         raw_content = get_raw_email_imap_generic(
             account['email'],
             account.get('imap_password', ''),
@@ -5690,6 +5702,8 @@ def fetch_email_detail_for_account(account, message_id, method='graph', folder='
         if retained_detail and not retained_detail_has_incomplete_attachment_metadata(retained_detail):
             return retained_detail
 
+    if account.get('account_type') == 'freemail':
+        return fetch_freemail_account_email_detail(account, message_id)
     if account.get('account_type') == 'imap':
         result = fetch_imap_account_detail_response(
             account, folder, message_id, method, id_mode, proxy_url,
@@ -5759,7 +5773,7 @@ def fetch_email_detail_for_account(account, message_id, method='graph', folder='
 @login_required
 def api_get_email_detail(email_addr, message_id):
     """获取邮件详情"""
-    account = get_account_by_email(email_addr)
+    account = resolve_account_for_email_api(email_addr)
     if not account:
         return jsonify({'success': False, 'error': '账号不存在'})
 

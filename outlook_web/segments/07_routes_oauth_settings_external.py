@@ -227,12 +227,13 @@ def api_reauthorize_account(account_id):
             )
         }), 404
 
-    if (account['account_type'] or 'outlook').strip().lower() == 'imap':
+    acc_type_norm = (account['account_type'] or 'outlook').strip().lower()
+    if acc_type_norm in ('imap', 'freemail'):
         return jsonify({
             'success': False,
             'error': build_error_payload(
                 "ACCOUNT_REAUTH_UNSUPPORTED",
-                "IMAP 账号不支持重新授权",
+                "Freemail 域名邮箱不支持重新授权" if acc_type_norm == 'freemail' else "IMAP 账号不支持重新授权",
                 "UnsupportedAccountTypeError",
                 400,
                 f"account_id={account_id}"
@@ -678,6 +679,10 @@ def api_get_settings():
     external_allowed_suffixes = get_external_api_allowed_suffixes()
     settings['external_api_allowed_suffixes'] = ', '.join(external_allowed_suffixes)
     settings['external_api_allowed_suffix_list'] = external_allowed_suffixes
+    try:
+        settings['freemail_known_domains'] = freemail_store().list_all_known_domains()
+    except Exception:
+        settings['freemail_known_domains'] = []
     # 返回 DuckMail 设置
     settings['duckmail_base_url'] = get_duckmail_base_url()
     settings['duckmail_api_key'] = get_duckmail_api_key()
@@ -2007,12 +2012,12 @@ def _queue_formal_account_for_auto_auth(account_id: int) -> Dict[str, Any]:
         }
 
     account_type = str(account.get('account_type') or 'outlook').lower()
-    if account_type == 'imap':
+    if account_type in ('imap', 'freemail'):
         return {
             'success': False,
             'account_id': account_id,
             'email': str(account.get('email') or ''),
-            'error': 'IMAP 账号不支持加入 Outlook 自动化授权',
+            'error': 'Freemail 域名邮箱不支持加入 Outlook 自动化授权' if account_type == 'freemail' else 'IMAP 账号不支持加入 Outlook 自动化授权',
             'error_code': 'ACCOUNT_AUTO_AUTH_UNSUPPORTED',
         }
 

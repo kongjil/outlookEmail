@@ -6,6 +6,7 @@
         let lastLoadedWebdavBackupSettings = null;
         let cloudflareSettingsChannels = [];
         let externalApiKeysList = [];
+        let freemailSettingsKnownDomains = [];
         const externalApiKeyRevealedIds = new Set();
         let lastNormalMailRetentionStatus = null;
         let lastLoadedSkinSettings = null;
@@ -670,6 +671,22 @@
             'icloud.com', 'me.com', 'gmail.com', 'qq.com', '163.com', '126.com', 'aliyun.com',
         ];
 
+        function getExternalApiSuffixPresetsList() {
+            const seen = new Set();
+            const list = [];
+            const extra = Array.isArray(freemailSettingsKnownDomains) && freemailSettingsKnownDomains.length
+                ? freemailSettingsKnownDomains
+                : (typeof getFreemailKnownDomains === 'function' ? getFreemailKnownDomains() : []);
+            [...EXTERNAL_API_SUFFIX_PRESETS, ...extra].forEach(raw => {
+                const val = String(raw || '').trim().toLowerCase();
+                if (val && !seen.has(val)) {
+                    seen.add(val);
+                    list.push(val);
+                }
+            });
+            return list;
+        }
+
         function parseExternalApiSuffixInput(rawText) {
             const tokens = String(rawText || '').split(/[,，;；/\r\n\s]+/);
             const seen = new Set();
@@ -794,7 +811,7 @@
         function renderExternalApiSuffixPresets() {
             const container = document.getElementById('settingsExternalApiSuffixPresets');
             if (!container) return;
-            container.innerHTML = EXTERNAL_API_SUFFIX_PRESETS.map(suffix => `
+            container.innerHTML = getExternalApiSuffixPresetsList().map(suffix => `
                 <button type="button" class="external-api-suffix-chip" data-suffix="${escapeHtml(suffix)}"
                         onclick="toggleExternalApiSuffixPreset('${escapeHtml(suffix)}')">${escapeHtml(suffix)}</button>
             `).join('');
@@ -878,7 +895,7 @@
         function renderExternalApiKeyEditorSuffixPresets() {
             const container = document.getElementById('extKeySuffixPresets');
             if (!container) return;
-            container.innerHTML = EXTERNAL_API_SUFFIX_PRESETS.map(suffix => `
+            container.innerHTML = getExternalApiSuffixPresetsList().map(suffix => `
                 <button type="button" class="external-api-suffix-chip" data-suffix="${escapeHtml(suffix)}"
                         onclick="toggleExternalApiKeyEditorSuffixPreset('${escapeHtml(suffix)}')">${escapeHtml(suffix)}</button>
             `).join('');
@@ -2314,6 +2331,9 @@
                     if (extSuffixesEl) {
                         extSuffixesEl.value = data.settings.external_api_allowed_suffixes || '';
                     }
+                    freemailSettingsKnownDomains = Array.isArray(data.settings.freemail_known_domains)
+                        ? data.settings.freemail_known_domains
+                        : [];
                     renderExternalApiSuffixPresets();
                     syncExternalApiSuffixPresetsUI();
                     document.getElementById('settingsDuckmailBaseUrl').value = data.settings.duckmail_base_url || '';

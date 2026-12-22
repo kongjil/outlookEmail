@@ -517,8 +517,11 @@ def upsert_graph_authorized_account(email: str, password: str, client_id: str,
     rt_updated_at = format_refresh_token_datetime(rt_anchor_now)
 
     def _update_existing_row(row_obj) -> Dict[str, Any]:
-        if str(row_obj['account_type'] or 'outlook').strip().lower() == 'imap':
+        existing_type = str(row_obj['account_type'] or 'outlook').strip().lower()
+        if existing_type == 'imap':
             raise ValueError('同名自定义 IMAP 账号已存在，不能覆盖为 Outlook OAuth 账号')
+        if existing_type == 'freemail':
+            raise ValueError('同名 Freemail 域名邮箱已存在，不能覆盖为 Outlook OAuth 账号')
         account_id_val = int(row_obj['id'])
         if authorization_type is None:
             norm_auth_type = normalize_outlook_authorization_type(row_obj['authorization_type'] or '')

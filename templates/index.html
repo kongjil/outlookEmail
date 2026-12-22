@@ -18,6 +18,7 @@
     {% include "partials/index/dialogs-management.html" %}
     {% include "partials/index/dialogs-oauth.html" %}
     {% include "partials/index/dialogs-icloud.html" %}
+    {% include "partials/index/dialogs-freemail.html" %}
 
     <!-- 消息提示 -->
     <div class="toast" id="toast"></div>
@@ -44,6 +45,7 @@
     <script src="{{ url_for('static', filename='js/index/14-icloud.js', v=frontend_asset_hash) }}"></script>
     <script src="{{ url_for('static', filename='js/index/15-forwarding.js', v=frontend_asset_hash) }}"></script>
     <script src="{{ url_for('static', filename='js/index/16-refresh-strategy.js', v=frontend_asset_hash) }}"></script>
+    <script src="{{ url_for('static', filename='js/index/17-freemail.js', v=frontend_asset_hash) }}"></script>
 
     <!-- 全屏查看邮件模态框 -->
     <div id="fullscreenEmailModal" class="fullscreen-email-modal" onmousedown="closeFullscreenEmailOnBackdrop(event)">

@@ -1159,6 +1159,8 @@ def update_account_authorization_type(account_id: int, authorization_type: Any, 
         return False
     if str(row['account_type'] or '').strip().lower() == 'imap':
         normalized = ''
+    elif str(row['account_type'] or '').strip().lower() == 'freemail':
+        normalized = 'freemail'
     cursor = database.execute(
         'UPDATE accounts SET authorization_type = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
         (normalized, account_id),
@@ -1203,6 +1205,11 @@ def resolve_account_by_address(email_addr: str) -> Optional[Dict]:
         account = resolve_account_record(row, matched_alias=normalized)
         account.update(context)
         return account
+
+    from outlook_web.freemail_store import FreemailStore
+    freemail_account = FreemailStore(db, get_cipher()).resolve_catchall_account(normalized)
+    if freemail_account:
+        return freemail_account
 
     return None
 
@@ -2310,13 +2317,17 @@ def update_account(account_id: int, email_addr: str, password: str, client_id: s
         except Exception:
             existing_refresh_token = str(current_account['refresh_token'] or '') if current_account else ''
         refresh_token_changed = refresh_token != existing_refresh_token
-        effective_authorization_type = (
-            get_account_authorization_type(current_account)
-            if authorization_type is None and current_account
-            else normalize_outlook_authorization_type(authorization_type, strict=True)
-        )
-        if str(account_type or '').strip().lower() == 'imap':
+        norm_acc_type = str(account_type or '').strip().lower()
+        if norm_acc_type == 'imap':
             effective_authorization_type = ''
+        elif norm_acc_type == 'freemail':
+            effective_authorization_type = 'freemail'
+        else:
+            effective_authorization_type = (
+                get_account_authorization_type(current_account)
+                if authorization_type is None and current_account
+                else normalize_outlook_authorization_type(authorization_type, strict=True)
+            )
         should_init_forward_cursor = bool(
             forward_enabled and current_account and not current_account['forward_enabled']
         )

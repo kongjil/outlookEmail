@@ -367,6 +367,7 @@
                 const [response] = await Promise.all([
                     fetch('/api/groups'),
                     loadICloudManagedMailboxes(),
+                    typeof loadFreemailInstancesQuietly === 'function' ? loadFreemailInstancesQuietly() : Promise.resolve(),
                 ]);
                 const data = await response.json();
 
@@ -1094,11 +1095,17 @@
                 }
             } else {
                 const showICloudShortcut = isICloudTargetGroup(getGroupById(currentGroupId));
+                const showFreemailShortcut = typeof isFreemailBoundGroup === 'function' && isFreemailBoundGroup(getGroupById(currentGroupId));
                 actions.innerHTML = `
                     ${renderAccountRefreshButton()}
                     ${showICloudShortcut ? `
                     <button class="panel-action-btn panel-action-btn-accent" onclick="showICloudManagement()" title="iCloud 隐私邮箱管理与自动生成">
                         ☁️
+                    </button>
+                    ` : ''}
+                    ${showFreemailShortcut ? `
+                    <button class="panel-action-btn panel-action-btn-accent" onclick="showFreemailManagement()" title="Freemail 域名邮箱管理与批量生成">
+                        🌐
                     </button>
                     ` : ''}
                     <button class="panel-action-btn panel-action-btn-accent" onclick="showGetRefreshTokenModal()" title="授权并保存 Outlook 账号">
@@ -1750,7 +1757,7 @@
                     <input type="checkbox" class="account-select-checkbox" value="${acc.id}" 
                            data-account-email="${escapeHtml(acc.email)}"
                            data-account-type="${escapeHtml(acc.account_type || 'outlook')}"
-                           data-refreshable="${acc.account_type !== 'imap' ? 'true' : 'false'}"
+                           data-refreshable="${acc.account_type !== 'imap' && acc.account_type !== 'freemail' ? 'true' : 'false'}"
                            data-forward-enabled="${acc.forward_enabled ? 'true' : 'false'}"
                            onclick="handleAccountSelectionCheckboxClick(event)">
                     <div class="account-body">
@@ -1763,8 +1770,8 @@
                         </div>
                         <div class="account-meta-row">
                             <span class="account-status-pill provider"
-                                style="--pill-accent: ${acc.account_type === 'imap' ? '#0ea5e9' : '#2563eb'}">
-                                ${escapeHtml(getProviderLabel(acc.provider || (acc.account_type === 'imap' ? 'custom' : 'outlook')))}
+                                style="--pill-accent: ${acc.account_type === 'freemail' ? '#0d9488' : (acc.account_type === 'imap' ? '#0ea5e9' : '#2563eb')}">
+                                ${escapeHtml(getProviderLabel(acc.provider || (acc.account_type === 'freemail' ? 'freemail' : (acc.account_type === 'imap' ? 'custom' : 'outlook'))))}
                             </span>
                             ${acc.status === 'inactive' ? '<span class="account-status-pill muted">已停用</span>' : ''}
                             ${acc.last_refresh_status === 'failed' ? '<span class="account-status-pill danger">刷新失败</span>' : ''}
@@ -1786,7 +1793,7 @@
                             <button class="account-action-btn" type="button" data-account-action="share" data-account-id="${acc.id}" data-account-email="${escapeHtml(acc.email)}">分享邮箱</button>
                             <button class="account-action-btn" type="button" data-account-action="forwardingLogs" data-account-id="${acc.id}" data-account-email="${escapeHtml(acc.email)}">转发日志</button>
                             <button class="account-action-btn" type="button" data-account-action="toggleStatus" data-account-id="${acc.id}" data-account-status="${escapeHtml(acc.status || 'active')}">${acc.status === 'inactive' ? '启用账号' : '停用账号'}</button>
-                            ${(acc.account_type || 'outlook') !== 'imap' ? `<button class="account-action-btn" type="button" data-account-action="outlookAutoAuth" data-account-id="${acc.id}" data-account-email="${escapeHtml(acc.email)}">加入自动授权</button>` : ''}
+                            ${(acc.account_type || 'outlook') !== 'imap' && (acc.account_type || 'outlook') !== 'freemail' ? `<button class="account-action-btn" type="button" data-account-action="outlookAutoAuth" data-account-id="${acc.id}" data-account-email="${escapeHtml(acc.email)}">加入自动授权</button>` : ''}
                             <button class="account-action-btn" type="button" data-account-action="edit" data-account-id="${acc.id}">编辑账号</button>
                             <button class="account-action-btn delete" type="button" data-account-action="delete" data-account-id="${acc.id}" data-account-email="${escapeHtml(acc.email)}">删除账号</button>
                         </div>
@@ -2664,6 +2671,7 @@
             yahoo: 'Yahoo',
             aliyun: 'Aliyun',
             '2925': '2925邮箱',
+            freemail: 'Freemail',
             custom: 'Custom IMAP'
         };
 

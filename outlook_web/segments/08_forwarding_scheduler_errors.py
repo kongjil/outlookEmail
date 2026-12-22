@@ -628,6 +628,9 @@ def fetch_forward_detail(account: Dict[str, Any], message_id: str, folder: str =
                          imap_server: str = '') -> Optional[Dict[str, Any]]:
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
+    if account.get('account_type') == 'freemail':
+        detail_payload = fetch_freemail_account_email_detail(account, str(message_id))
+        return detail_payload.get('email') if detail_payload and detail_payload.get('success') else None
     if account.get('account_type') == 'imap':
         result = get_email_detail_imap_generic_result(
             account['email'],
@@ -2228,10 +2231,24 @@ def api_update_account_v2(account_id):
     if imap_port < 1 or imap_port > 65535:
         return jsonify({'success': False, 'error': 'IMAP 端口无效'})
 
+    current_account_type = str(current_account.get('account_type') or 'outlook').strip().lower()
+    is_freemail = current_account_type == 'freemail' or account_type == 'freemail'
     provider_meta = get_provider_meta(provider, email_addr)
-    is_outlook = account_type == 'outlook' or provider_meta['key'] == 'outlook'
+    is_outlook = (not is_freemail) and (account_type == 'outlook' or provider_meta['key'] == 'outlook')
 
-    if is_outlook:
+    if is_freemail:
+        if not email_addr:
+            return jsonify({'success': False, 'error': '邮箱不能为空'})
+        account_type = 'freemail'
+        provider = 'freemail'
+        authorization_type = 'freemail'
+        client_id = ''
+        refresh_token = ''
+        password = ''
+        imap_host = ''
+        imap_port = 993
+        imap_password = ''
+    elif is_outlook:
         if not email_addr or not client_id or not refresh_token:
             return jsonify({'success': False, 'error': '邮箱、Client ID 和 Refresh Token 不能为空'})
         account_type = 'outlook'
@@ -2516,6 +2533,12 @@ def email_matches_filters(account: Dict[str, Any], item: Dict[str, Any],
 
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
+    if account.get('account_type') == 'freemail':
+        detail_payload = fetch_freemail_account_email_detail(account, str(item.get('id', '')))
+        if detail_payload and detail_payload.get('success'):
+            body = str((detail_payload.get('email') or {}).get('body', '') or '')
+            return keyword_folded in strip_html_content(body).casefold()
+        return False
     if account.get('account_type') == 'imap':
         detail_payload = get_email_detail_imap_generic_result(
             account['email'],

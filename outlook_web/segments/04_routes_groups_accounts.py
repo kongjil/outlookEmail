@@ -582,6 +582,8 @@ def api_export_group(group_id):
     )
 
 def format_account_export_line(account: Dict[str, Any]) -> str:
+    if account.get('account_type') == 'freemail':
+        return str(account.get('email') or '').strip()
     if account.get('account_type') == 'imap':
         provider = account.get('provider', 'custom')
         imap_password = account.get('imap_password', '')

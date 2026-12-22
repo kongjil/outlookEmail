@@ -1,0 +1,173 @@
+<div class="modal" id="freemailManagementModal" role="dialog" aria-modal="true" aria-labelledby="freemailTitle">
+    <div class="modal-content icloud-management freemail-management">
+        <div class="modal-header">
+            <h3 id="freemailTitle">🌐 域名邮箱管理（Freemail）</h3>
+            <button class="modal-close" type="button" onclick="hideModal('freemailManagementModal')" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-body">
+            <p class="form-hint">对接 Cloudflare Workers 部署的 Freemail 域名邮箱实例：同步与批量生成域名邮箱至本地分组，支持子域名轮换 / DNS 恢复、多渠道发件，并自动纳入多 API Key 与项目池。</p>
+            <p id="freemailMessage" role="status" aria-live="polite"></p>
+            <div class="icloud-columns">
+                <aside aria-label="Freemail 实例列表">
+                    <div class="icloud-actions">
+                        <button class="btn btn-secondary" data-fm-action="new" type="button">+ 新增实例</button>
+                        <button class="btn btn-secondary" data-fm-action="refresh" type="button">刷新状态</button>
+                    </div>
+                    <div id="freemailInstanceList"></div>
+                </aside>
+                <section>
+                    <form id="freemailInstanceForm" onsubmit="saveFreemailInstance(event)">
+                        <div class="icloud-fields">
+                            <label>实例名称<input class="form-input" id="fmName" type="text" required maxlength="80" placeholder="例如：主力 Freemail"></label>
+                            <label>Freemail 服务地址<input class="form-input" id="fmBaseUrl" type="url" required placeholder="https://freemail.959298.xyz"></label>
+                            <label>默认绑定分组<select class="form-select" id="fmGroupId"></select></label>
+                            <label>管理员 Token（JWT_TOKEN）<input class="form-input" id="fmAdminToken" type="password" autocomplete="new-password" placeholder="编辑留空保留已存 Token"></label>
+                            <label>备注<input class="form-input" id="fmRemark" type="text" maxlength="300" placeholder="可选备注"></label>
+                        </div>
+                        <div class="icloud-actions">
+                            <label><input type="checkbox" id="fmEnabled" checked>启用实例</label>
+                            <label><input type="checkbox" id="fmCatchAll" checked>启用 Catch-All 域名自动识别（未同步前缀也可直接拉信）</label>
+                            <label><input type="checkbox" id="fmMoveExisting">修改绑定分组时同步迁移该实例下已有本地邮箱</label>
+                        </div>
+                        <p id="fmCredentialHint" class="form-hint"></p>
+                        <div class="icloud-actions">
+                            <button class="btn btn-primary" type="submit">保存实例</button>
+                            <button class="btn btn-secondary" type="button" data-fm-action="test">测试连接</button>
+                            <button class="btn btn-secondary" type="button" data-fm-action="delete-instance">删除本地实例</button>
+                        </div>
+                    </form>
+
+                    <div id="freemailConnectedPanel" hidden>
+                        <hr>
+                        <div class="freemail-stat-grid" id="fmInstanceStats"></div>
+                        <div class="freemail-tabs" role="tablist">
+                            <button type="button" class="freemail-tab-btn is-active" data-fm-tab="mailboxes" onclick="switchFreemailTab('mailboxes')">邮箱生成与同步</button>
+                            <button type="button" class="freemail-tab-btn" data-fm-tab="domains" onclick="switchFreemailTab('domains')">子域名轮换与 DNS</button>
+                            <button type="button" class="freemail-tab-btn" data-fm-tab="send" onclick="switchFreemailTab('send')">发件与发件记录</button>
+                        </div>
+
+                        <div class="freemail-tab-pane" id="fmTabMailboxes">
+                            <div class="freemail-section-head">
+                                <strong>当前运行时可用域名</strong>
+                                <button type="button" class="btn btn-secondary btn-sm" data-fm-action="refresh-domains">刷新域名列表</button>
+                            </div>
+                            <div class="freemail-domain-chips" id="fmDomainChips"></div>
+
+                            <h4>创建单个域名邮箱</h4>
+                            <div class="icloud-fields">
+                                <label>目标域名<select class="form-select" id="fmCreateDomain"></select></label>
+                                <label>自定义前缀（留空随机生成）<input class="form-input" id="fmCreateLocal" placeholder="例如：reg2026"></label>
+                                <label>备注（可选）<input class="form-input" id="fmCreateRemark" placeholder="例如：GPT注册专用"></label>
+                            </div>
+                            <div class="icloud-actions">
+                                <button type="button" class="btn btn-primary" data-fm-action="create-one">创建并加入分组</button>
+                            </div>
+
+                            <hr>
+                            <h4>批量随机生成并入库</h4>
+                            <div class="icloud-fields">
+                                <label>生成模式
+                                    <select class="form-select" id="fmBatchMode" onchange="syncFreemailBatchModeUI()">
+                                        <option value="single">按指定域名批量生成</option>
+                                        <option value="all">按全部可用域名每域生成 N 个</option>
+                                    </select>
+                                </label>
+                                <label id="fmBatchDomainLabel">目标域名<select class="form-select" id="fmBatchDomain"></select></label>
+                                <label id="fmBatchCountLabel">生成数量（1–50）<input class="form-input" id="fmBatchCount" type="number" min="1" max="50" value="10"></label>
+                                <label>批量备注（可选）<input class="form-input" id="fmBatchRemark" placeholder="例如：批次-1222"></label>
+                            </div>
+                            <div class="icloud-actions">
+                                <button type="button" class="btn btn-primary" data-fm-action="generate-batch">批量生成并加入分组</button>
+                            </div>
+
+                            <hr>
+                            <h4>同步远端已有 / Catch-All 邮箱到本地分组</h4>
+                            <div class="icloud-fields">
+                                <label>按域名过滤（可选）<select class="form-select" id="fmSyncDomain"><option value="">全部域名</option></select></label>
+                                <label>最大同步页数（每页 200）<input class="form-input" id="fmSyncMaxPages" type="number" min="1" max="100" value="25"></label>
+                            </div>
+                            <div class="icloud-actions">
+                                <button type="button" class="btn btn-secondary" data-fm-action="sync">一键同步远端邮箱</button>
+                            </div>
+                            <div id="fmLastSyncSummary" class="form-hint"></div>
+                        </div>
+
+                        <div class="freemail-tab-pane" id="fmTabDomains" hidden>
+                            <div class="freemail-section-head">
+                                <span>根域名（ROOT_MAIL_ZONE）：<strong id="fmRootZoneLabel">—</strong></span>
+                                <div class="icloud-actions" style="margin: 0;">
+                                    <button type="button" class="btn btn-secondary btn-sm" data-fm-action="load-mail-domains">刷新域名状态</button>
+                                    <button type="button" class="btn btn-primary btn-sm" data-fm-action="rotate-random">🎲 随机轮换新子域</button>
+                                </div>
+                            </div>
+                            <div class="icloud-fields">
+                                <label>指定子域前缀轮换
+                                    <div class="settings-inline-action">
+                                        <input class="form-input" id="fmRotateCustomLabel" placeholder="例如：mail2026">
+                                        <button type="button" class="btn btn-secondary btn-sm" data-fm-action="rotate-custom">指定轮换</button>
+                                    </div>
+                                </label>
+                                <label>手动添加域名
+                                    <div class="settings-inline-action">
+                                        <input class="form-input" id="fmManualDomainInput" placeholder="例如：sub.959298.xyz">
+                                        <button type="button" class="btn btn-secondary btn-sm" data-fm-action="add-manual-domain">手动添加</button>
+                                    </div>
+                                </label>
+                                <label>退服子域 DNS 恢复时长（分钟）<input class="form-input" id="fmRestoreDnsMinutes" type="number" min="1" max="1440" value="30"></label>
+                            </div>
+                            <div class="icloud-table-wrap">
+                                <table class="icloud-table">
+                                    <thead>
+                                        <tr>
+                                            <th>域名</th>
+                                            <th>来源 / 状态</th>
+                                            <th>DNS 状态</th>
+                                            <th>操作</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="fmMailDomainsBody">
+                                        <tr><td colspan="4">点击「刷新域名状态」加载子域名轮换池</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="freemail-tab-pane" id="fmTabSend" hidden>
+                            <h4>通过 Freemail 发件（自动路由 Resend / SendFlare / Cyberpersons）</h4>
+                            <div class="icloud-fields">
+                                <label>发件域名邮箱<input class="form-input" id="fmSendFrom" type="email" placeholder="例如：notice@959298.xyz"></label>
+                                <label>发件人名称（可选）<input class="form-input" id="fmSendFromName" placeholder="例如：Support"></label>
+                                <label>收件人（多个用逗号分隔）<input class="form-input" id="fmSendTo" placeholder="user@example.com"></label>
+                                <label>主题<input class="form-input" id="fmSendSubject" placeholder="邮件主题"></label>
+                            </div>
+                            <div class="form-group" style="margin-top: 8px;">
+                                <label class="form-label" for="fmSendBody">正文内容</label>
+                                <textarea class="form-input" id="fmSendBody" rows="4" placeholder="输入邮件正文（纯文本）"></textarea>
+                            </div>
+                            <div class="icloud-actions">
+                                <button type="button" class="btn btn-primary" data-fm-action="send-mail">发送邮件</button>
+                                <button type="button" class="btn btn-secondary" data-fm-action="load-sent">查看该发件箱历史记录</button>
+                            </div>
+                            <div class="icloud-table-wrap" style="margin-top: 10px;">
+                                <table class="icloud-table">
+                                    <thead>
+                                        <tr>
+                                            <th>收件人</th>
+                                            <th>主题</th>
+                                            <th>渠道 / 状态</th>
+                                            <th>时间</th>
+                                            <th>操作</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="fmSentHistoryBody">
+                                        <tr><td colspan="5">填写发件域名邮箱并点击「查看该发件箱历史记录」</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </div>
+</div>

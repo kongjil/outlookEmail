@@ -603,6 +603,9 @@ MAIL_PROVIDERS = {
     "icloud": {
         "label": "iCloud", "imap_host": "imap.mail.me.com", "imap_port": 993, "account_type": "imap",
     },
+    "freemail": {
+        "label": "Freemail 域名邮箱", "imap_host": "", "imap_port": 993, "account_type": "freemail",
+    },
     "outlook": {
         "label": "Outlook",
         "imap_host": IMAP_SERVER_NEW,
@@ -785,6 +788,7 @@ INDEX_JS_FILES = (
     'js/index/14-icloud.js',
     'js/index/15-forwarding.js',
     'js/index/16-refresh-strategy.js',
+    'js/index/17-freemail.js',
 )
 
 # GPTMail API 配置
@@ -2793,6 +2797,9 @@ def init_db_schema(conn):
 
     from outlook_web.icloud_store import init_icloud_schema
     init_icloud_schema(conn)
+
+    from outlook_web.freemail_store import init_freemail_schema
+    init_freemail_schema(conn)
 
     forwarding_store.init_schema(conn, encrypt_data, decrypt_data)
 
