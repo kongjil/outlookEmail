@@ -445,8 +445,6 @@
                     copy: document.getElementById('refreshCopySelectedBtn'),
                     export: document.getElementById('refreshExportSelectedBtn'),
                     refresh: document.getElementById('refreshSelectedBtn'),
-                    enableForwarding: document.getElementById('refreshEnableForwardingBtn'),
-                    disableForwarding: document.getElementById('refreshDisableForwardingBtn'),
                     disableAccounts: document.getElementById('refreshDisableAccountsBtn'),
                     proxy: document.getElementById('refreshProxyBtn'),
                     delete: document.getElementById('refreshDeleteSelectedBtn'),
@@ -670,9 +668,6 @@
             const hasVisibleItems = visibleIds.length > 0;
             const hasSelection = selectedIds.length > 0;
             const allVisibleSelected = hasVisibleItems && visibleSelectedCount === visibleIds.length;
-            const selectedAccounts = getSelectedRefreshAccounts();
-            const enableForwardingCount = selectedAccounts.filter(account => !account.forward_enabled).length;
-            const disableForwardingCount = selectedAccounts.filter(account => !!account.forward_enabled).length;
 
             const modalEl = document.getElementById('refreshModal');
             modalEl?.classList.toggle('refresh-selection-mode', refreshModalState.selectionMode);
@@ -725,29 +720,6 @@
             if (exportSelectedBtn) {
                 exportSelectedBtn.disabled = !hasSelection || refreshModalState.isRunning;
                 exportSelectedBtn.textContent = hasSelection ? `导出 (${selectedIds.length})` : '导出';
-            }
-
-            const enableForwardingBtn = document.getElementById('refreshEnableForwardingBtn');
-            const disableForwardingBtn = document.getElementById('refreshDisableForwardingBtn');
-            const isForwardingUpdating = enableForwardingBtn?.dataset.loading === 'true'
-                || disableForwardingBtn?.dataset.loading === 'true';
-            if (enableForwardingBtn) {
-                enableForwardingBtn.disabled = !hasSelection || enableForwardingCount === 0 || refreshModalState.isRunning || isForwardingUpdating;
-                enableForwardingBtn.title = hasSelection && enableForwardingCount === 0 ? '所选账号已全部开启转发' : '';
-                if (enableForwardingBtn.dataset.loading !== 'true') {
-                    enableForwardingBtn.textContent = enableForwardingCount > 0 && enableForwardingCount !== selectedIds.length
-                        ? `开启转发 (${enableForwardingCount})`
-                        : '开启转发';
-                }
-            }
-            if (disableForwardingBtn) {
-                disableForwardingBtn.disabled = !hasSelection || disableForwardingCount === 0 || refreshModalState.isRunning || isForwardingUpdating;
-                disableForwardingBtn.title = hasSelection && disableForwardingCount === 0 ? '所选账号已全部取消转发' : '';
-                if (disableForwardingBtn.dataset.loading !== 'true') {
-                    disableForwardingBtn.textContent = disableForwardingCount > 0 && disableForwardingCount !== selectedIds.length
-                        ? `取消转发 (${disableForwardingCount})`
-                        : '取消转发';
-                }
             }
 
             const proxyBtn = document.getElementById('refreshProxyBtn');
@@ -1402,10 +1374,25 @@
             }
         }
 
+        async function createRefreshTaskTicket(ticketUrl, payload = {}) {
+            const response = await fetch(ticketUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok || !data.success || !data.task_id) {
+                const error = new Error(data.message || data.error || '创建刷新任务失败');
+                error.status = response.status;
+                throw error;
+            }
+            return data;
+        }
+
         // 全量刷新所有账号
         async function refreshAllAccounts() {
             const btn = document.getElementById('refreshAllBtn');
-            if (btn?.disabled) {
+            if (btn?.disabled || refreshModalState.isRunning) {
                 return;
             }
 
@@ -1414,7 +1401,18 @@
             }
 
             const workers = getConfiguredRefreshParallelWorkers();
-            const streamUrl = `/api/accounts/trigger-scheduled-refresh?force=true&parallel_workers=${encodeURIComponent(workers)}`;
+            let streamUrl = '';
+            try {
+                const ticket = await createRefreshTaskTicket('/api/accounts/trigger-scheduled-refresh-task', {
+                    force: true,
+                    parallel_workers: workers,
+                });
+                streamUrl = ticket.stream_url
+                    || `/api/accounts/trigger-scheduled-refresh?force=true&parallel_workers=${encodeURIComponent(workers)}&task_id=${encodeURIComponent(ticket.task_id)}`;
+            } catch (error) {
+                showToast(error.message || '刷新请求失败', error.status === 409 ? 'warning' : 'error');
+                return;
+            }
             await startRefreshEventStream(streamUrl, {
                 taskLabel: '全量刷新',
                 startSummary: '正在准备全量刷新任务',
@@ -1464,12 +1462,22 @@
 
         async function retryFailedAccounts() {
             const btn = document.getElementById('retryFailedBtn');
-            if (btn?.disabled) {
+            if (btn?.disabled || refreshModalState.isRunning) {
                 return;
             }
 
             const workers = getConfiguredRefreshParallelWorkers();
-            const streamUrl = `/api/accounts/refresh-failed-stream?parallel_workers=${encodeURIComponent(workers)}`;
+            let streamUrl = '';
+            try {
+                const ticket = await createRefreshTaskTicket('/api/accounts/refresh-failed-task', {
+                    parallel_workers: workers,
+                });
+                streamUrl = ticket.stream_url
+                    || `/api/accounts/refresh-failed-stream?parallel_workers=${encodeURIComponent(workers)}&task_id=${encodeURIComponent(ticket.task_id)}`;
+            } catch (error) {
+                showToast(error.message || '重试请求失败', error.status === 409 ? 'warning' : 'error');
+                return;
+            }
             await startRefreshEventStream(streamUrl, {
                 taskLabel: '失败重试',
                 startSummary: '正在准备失败重试任务',
@@ -1904,8 +1912,8 @@
                 clearEditAccountSecrets();
             }
 
-            if (typeof stopNormalMailRetentionStatusPolling === 'function') {
-                stopNormalMailRetentionStatusPolling();
+            if (typeof stopNormalMailRetentionStatusPoll === 'function') {
+                stopNormalMailRetentionStatusPoll();
             }
 
             if (typeof graphAuthState !== 'undefined' && graphAuthState) {

@@ -86,6 +86,10 @@
                                         <input type="text" class="form-input" id="settingsExternalApiKey" placeholder="输入或生成对外 API Key">
                                         <button class="btn btn-secondary" onclick="generateExternalApiKey()">🔑 随机生成</button>
                                     </div>
+                                    <label class="checkbox-label" style="margin-top: 6px;">
+                                        <input type="checkbox" id="settingsClearExternalApiKey">
+                                        <span>清空已保存的默认主 Key</span>
+                                    </label>
                                     <div class="form-hint">用于对外 API 认证，调用时在 Header 中传递 <code>X-API-Key</code>。如需给不同注册机/脚本分发多个独立 API Key（各自拥有独立权限、分组与后缀白名单），请使用下方「多 API Key 管理」。</div>
                                     <div class="form-hint">如果要求对接的功能比较完整，建议直接对接 <a class="inline-link" href="https://github.com/assast/outlookEmail/blob/main/docs/api.md" target="_blank">完整 API</a>；文档已经整理成适合 AI 读取的形状，直接喂给 AI，让 AI 按完整 API 使用登录密码而不是 API Key 对接即可。</div>
                                     <div class="settings-note"><code>GET /api/external/emails?email=xxx&folder=inbox</code></div>
@@ -605,6 +609,10 @@
                         <div class="form-group">
                             <label class="form-label">GPTMail API Key</label>
                             <input type="text" class="form-input" id="settingsApiKey" placeholder="输入 GPTMail API Key">
+                            <label class="checkbox-label" style="margin-top: 6px;">
+                                <input type="checkbox" id="settingsClearGptmailApiKey">
+                                <span>清空已保存的 GPTMail API Key</span>
+                            </label>
                             <div class="form-hint">用于临时邮箱功能，可从 <a class="inline-link" href="https://mail.chatgpt.org.uk/api" target="_blank">gptmail.io</a> 获取。</div>
                         </div>
                     </div>
@@ -625,6 +633,10 @@
                         <div class="form-group">
                             <label class="form-label">DuckMail API Key（可选）</label>
                             <input type="text" class="form-input" id="settingsDuckmailApiKey" placeholder="dk_ 前缀的 API Key">
+                            <label class="checkbox-label" style="margin-top: 6px;">
+                                <input type="checkbox" id="settingsClearDuckmailApiKey">
+                                <span>清空已保存的 DuckMail API Key</span>
+                            </label>
                             <div class="form-hint">用于获取私有域名，可从 <a class="inline-link" href="https://domain.duckmail.sbs" target="_blank">domain.duckmail.sbs</a> 获取。</div>
                         </div>
                     </div>
@@ -819,7 +831,7 @@
                 <p id="genericConfirmMsg" style="margin: 0; line-height: 1.6; white-space: pre-wrap;"></p>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="hideGenericConfirmModal()">取消</button>
+                <button class="btn btn-secondary" id="genericConfirmCancelBtn" onclick="hideGenericConfirmModal()">取消</button>
                 <button class="btn btn-danger" id="genericConfirmBtn" onclick="resolveGenericConfirm()">确认</button>
             </div>
         </div>

@@ -38,6 +38,9 @@
 
   async function saveFormConfig(config) {
     await Storage.setConfig(config);
+    if (Api.isInsecureRemoteHttpUrl?.(config.serverUrl)) {
+      showMessage('警告：当前使用明文 HTTP 连接远程地址，登录密码可能被窃听，建议改用 HTTPS', 'error');
+    }
   }
 
   async function openSidePanel(nextPath) {
@@ -70,7 +73,12 @@
     try {
       await Api.loginForLaunch(config, '/');
       setConnected(true);
-      showMessage('密码验证通过，可以打开控制台');
+      showMessage(
+        Api.isInsecureRemoteHttpUrl?.(config.serverUrl)
+          ? '密码验证通过（警告：当前为远程明文 HTTP，建议尽快改用 HTTPS）'
+          : '密码验证通过，可以打开控制台',
+        Api.isInsecureRemoteHttpUrl?.(config.serverUrl) ? 'error' : ''
+      );
     } catch (error) {
       if (Api.isMissingExtensionLogin(error)) {
         try {

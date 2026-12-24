@@ -1,11 +1,16 @@
 """Database schema and encrypted state management for native Freemail integration."""
 
 import json
+import logging
+import re
 import sqlite3
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
-from outlook_web.database import insert_id, is_postgres, table_info
+from outlook_web.database import insert_id, is_postgres, recoverable_write, table_info
+
+_LOGGER = logging.getLogger(__name__)
+_DOMAIN_LABEL_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
 
 
 def init_freemail_schema(db) -> None:
@@ -70,7 +75,40 @@ def normalize_freemail_base_url(raw_url: Any, *, ssrf_checker=None) -> str:
     return f'{parsed.scheme.lower()}://{netloc}{path}'
 
 
-def normalize_domain_list(raw_domains: Any) -> List[str]:
+def normalize_single_domain(raw_value: Any, *, allow_wildcard: bool = False) -> str:
+    """Validate and normalize a single DNS domain (optionally with leading `*.`)."""
+    token = str(raw_value or '').strip().lower().lstrip('@')
+    if not token:
+        return ''
+    is_wildcard = False
+    if token.startswith('*.'):
+        if not allow_wildcard:
+            return ''
+        is_wildcard = True
+        token = token[2:]
+    token = token.lstrip('.').rstrip('.')
+    if not token or len(token) > 253 or '.' not in token:
+        return ''
+    labels = token.split('.')
+    if any(not _DOMAIN_LABEL_RE.fullmatch(label) for label in labels):
+        return ''
+    return f'*.{token}' if is_wildcard else token
+
+
+def normalize_root_zone(raw_value: Any, *, strict: bool = False) -> str:
+    """Normalize and validate a root zone domain (empty allowed when unset)."""
+    raw = str(raw_value or '').strip()
+    if not raw:
+        return ''
+    normalized = normalize_single_domain(raw, allow_wildcard=False)
+    if not normalized:
+        if strict:
+            raise ValueError('根域名格式无效，请填写合法的多段域名（如 example.com）')
+        return ''
+    return normalized
+
+
+def normalize_domain_list(raw_domains: Any, *, allow_wildcard: bool = False) -> List[str]:
     """Normalize deduplicated lowercase domain list while preserving order."""
     if raw_domains is None:
         return []
@@ -95,8 +133,8 @@ def normalize_domain_list(raw_domains: Any) -> List[str]:
     for item in raw_items:
         if isinstance(item, dict):
             item = item.get('domain') or item.get('name') or ''
-        token = str(item or '').strip().lower().lstrip('@').lstrip('.').rstrip('.')
-        if not token or '.' not in token or token in seen:
+        token = normalize_single_domain(item, allow_wildcard=allow_wildcard)
+        if not token or token in seen:
             continue
         seen.add(token)
         result.append(token)
@@ -170,7 +208,7 @@ class FreemailStore:
             'catch_all_enabled': bool(int(item.get('catch_all_enabled') if item.get('catch_all_enabled') is not None else 1)),
             'domains': domains,
             'domain_count': len(domains),
-            'root_zone': str(item.get('root_zone') or '').strip().lower(),
+            'root_zone': normalize_root_zone(item.get('root_zone'), strict=False),
             'last_synced_at': str(item.get('last_synced_at') or ''),
             'last_sync_status': str(item.get('last_sync_status') or 'idle'),
             'last_sync_message': str(item.get('last_sync_message') or ''),
@@ -282,7 +320,10 @@ class FreemailStore:
             if 'domains' in data
             else normalize_domain_list(existing.get('domains_json'))
         )
-        root_zone = str(data.get('root_zone', existing.get('root_zone', '')) or '').strip().lower()
+        root_zone = normalize_root_zone(
+            data.get('root_zone', existing.get('root_zone', '')),
+            strict='root_zone' in data,
+        )
 
         dup_sql = 'SELECT id FROM freemail_instances WHERE LOWER(base_url) = LOWER(?)'
         dup_params: List[Any] = [base_url]
@@ -363,7 +404,7 @@ class FreemailStore:
             params.append(json.dumps(normalize_domain_list(domains), ensure_ascii=False))
         if root_zone is not None:
             updates.append('root_zone = ?')
-            params.append(str(root_zone or '').strip().lower())
+            params.append(normalize_root_zone(root_zone, strict=False))
         if remote_total_mailboxes is not None:
             updates.append('remote_total_mailboxes = ?')
             params.append(max(0, int(remote_total_mailboxes)))
@@ -443,7 +484,6 @@ class FreemailStore:
                 new_remark = remark if remark else (existing['remark'] or '')
                 if (
                     existing['freemail_instance_id'] != inst_id
-                    or existing['status'] != 'active'
                     or new_remark != (existing['remark'] or '')
                 ):
                     self.db.execute(
@@ -452,7 +492,6 @@ class FreemailStore:
                         SET freemail_instance_id = ?,
                             provider = 'freemail',
                             authorization_type = 'freemail',
-                            status = 'active',
                             remark = ?,
                             updated_at = CURRENT_TIMESTAMP
                         WHERE id = ?
@@ -464,23 +503,30 @@ class FreemailStore:
                     skipped += 1
                 continue
 
-            # Avoid collision with iCloud managed addresses
+            # Avoid collision with iCloud managed addresses, manual aliases, and temp emails
             if self.db.execute('SELECT 1 FROM icloud_hme_aliases WHERE LOWER(address) = ? LIMIT 1', (email_addr,)).fetchone():
+                skipped += 1
+                continue
+            if self.db.execute('SELECT 1 FROM account_aliases WHERE LOWER(alias_email) = ? LIMIT 1', (email_addr,)).fetchone():
+                skipped += 1
+                continue
+            if self.db.execute('SELECT 1 FROM temp_emails WHERE LOWER(email) = ? LIMIT 1', (email_addr,)).fetchone():
                 skipped += 1
                 continue
 
             try:
-                self.db.execute(
-                    '''
-                    INSERT INTO accounts (
-                        email, password, client_id, refresh_token, group_id,
-                        remark, status, account_type, provider, authorization_type,
-                        freemail_instance_id, created_at, updated_at
+                with recoverable_write(self.db):
+                    self.db.execute(
+                        '''
+                        INSERT INTO accounts (
+                            email, password, client_id, refresh_token, group_id,
+                            remark, status, account_type, provider, authorization_type,
+                            freemail_instance_id, created_at, updated_at
+                        )
+                        VALUES (?, '', '', '', ?, ?, 'active', 'freemail', 'freemail', 'freemail', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                        ''',
+                        (email_addr, target_group_id, remark[:500], inst_id),
                     )
-                    VALUES (?, '', '', '', ?, ?, 'active', 'freemail', 'freemail', 'freemail', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                    ''',
-                    (email_addr, target_group_id, remark[:500], inst_id),
-                )
                 added += 1
             except sqlite3.IntegrityError:
                 skipped += 1
@@ -507,7 +553,7 @@ class FreemailStore:
         self.db.commit()
         return removed
 
-    def find_instance_for_email(self, email_addr: str, *, include_catchall: bool = True) -> Optional[Dict[str, Any]]:
+    def find_instance_for_email(self, email_addr: str, *, include_catchall: bool = True, include_secret: bool = True) -> Optional[Dict[str, Any]]:
         """Find enabled Freemail instance matching an email's domain (exact domain or root_zone subdomain)."""
         normalized = str(email_addr or '').strip().lower()
         if '@' not in normalized:
@@ -516,28 +562,38 @@ class FreemailStore:
         if not domain:
             return None
 
-        instances = self.list_instances(include_disabled=False, include_secret=True)
+        instances = self.list_instances(include_disabled=False, include_secret=False)
+        matched: Optional[Dict[str, Any]] = None
         # First pass: exact domain match
         for inst in instances:
             if include_catchall and not inst.get('catch_all_enabled'):
                 continue
             if domain in inst.get('domains', []):
-                return inst
-        # Second pass: single-level subdomain of root_zone (rotated subdomains)
-        for inst in instances:
-            if include_catchall and not inst.get('catch_all_enabled'):
-                continue
-            rz = inst.get('root_zone', '')
-            if rz and (domain == rz or domain.endswith('.' + rz)):
-                return inst
-        return None
+                matched = inst
+                break
+        # Second pass: subdomain of root_zone (rotated subdomains)
+        if matched is None:
+            for inst in instances:
+                if include_catchall and not inst.get('catch_all_enabled'):
+                    continue
+                rz = normalize_root_zone(inst.get('root_zone', ''), strict=False)
+                if rz and (domain == rz or domain.endswith('.' + rz)):
+                    matched = inst
+                    break
+        if matched is None:
+            return None
+        if not include_secret:
+            return matched
+        return self.get_instance(matched['id'], include_secret=True)
 
     def resolve_instance_for_account(self, account: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         inst_id = account.get('freemail_instance_id')
         if inst_id:
-            inst = self.get_instance(int(inst_id), include_secret=True)
-            if inst and inst.get('enabled'):
-                return inst
+            inst = self.get_instance(int(inst_id), include_secret=False)
+            if inst is not None:
+                if not inst.get('enabled'):
+                    return None
+                return self.get_instance(int(inst_id), include_secret=True)
         return self.find_instance_for_email(str(account.get('email') or ''), include_catchall=False)
 
     def resolve_catchall_account(self, email_addr: str) -> Optional[Dict[str, Any]]:
@@ -545,8 +601,17 @@ class FreemailStore:
         normalized = str(email_addr or '').strip().lower()
         if '@' not in normalized:
             return None
-        inst = self.find_instance_for_email(normalized, include_catchall=True)
+        try:
+            inst = self.find_instance_for_email(normalized, include_catchall=True, include_secret=False)
+        except ValueError as exc:
+            _LOGGER.warning('Freemail Catch-All 解析跳过异常实例: %s', exc)
+            return None
         if not inst:
+            return None
+        try:
+            self.get_instance(inst['id'], include_secret=True)
+        except ValueError as exc:
+            _LOGGER.warning('Freemail 实例 #%s Token 解密失败，跳过 Catch-All 解析: %s', inst['id'], exc)
             return None
         return {
             'id': None,

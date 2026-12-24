@@ -3801,10 +3801,14 @@ class TelegramForwardingProxySettingsTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
         self.assertTrue(payload['success'])
-        self.assertEqual(
-            payload['settings']['wecom_webhook_url'],
-            'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key',
-        )
+        self.assertEqual(payload['settings']['wecom_webhook_url'], '')
+        self.assertTrue(payload['settings']['wecom_webhook_url_configured'])
+        self.assertEqual(payload['settings']['wecom_webhook_url_masked'], '********')
+        with self.app.app_context():
+            self.assertEqual(
+                web_outlook_app.get_setting_decrypted('wecom_webhook_url', ''),
+                'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key',
+            )
 
     def test_send_forward_wecom_uses_configured_webhook(self):
         class FakeResponse:

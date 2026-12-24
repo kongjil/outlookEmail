@@ -1867,17 +1867,11 @@
             }
             document.querySelectorAll('.sort-btn').forEach(btn => {
                 btn.classList.remove('active');
-                btn.style.backgroundColor = '#ffffff';
-                btn.style.color = '#666';
-                btn.style.borderColor = '#e5e5e5';
             });
 
             const activeBtn = document.querySelector(`[data-sort="${currentSortBy}"]`);
             if (activeBtn) {
                 activeBtn.classList.add('active');
-                activeBtn.style.backgroundColor = '#1a1a1a';
-                activeBtn.style.color = '#ffffff';
-                activeBtn.style.borderColor = '#1a1a1a';
             }
         }
 
@@ -2799,6 +2793,7 @@
         function updateEditAccountFields() {
             const provider = document.getElementById('editProviderSelect')?.value || 'outlook';
             const isOutlook = provider === 'outlook';
+            const isFreemail = provider === 'freemail';
             const passwordGroup = document.getElementById('editPassword')?.closest('.form-group');
             const clientIdGroup = document.getElementById('editClientId')?.closest('.form-group');
             const refreshTokenGroup = document.getElementById('editRefreshToken')?.closest('.form-group');
@@ -2815,7 +2810,7 @@
             if (authorizationTypeGroup) authorizationTypeGroup.style.display = isOutlook ? '' : 'none';
             if (authorizationTypeSelect) authorizationTypeSelect.disabled = !isOutlook;
             if (graphScopeGroup) graphScopeGroup.style.display = isOutlook ? '' : 'none';
-            if (imapFields) imapFields.style.display = isOutlook ? 'none' : '';
+            if (imapFields) imapFields.style.display = (isOutlook || isFreemail) ? 'none' : '';
             if (customImapFields) customImapFields.style.display = provider === 'custom' ? '' : 'none';
             if (reauthorizeGroup) reauthorizeGroup.style.display = isOutlook ? '' : 'none';
         }

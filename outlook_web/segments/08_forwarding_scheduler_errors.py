@@ -213,10 +213,14 @@ def _parse_safe_smtp_port(raw_value: Any, default: int = 465) -> int:
     return port if 1 <= port <= 65535 else default
 
 
+def _sanitize_smtp_header(value: Any) -> str:
+    return re.sub(r'[\r\n\x00-\x1f\x7f]+', ' ', str(value or '')).strip()
+
+
 def send_forward_email(subject: str, body_text: str, body_html: str = '', config=None) -> bool:
     if config is not None:
         return send_forward_email_with_config(config, subject, body_text, body_html)
-    recipient = get_setting('email_forward_recipient', '').strip()
+    recipient = _sanitize_smtp_header(get_setting('email_forward_recipient', ''))
     host = get_setting('smtp_host', '').strip()
     if not recipient or not host:
         return False
@@ -225,7 +229,7 @@ def send_forward_email(subject: str, body_text: str, body_html: str = '', config
     username = get_setting('smtp_username', '').strip()
     password = get_setting_decrypted('smtp_password', '').strip()
     smtp_from_email = get_setting('smtp_from_email', '').strip()
-    from_email = smtp_from_email or username
+    from_email = _sanitize_smtp_header(smtp_from_email or username)
     if not from_email:
         return False
     use_tls = get_bool_setting('smtp_use_tls', False)
@@ -234,7 +238,7 @@ def send_forward_email(subject: str, body_text: str, body_html: str = '', config
     message = EmailMessage()
     message['From'] = from_email
     message['To'] = recipient
-    message['Subject'] = subject
+    message['Subject'] = _sanitize_smtp_header(subject) or '[邮件转发]'
     message.set_content(body_text)
     if body_html:
         message.add_alternative(body_html, subtype='html')
@@ -253,7 +257,7 @@ def send_forward_email(subject: str, body_text: str, body_html: str = '', config
 
 
 def send_forward_email_with_config(config: Dict[str, Any], subject: str, body_text: str, body_html: str = '') -> bool:
-    recipient = str(config.get('recipient', '') or '').strip()
+    recipient = _sanitize_smtp_header(config.get('recipient', ''))
     host = str(config.get('host', '') or '').strip()
     if not recipient or not host:
         return False
@@ -261,7 +265,7 @@ def send_forward_email_with_config(config: Dict[str, Any], subject: str, body_te
     port = _parse_safe_smtp_port(config.get('port'), 465)
     username = str(config.get('username', '') or '').strip()
     password = str(config.get('password', '') or '')
-    from_email = str(config.get('from_email', '') or '').strip() or username
+    from_email = _sanitize_smtp_header(str(config.get('from_email', '') or '').strip() or username)
     if not from_email:
         return False
     use_tls = str(config.get('use_tls', '')).lower() in ('1', 'true', 'yes', 'on')
@@ -270,7 +274,7 @@ def send_forward_email_with_config(config: Dict[str, Any], subject: str, body_te
     message = EmailMessage()
     message['From'] = from_email
     message['To'] = recipient
-    message['Subject'] = subject
+    message['Subject'] = _sanitize_smtp_header(subject) or '[邮件转发]'
     message.set_content(body_text)
     if body_html:
         message.add_alternative(body_html, subtype='html')
@@ -339,6 +343,7 @@ def send_forward_wecom(text: str, config=None) -> bool:
     webhook_url = get_setting_decrypted('wecom_webhook_url', '').strip()
     if not webhook_url:
         return False
+    webhook_url = forwarding_store.normalize_wecom_url(webhook_url)
     response = post_with_proxy_fallback(
         webhook_url,
         json={
@@ -349,14 +354,19 @@ def send_forward_wecom(text: str, config=None) -> bool:
         },
         timeout=15,
         sensitive_url=True,
+        allow_redirects=False,
     )
-    return response.ok
+    status_code = getattr(response, 'status_code', None)
+    if status_code is not None and 300 <= status_code < 400:
+        return False
+    return bool(response.ok)
 
 
 def send_forward_wecom_with_config(config: Dict[str, Any], text: str) -> bool:
     webhook_url = str(config.get('webhook_url', '') or '').strip()
     if not webhook_url:
         return False
+    webhook_url = forwarding_store.normalize_wecom_url(webhook_url)
     response = post_with_proxy_fallback(
         webhook_url,
         json={
@@ -367,8 +377,12 @@ def send_forward_wecom_with_config(config: Dict[str, Any], text: str) -> bool:
         },
         timeout=15,
         sensitive_url=True,
+        allow_redirects=False,
     )
-    return response.ok
+    status_code = getattr(response, 'status_code', None)
+    if status_code is not None and 300 <= status_code < 400:
+        return False
+    return bool(response.ok)
 
 
 def resolve_feishu_forward_config(config=None, *, require_webhook: bool = True) -> Dict[str, str]:
@@ -546,7 +560,7 @@ def forward_email_matches_policy(email_detail: Dict[str, Any], route: Dict[str, 
 
 
 def build_forward_payload(account: Dict[str, Any], email_detail: Dict[str, Any]) -> tuple[str, str, str, str]:
-    subject = email_detail.get('subject') or '无主题'
+    subject = _sanitize_smtp_header(email_detail.get('subject') or '') or '无主题'
     sender = email_detail.get('from') or '未知'
     recipient = str(email_detail.get('to') or '').strip() or '未提供'
     cc = str(email_detail.get('cc') or '').strip()
@@ -1063,12 +1077,32 @@ def process_forwarding_account(account_row: Dict[str, Any], job_config: Dict[str
                         (account['id'], normalized_account_addr, msg_id_text),
                     ).fetchone()
                     if existing_event is not None:
-                        message_processed, message_failed = process_forwarding_event(conn, existing_event['id'], result)
-                        if message_failed:
-                            result['had_processing_failure'] = True
-                        elif message_processed:
-                            _advance_latest(item_time, item_epoch)
-                        continue
+                        current_route = forwarding_store.resolve_policy(conn, account_id=account['id'])
+                        existing_cids = {
+                            row['channel_id']
+                            for row in conn.execute(
+                                'SELECT channel_id FROM forwarding_deliveries WHERE event_id=? AND channel_id IS NOT NULL',
+                                (existing_event['id'],),
+                            ).fetchall()
+                        }
+                        eff_received = item_epoch if item_epoch is not None else (item_time.timestamp() if item_time else time.time())
+                        missing_eligible = [
+                            cid for cid in current_route.get('channel_ids', [])
+                            if cid not in existing_cids and (
+                                eff_received >= current_route['active_since'].get(cid, 0)
+                                or (
+                                    current_route.get('replay_requested_at', 0) > 0
+                                    and current_route['replay_requested_at'] >= current_route['active_since'].get(cid, 0)
+                                )
+                            )
+                        ]
+                        if not missing_eligible:
+                            message_processed, message_failed = process_forwarding_event(conn, existing_event['id'], result)
+                            if message_failed:
+                                result['had_processing_failure'] = True
+                            elif message_processed:
+                                _advance_latest(item_time, item_epoch)
+                            continue
 
                 detail_started = time.monotonic()
                 mode_token = forward_candidate_id_mode_context.set(
@@ -1340,7 +1374,7 @@ def process_forwarding_job():
                 safe_console_print('[forward] skip job: no active channels configured')
                 return {'success': True, 'skipped': True, 'reason': 'no_active_channels'}
 
-            retries = retry_forwarding_deliveries() if job_config.get('source_routing') else None
+            retries = retry_forwarding_deliveries(already_reconciled=True) if job_config.get('source_routing') else None
             accounts = get_forwarding_enabled_accounts()
             execution_mode = job_config.get('execution_mode', 'serial')
             safe_console_print(
@@ -1471,34 +1505,61 @@ def api_test_forward_channel():
     )
     telegram_text = f'{subject}\n\n这是一条由系统主动发送的测试消息。\n如果你收到了这条消息，说明当前转发链路配置可用。'
 
+    active_channel_config: Dict[str, Any] = {}
     try:
         if channel == 'smtp':
-            smtp_config = config.get('smtp', {}) if isinstance(config, dict) else {}
+            raw_smtp = config.get('smtp', {}) if isinstance(config, dict) else {}
+            smtp_config = dict(raw_smtp) if isinstance(raw_smtp, dict) else {}
+            if not str(smtp_config.get('password') or '') and not smtp_config.get('clear_password'):
+                draft_host = str(smtp_config.get('host') or '').strip()
+                draft_username = str(smtp_config.get('username') or '').strip()
+                saved_host = get_setting('smtp_host', '').strip()
+                saved_username = get_setting('smtp_username', '').strip()
+                if draft_host and saved_host and draft_host.lower() == saved_host.lower() and draft_username == saved_username:
+                    smtp_config['password'] = get_setting_decrypted('smtp_password', '')
+            active_channel_config = smtp_config
             if not send_forward_email_with_config(smtp_config, subject, body_text, body_html):
                 return jsonify({'success': False, 'error': 'SMTP 测试发送失败，请检查当前表单配置'})
             return jsonify({'success': True, 'message': 'SMTP 测试消息已发送，请检查收件箱'})
 
         if channel == 'telegram':
-            telegram_config = config.get('telegram', {}) if isinstance(config, dict) else {}
+            raw_tg = config.get('telegram', {}) if isinstance(config, dict) else {}
+            telegram_config = dict(raw_tg) if isinstance(raw_tg, dict) else {}
+            if not str(telegram_config.get('bot_token') or '').strip() and not telegram_config.get('clear_bot_token'):
+                draft_proxy = str(telegram_config.get('proxy_url') or '').strip()
+                saved_proxy = get_setting('telegram_proxy_url', '').strip()
+                if draft_proxy == saved_proxy:
+                    telegram_config['bot_token'] = get_setting_decrypted('telegram_bot_token', '').strip()
+            active_channel_config = telegram_config
             if not send_forward_telegram_with_config(telegram_config, telegram_text):
                 return jsonify({'success': False, 'error': 'Telegram 测试发送失败，请检查当前表单配置'})
             return jsonify({'success': True, 'message': 'Telegram 测试消息已发送，请检查目标会话'})
 
         if channel == 'wecom':
-            wecom_config = config.get('wecom', {}) if isinstance(config, dict) else {}
+            raw_wecom = config.get('wecom', {}) if isinstance(config, dict) else {}
+            wecom_config = dict(raw_wecom) if isinstance(raw_wecom, dict) else {}
+            if not str(wecom_config.get('webhook_url') or '').strip() and not wecom_config.get('clear_webhook_url'):
+                wecom_config['webhook_url'] = get_setting_decrypted('wecom_webhook_url', '').strip()
+            active_channel_config = wecom_config
             if not send_forward_wecom_with_config(wecom_config, telegram_text):
                 return jsonify({'success': False, 'error': '企业微信测试发送失败，请检查当前表单配置'})
             return jsonify({'success': True, 'message': '企业微信测试消息已发送，请检查群机器人所在会话'})
 
         if channel == 'feishu':
-            feishu_config = config.get('feishu', {}) if isinstance(config, dict) else {}
+            raw_feishu = config.get('feishu', {}) if isinstance(config, dict) else {}
+            feishu_config = dict(raw_feishu) if isinstance(raw_feishu, dict) else {}
+            active_channel_config = dict(feishu_config)
+            if not str(active_channel_config.get('webhook_url') or '').strip() and not active_channel_config.get('clear_webhook'):
+                active_channel_config['webhook_url'] = get_setting_decrypted('feishu_webhook_url', '').strip()
+            if not str(active_channel_config.get('sign_secret') or '').strip() and not active_channel_config.get('clear_sign_secret'):
+                active_channel_config['sign_secret'] = get_setting_decrypted('feishu_sign_secret', '').strip()
             if not send_forward_feishu_with_config(feishu_config, f'[邮件转发] {telegram_text}'):
                 return jsonify({'success': False, 'error': '飞书测试发送失败，请检查当前表单配置'})
             return jsonify({'success': True, 'message': '飞书测试消息已发送，请检查机器人所在群聊'})
 
         return jsonify({'success': False, 'error': '未知转发渠道'})
     except Exception as exc:
-        return jsonify({'success': False, 'error': f'测试失败: {str(exc)}'})
+        return jsonify({'success': False, 'error': f'测试失败: {safe_notification_error(exc, active_channel_config)}'})
 
 
 def record_webdav_backup_result(status: str, message: str, filename: str = '') -> None:
@@ -1555,6 +1616,19 @@ def normalize_webdav_backup_config(config: Dict[str, Any]) -> Dict[str, str]:
     }
 
 
+def _validate_webdav_backup_url(base_url: str) -> Optional[str]:
+    if not base_url:
+        return '请先填写 WebDAV 目录 URL'
+    parsed_url = urlparse(base_url)
+    if parsed_url.scheme not in ('http', 'https') or not parsed_url.netloc or not parsed_url.hostname:
+        return 'WebDAV 目录 URL 必须是有效的 http(s) 地址'
+    if parsed_url.username is not None or parsed_url.password is not None:
+        return 'WebDAV 目录 URL 不允许包含凭据，请使用用户名与密码字段填写'
+    if is_disallowed_ssrf_host(parsed_url.hostname):
+        return 'WebDAV 目录 URL 不允许指向内网、回环或保留地址'
+    return None
+
+
 @app.route('/api/settings/test-webdav-backup', methods=['POST'])
 @login_required
 def api_test_webdav_backup():
@@ -1563,11 +1637,9 @@ def api_test_webdav_backup():
         return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     config = normalize_webdav_backup_config(data.get('config', {}) if isinstance(data.get('config'), dict) else {})
     base_url = config['url']
-    parsed_url = urlparse(base_url)
-    if not base_url:
-        return jsonify({'success': False, 'error': '请先填写 WebDAV 目录 URL'})
-    if parsed_url.scheme not in ('http', 'https') or not parsed_url.netloc:
-        return jsonify({'success': False, 'error': 'WebDAV 目录 URL 必须是有效的 http(s) 地址'})
+    url_error = _validate_webdav_backup_url(base_url)
+    if url_error:
+        return jsonify({'success': False, 'error': url_error})
 
     filename = f"outlookemail_webdav_test_{datetime.now(get_app_timezone_info()).strftime('%Y%m%d_%H%M%S')}.txt"
     upload_url = build_webdav_upload_url(base_url, filename)
@@ -1584,6 +1656,7 @@ def api_test_webdav_backup():
             headers={'Content-Type': 'text/plain; charset=utf-8'},
             auth=auth,
             timeout=HTTP_REQUEST_TIMEOUT,
+            allow_redirects=False,
         )
         if response.status_code not in (200, 201, 204):
             error_message = build_webdav_upload_error_message('测试上传', response.status_code)
@@ -1599,6 +1672,7 @@ def api_test_webdav_backup():
                 upload_url,
                 auth=auth,
                 timeout=HTTP_REQUEST_TIMEOUT,
+                allow_redirects=False,
             )
             if cleanup_response.status_code not in (200, 202, 204, 404):
                 cleanup_message = f'；测试文件已上传，但清理返回 HTTP {cleanup_response.status_code}'
@@ -1618,15 +1692,14 @@ def api_test_webdav_backup():
 def upload_webdav_backup_with_config(base_url: str, username: str, password: str) -> Dict[str, Any]:
     filename = ''
     try:
-        parsed_url = urlparse(base_url)
         if not base_url:
             message = 'WebDAV 目录 URL 为空'
             record_webdav_backup_result('failed', message)
             return {'success': False, 'error': message}
-        if parsed_url.scheme not in ('http', 'https') or not parsed_url.netloc:
-            message = 'WebDAV 目录 URL 必须是有效的 http(s) 地址'
-            record_webdav_backup_result('failed', message)
-            return {'success': False, 'error': message}
+        url_error = _validate_webdav_backup_url(base_url)
+        if url_error:
+            record_webdav_backup_result('failed', url_error)
+            return {'success': False, 'error': url_error}
 
         export_payload = build_all_groups_export_content()
         if export_payload['total_count'] == 0:
@@ -1643,6 +1716,7 @@ def upload_webdav_backup_with_config(base_url: str, username: str, password: str
             headers={'Content-Type': 'text/plain; charset=utf-8'},
             auth=auth,
             timeout=HTTP_REQUEST_TIMEOUT,
+            allow_redirects=False,
         )
 
         if response.status_code not in (200, 201, 204):
@@ -1672,11 +1746,17 @@ def api_upload_webdav_backup():
     data = get_request_json_dict()
     if data is None:
         return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
+    client_ip = (request.remote_addr or '').strip() or 'unknown'
+    allowed_attempt, remaining_seconds = check_rate_limit(client_ip)
+    if not allowed_attempt:
+        return jsonify({'success': False, 'error': f'密码尝试过于频繁，请在 {remaining_seconds} 秒后重试'}), 429
     login_password = str(data.get('login_password') or '')
     if not login_password:
         return jsonify({'success': False, 'error': '手动上传备份需要输入登录密码'})
     if not verify_login_password(login_password):
+        record_login_failure(client_ip)
         return jsonify({'success': False, 'error': '登录密码错误'})
+    reset_login_attempts(client_ip)
 
     config = normalize_webdav_backup_config(data.get('config', {}) if isinstance(data.get('config'), dict) else {})
     if not config['url']:
@@ -1737,6 +1817,100 @@ def scheduled_webdav_backup_task():
         safe_console_print(f"[WebDAV 备份] 执行失败：{str(exc)}")
 
 
+_POSIX_DOW_NAME_TO_NUM = {
+    'sun': 0,
+    'mon': 1,
+    'tue': 2,
+    'wed': 3,
+    'thu': 4,
+    'fri': 5,
+    'sat': 6,
+}
+_POSIX_DOW_TO_APS_NAME = ('sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat')
+
+
+def _parse_posix_dow_atom(token: str) -> Optional[int]:
+    cleaned = str(token or '').strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in _POSIX_DOW_NAME_TO_NUM:
+        return _POSIX_DOW_NAME_TO_NUM[cleaned]
+    if cleaned.isdigit():
+        num = int(cleaned)
+        if 0 <= num <= 7:
+            return num
+        raise ValueError(f'无效的周几数值：{token}')
+    return None
+
+
+def _posix_day_of_week_to_apscheduler(day_of_week: str) -> str:
+    """将标准 POSIX Cron 的 day_of_week（0/7=周日, 1=周一..6=周六）精确映射到 APScheduler 3.x 命名周几。"""
+    expr = str(day_of_week or '').strip()
+    if not expr or expr == '*':
+        return '*'
+    out_tokens = []
+    for raw_part in expr.split(','):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError(f'无效的周几表达式：{day_of_week}')
+        if '/' in part:
+            base, step_raw = part.split('/', 1)
+            if not step_raw.isdigit() or int(step_raw) <= 0:
+                raise ValueError(f'无效的周几步长：{part}')
+            step = int(step_raw)
+        else:
+            base, step = part, 1
+
+        if base == '*':
+            values = list(range(0, 7, step))
+        elif '-' in base:
+            start_raw, end_raw = base.split('-', 1)
+            start = _parse_posix_dow_atom(start_raw)
+            end = _parse_posix_dow_atom(end_raw)
+            if start is None or end is None:
+                out_tokens.append(part)
+                continue
+            if start <= end:
+                values = list(range(start, end + 1, step))
+            elif end == 0:
+                values = list(range(start, 8, step))
+            else:
+                values = list(range(start, end + 8, step))
+        else:
+            atom = _parse_posix_dow_atom(base)
+            if atom is None:
+                out_tokens.append(part)
+                continue
+            if '/' in part:
+                start_val = 0 if atom == 7 else atom
+                values = list(range(start_val, 7, step))
+            else:
+                values = [atom]
+
+        for val in values:
+            aps_name = _POSIX_DOW_TO_APS_NAME[val % 7]
+            if aps_name not in out_tokens:
+                out_tokens.append(aps_name)
+    return ','.join(out_tokens) if out_tokens else '*'
+
+
+def _build_five_field_cron_trigger(cron_trigger_cls, cron_expr: str, app_tzinfo):
+    normalized = str(cron_expr or '').strip()
+    parts = normalized.split()
+    if len(parts) != 5:
+        raise ValueError(f'仅支持 5 段 Cron 表达式，当前段数：{len(parts)}')
+    minute, hour, day, month, day_of_week = parts
+    aps_day_of_week = _posix_day_of_week_to_apscheduler(day_of_week)
+    return cron_trigger_cls(
+        minute=minute,
+        hour=hour,
+        day=day,
+        month=month,
+        day_of_week=aps_day_of_week,
+        timezone=app_tzinfo,
+    )
+
+
 def add_webdav_backup_job(scheduler, cron_trigger_cls, app_tzinfo) -> bool:
     if get_setting('webdav_backup_enabled', 'false').lower() != 'true':
         return False
@@ -1752,20 +1926,20 @@ def add_webdav_backup_job(scheduler, cron_trigger_cls, app_tzinfo) -> bool:
         safe_console_print("⚠ WebDAV 备份仅支持 5 段 Cron，未启动备份任务")
         return False
 
-    minute, hour, day, month, day_of_week = parts
+    try:
+        trigger = _build_five_field_cron_trigger(cron_trigger_cls, cron_expr, app_tzinfo)
+    except Exception as exc:
+        safe_console_print(f"⚠ WebDAV 备份 Cron 触发器构建失败：{str(exc)}")
+        return False
+
     scheduler.add_job(
         func=scheduled_webdav_backup_task,
-        trigger=cron_trigger_cls(
-            minute=minute,
-            hour=hour,
-            day=day,
-            month=month,
-            day_of_week=day_of_week,
-            timezone=app_tzinfo,
-        ),
+        trigger=trigger,
         id='webdav_backup',
         name='WebDAV 定时备份',
         replace_existing=True,
+        max_instances=1,
+        coalesce=True,
     )
     safe_console_print(f"✓ WebDAV 备份任务已启动：Cron 表达式 '{cron_expr}'")
     return True
@@ -1773,22 +1947,23 @@ def add_webdav_backup_job(scheduler, cron_trigger_cls, app_tzinfo) -> bool:
 
 def reload_webdav_backup_job() -> bool:
     """按最新 WebDAV 备份配置动态启动、重载或移除 webdav_backup 定时任务。"""
-    scheduler = scheduler_instance
-    if scheduler is None:
-        with app.app_context():
-            if get_setting('webdav_backup_enabled', 'false').lower() != 'true':
+    with scheduler_lock:
+        scheduler = scheduler_instance
+        if scheduler is not None:
+            try:
+                from apscheduler.triggers.cron import CronTrigger
+                with app.app_context():
+                    if scheduler.get_job('webdav_backup') is not None:
+                        scheduler.remove_job('webdav_backup')
+                    return add_webdav_backup_job(scheduler, CronTrigger, get_app_timezone_info())
+            except Exception as exc:
+                safe_console_print(f"⚠ WebDAV 备份任务更新失败：{str(exc)}")
                 return False
-        return bool(ensure_scheduler_started())
 
-    try:
-        from apscheduler.triggers.cron import CronTrigger
-        with app.app_context():
-            if scheduler.get_job('webdav_backup') is not None:
-                scheduler.remove_job('webdav_backup')
-            return add_webdav_backup_job(scheduler, CronTrigger, get_app_timezone_info())
-    except Exception as exc:
-        safe_console_print(f"⚠ WebDAV 备份任务更新失败：{str(exc)}")
-        return False
+    with app.app_context():
+        if get_setting('webdav_backup_enabled', 'false').lower() != 'true':
+            return False
+    return bool(ensure_scheduler_started())
 
 
 def build_forwarding_poll_trigger(interval_trigger_cls, interval_seconds: Any, timezone):
@@ -1864,21 +2039,15 @@ def register_token_refresh_job(scheduler, CronTrigger, app_tzinfo):
                 croniter(cron_expr, datetime.now(app_tzinfo))
                 parts = cron_expr.split()
                 if len(parts) == 5:
-                    minute, hour, day, month, day_of_week = parts
-                    trigger = CronTrigger(
-                        minute=minute,
-                        hour=hour,
-                        day=day,
-                        month=month,
-                        day_of_week=day_of_week,
-                        timezone=app_tzinfo,
-                    )
+                    trigger = _build_five_field_cron_trigger(CronTrigger, cron_expr, app_tzinfo)
                     scheduler.add_job(
                         func=scheduled_refresh_task,
                         trigger=trigger,
                         id='token_refresh',
                         name='Token 定时刷新（旧周期）',
                         replace_existing=True,
+                        max_instances=1,
+                        coalesce=True,
                     )
                     safe_console_print(f"✓ 旧版 Token 刷新任务已启动：Cron 表达式 '{cron_expr}'")
                     return True
@@ -1892,6 +2061,8 @@ def register_token_refresh_job(scheduler, CronTrigger, app_tzinfo):
             id='token_refresh',
             name='Token 定时刷新（旧周期）',
             replace_existing=True,
+            max_instances=1,
+            coalesce=True,
         )
         safe_console_print(
             f"✓ 旧版 Token 刷新任务已启动：每日检查（全量周期：{get_setting('refresh_interval_days', '30')} 天）"
@@ -1913,19 +2084,19 @@ def register_token_refresh_job(scheduler, CronTrigger, app_tzinfo):
 
 def reload_token_refresh_job():
     """仅重载 Token 刷新 job，保留转发、备份和 iCloud 等其他任务。"""
-    scheduler = scheduler_instance
-    if scheduler is None:
-        return ensure_scheduler_started()
-
-    try:
-        from apscheduler.triggers.cron import CronTrigger
-        with app.app_context():
-            if scheduler.get_job('token_refresh') is not None:
-                scheduler.remove_job('token_refresh')
-            return register_token_refresh_job(scheduler, CronTrigger, get_app_timezone_info())
-    except Exception as e:
-        safe_console_print(f"⚠ Token 刷新任务更新失败：{str(e)}")
-        return False
+    with scheduler_lock:
+        scheduler = scheduler_instance
+        if scheduler is not None:
+            try:
+                from apscheduler.triggers.cron import CronTrigger
+                with app.app_context():
+                    if scheduler.get_job('token_refresh') is not None:
+                        scheduler.remove_job('token_refresh')
+                    return register_token_refresh_job(scheduler, CronTrigger, get_app_timezone_info())
+            except Exception as e:
+                safe_console_print(f"⚠ Token 刷新任务更新失败：{str(e)}")
+                return False
+    return ensure_scheduler_started()
 
 
 def has_active_forwarding_schedule_demand() -> bool:
@@ -1976,22 +2147,23 @@ def register_forwarding_job(scheduler, interval_trigger_cls, app_tzinfo) -> bool
 
 def reload_forwarding_job() -> bool:
     """按最新转发配置动态启用、更新或移除 forward_mail 调度任务。"""
-    scheduler = scheduler_instance
-    if scheduler is None:
-        with app.app_context():
-            if not has_active_forwarding_schedule_demand():
+    with scheduler_lock:
+        scheduler = scheduler_instance
+        if scheduler is not None:
+            try:
+                from apscheduler.triggers.interval import IntervalTrigger
+                with app.app_context():
+                    if scheduler.get_job('forward_mail') is not None:
+                        scheduler.remove_job('forward_mail')
+                    return register_forwarding_job(scheduler, IntervalTrigger, get_app_timezone_info())
+            except Exception as exc:
+                safe_console_print(f"⚠ 邮件转发任务更新失败：{str(exc)}")
                 return False
-        return bool(ensure_scheduler_started())
 
-    try:
-        from apscheduler.triggers.interval import IntervalTrigger
-        with app.app_context():
-            if scheduler.get_job('forward_mail') is not None:
-                scheduler.remove_job('forward_mail')
-            return register_forwarding_job(scheduler, IntervalTrigger, get_app_timezone_info())
-    except Exception as exc:
-        safe_console_print(f"⚠ 邮件转发任务更新失败：{str(exc)}")
-        return False
+    with app.app_context():
+        if not has_active_forwarding_schedule_demand():
+            return False
+    return bool(ensure_scheduler_started())
 
 
 def init_scheduler():
@@ -2015,15 +2187,22 @@ def init_scheduler():
                 app_tzinfo = get_app_timezone_info()
                 scheduler = BackgroundScheduler(timezone=app_tzinfo)
                 jobs_added = False
-                jobs_added = register_token_refresh_job(scheduler, CronTrigger, app_tzinfo) or jobs_added
-
-                jobs_added = register_forwarding_job(scheduler, IntervalTrigger, app_tzinfo) or jobs_added
-
-                jobs_added = add_webdav_backup_job(scheduler, CronTrigger, app_tzinfo) or jobs_added
+                for job_label, registrar in (
+                    ('token_refresh', lambda: register_token_refresh_job(scheduler, CronTrigger, app_tzinfo)),
+                    ('forward_mail', lambda: register_forwarding_job(scheduler, IntervalTrigger, app_tzinfo)),
+                    ('webdav_backup', lambda: add_webdav_backup_job(scheduler, CronTrigger, app_tzinfo)),
+                ):
+                    try:
+                        jobs_added = registrar() or jobs_added
+                    except Exception as job_exc:
+                        safe_console_print(f"⚠ 定时任务 {job_label} 注册失败（已跳过）：{str(job_exc)}")
 
                 manager = globals().get('icloud_manager')
                 if manager is not None:
-                    jobs_added = manager.restore(scheduler) or jobs_added
+                    try:
+                        jobs_added = manager.restore(scheduler) or jobs_added
+                    except Exception as job_exc:
+                        safe_console_print(f"⚠ iCloud 定时任务恢复失败（已跳过）：{str(job_exc)}")
 
                 if not jobs_added:
                     if manager is not None:
@@ -2497,6 +2676,7 @@ def api_external_get_emails_v2():
                 item for item in result.get('emails', [])
                 if email_matches_filters(account, item, subject_contains, from_contains, keyword)
             ]
+            result['count'] = len(result['emails'])
         result['requested_email'] = email_addr
         result['resolved_email'] = account.get('email', '')
         if account.get('resolved_query_email'):

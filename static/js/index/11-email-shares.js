@@ -134,7 +134,7 @@
                 <div class="share-result__label">分享链接</div>
                 <div class="share-result__row">
                     <input type="text" class="form-input" readonly value="${escapeHtml(share.share_url || '')}">
-                    <button class="btn btn-secondary" type="button" onclick="copyEmailShareUrl('${escapeHtml(share.share_url || '')}', '${escapeHtml(accessCode)}')">${accessCode ? '复制链接和访问码' : '复制'}</button>
+                    <button class="btn btn-secondary" type="button" data-copy-share-url="${escapeHtml(share.share_url || '')}" data-copy-share-code="${escapeHtml(accessCode)}">${accessCode ? '复制链接和访问码' : '复制'}</button>
                 </div>
                 ${accessCode ? `<div class="form-hint">访问码：${escapeHtml(accessCode)}（请保存，关闭后无法再次查看）</div>` : ''}
                 <div class="form-hint">有效期：${escapeHtml(formatEmailShareExpiry(share))}</div>
@@ -205,6 +205,14 @@
             copyTextToClipboard(text, accessCode ? '分享链接和访问码已复制' : '分享链接已复制');
         }
 
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('click', event => {
+                const btn = event.target?.closest?.('[data-copy-share-url]');
+                if (!btn) return;
+                copyEmailShareUrl(btn.dataset.copyShareUrl || '', btn.dataset.copyShareCode || '');
+            });
+        }
+
         let allEmailShares = [];
 
         function renderEmailShareTable(shares) {
@@ -254,7 +262,7 @@
                         <td>
                             <div class="share-url-container">
                                 <input type="text" class="form-input share-url-input" readonly value="${escapeHtml(share.share_url || '')}">
-                                <button class="btn btn-secondary btn-sm-action" type="button" onclick="copyEmailShareUrl('${escapeHtml(share.share_url || '')}')">复制</button>
+                                <button class="btn btn-secondary btn-sm-action" type="button" data-copy-share-url="${escapeHtml(share.share_url || '')}">复制</button>
                             </div>
                             <div class="form-hint">${share.requires_access_code ? '需访问码' : '无需访问码'} · ${formatEmailShareActionPermission(share)}</div>
                         </td>

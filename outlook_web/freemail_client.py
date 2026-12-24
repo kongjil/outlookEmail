@@ -1,7 +1,18 @@
 """HTTP client speaking the Freemail (idinging/freemail v5.3.3 + domain-rotation) API."""
 
+import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 import requests
+
+_SAFE_PATH_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,256}$')
+
+
+def _safe_path_id(value: Any, label: str = 'ID') -> str:
+    text = str(value or '').strip()
+    if not text or text in {'.', '..'} or not _SAFE_PATH_ID_RE.fullmatch(text):
+        raise FreemailApiError(f'无效的 {label}', 400)
+    return quote(text, safe='')
 
 
 class FreemailApiError(RuntimeError):
@@ -52,11 +63,15 @@ class FreemailClient:
                 params=params,
                 json=json_body,
                 timeout=self.timeout,
+                allow_redirects=False,
             )
         except requests.Timeout as exc:
             raise FreemailApiError(f'连接 Freemail 超时（{self.timeout}s）', 504) from exc
         except requests.RequestException as exc:
             raise FreemailApiError(f'连接 Freemail 失败：{exc}', 502) from exc
+
+        if 300 <= resp.status_code < 400:
+            raise FreemailApiError(f'Freemail 接口返回非预期重定向（HTTP {resp.status_code}）', 502)
 
         if resp.status_code == 401:
             raise FreemailApiError('Freemail 管理员 Token 鉴权失败（401 Unauthorized）', 401)
@@ -174,15 +189,19 @@ class FreemailClient:
         return data if isinstance(data, list) else []
 
     def get_email_detail(self, message_id: Any) -> Dict[str, Any]:
-        data = self._request_json('GET', f'/api/email/{str(message_id).strip()}')
+        safe_id = _safe_path_id(message_id, '邮件 ID')
+        data = self._request_json('GET', f'/api/email/{safe_id}')
         return data if isinstance(data, dict) else {}
 
     def download_raw_email(self, message_id: Any) -> Optional[str]:
-        url = f'{self.base_url}/api/email/{str(message_id).strip()}/download'
+        safe_id = _safe_path_id(message_id, '邮件 ID')
+        url = f'{self.base_url}/api/email/{safe_id}/download'
         try:
-            resp = requests.get(url, headers=self._headers(), timeout=self.timeout)
+            resp = requests.get(url, headers=self._headers(), timeout=self.timeout, allow_redirects=False)
         except requests.RequestException as exc:
             raise FreemailApiError(f'下载原始邮件失败：{exc}', 502) from exc
+        if 300 <= resp.status_code < 400:
+            raise FreemailApiError(f'下载原始邮件返回非预期重定向（HTTP {resp.status_code}）', 502)
         if resp.status_code == 404:
             return None
         if resp.status_code >= 400:
@@ -190,7 +209,8 @@ class FreemailClient:
         return resp.text
 
     def delete_email(self, message_id: Any) -> Dict[str, Any]:
-        data = self._request_json('DELETE', f'/api/email/{str(message_id).strip()}')
+        safe_id = _safe_path_id(message_id, '邮件 ID')
+        data = self._request_json('DELETE', f'/api/email/{safe_id}')
         return data if isinstance(data, dict) else {'success': True}
 
     def clear_mailbox_emails(self, mailbox: str) -> Dict[str, Any]:
@@ -268,9 +288,11 @@ class FreemailClient:
         return data if isinstance(data, list) else []
 
     def get_sent_email_detail(self, sent_id: Any) -> Dict[str, Any]:
-        data = self._request_json('GET', f'/api/sent/{str(sent_id).strip()}')
+        safe_id = _safe_path_id(sent_id, '发件记录 ID')
+        data = self._request_json('GET', f'/api/sent/{safe_id}')
         return data if isinstance(data, dict) else {}
 
     def delete_sent_email(self, sent_id: Any) -> Dict[str, Any]:
-        data = self._request_json('DELETE', f'/api/sent/{str(sent_id).strip()}')
+        safe_id = _safe_path_id(sent_id, '发件记录 ID')
+        data = self._request_json('DELETE', f'/api/sent/{safe_id}')
         return data if isinstance(data, dict) else {'success': True}

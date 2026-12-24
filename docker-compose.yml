@@ -10,8 +10,8 @@ services:
       # 安全提示：仅在受信任内网且确需容器内在线自更新时再挂载 docker.sock
       # - /var/run/docker.sock:/var/run/docker.sock
     environment:
-      # 生产部署务必修改默认密码与 SECRET_KEY（推荐用 python -c "import secrets; print(secrets.token_hex(32))" 生成）
-      - LOGIN_PASSWORD=${LOGIN_PASSWORD:-admin123}
+      # 生产部署务必设置强登录密码与 SECRET_KEY（推荐用 python -c "import secrets; print(secrets.token_hex(32))" 生成）
+      - LOGIN_PASSWORD=${LOGIN_PASSWORD:?请先设置强 LOGIN_PASSWORD 环境变量}
       - SECRET_KEY=${SECRET_KEY:?请先设置强随机 SECRET_KEY 环境变量}
       - FLASK_ENV=production
       - GUNICORN_THREADS=${GUNICORN_THREADS:-16}

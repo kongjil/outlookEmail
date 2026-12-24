@@ -37,10 +37,15 @@
             closeMobilePanels();
             updateMobileContext();
 
+            const targetEmail = String(email || '').trim().toLowerCase();
             document.querySelectorAll('.account-item').forEach(item => {
                 item.classList.remove('active');
-                const emailEl = item.querySelector('.account-email');
-                if (emailEl && emailEl.textContent.includes(email)) {
+                const itemEmail = String(
+                    item.dataset?.accountEmail
+                    || item.querySelector('.account-email')?.textContent
+                    || ''
+                ).trim().toLowerCase();
+                if (targetEmail && itemEmail === targetEmail) {
                     item.classList.add('active');
                 }
             });
@@ -377,6 +382,7 @@
 
             pendingExportGroupIds = groupIds;
             pendingExportAccountIds = [];
+            pendingExportUploadAccountIds = [];
 
             // 显示密码确认对话框
             hideExportModal();
@@ -428,6 +434,9 @@
         // 隐藏导出密码确认对话框
         function hideExportVerifyModal() {
             hideModal('exportVerifyModal');
+            pendingExportGroupIds = [];
+            pendingExportAccountIds = [];
+            pendingExportUploadAccountIds = [];
             const passwordInput = document.getElementById('exportVerifyPassword');
             if (passwordInput) {
                 passwordInput.value = '';
@@ -476,7 +485,10 @@
                 // 执行导出
                 const response = await fetch(exportUrl, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Export-Verify-Token': verifyToken
+                    },
                     body: JSON.stringify(exportPayload)
                 });
 

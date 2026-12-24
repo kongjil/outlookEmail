@@ -79,14 +79,16 @@ def load_dotenv_file(path: Path) -> None:
 
 
 def resolve_database_path() -> Path:
-    """与应用一致：优先 DATABASE_PATH，否则项目 data/outlook_accounts.db。"""
+    """与应用一致：优先 DATABASE_PATH，否则优先 OUTLOOK_EMAIL_HOME/data/outlook_accounts.db，再回退项目 data/outlook_accounts.db。"""
+    home_override = (os.getenv("OUTLOOK_EMAIL_HOME") or "").strip()
+    base_root = Path(home_override).expanduser().resolve() if home_override else project_root()
     env_value = (os.getenv("DATABASE_PATH") or "").strip()
     if env_value:
         candidate = Path(env_value).expanduser()
         if not candidate.is_absolute():
-            return (project_root() / candidate).resolve()
+            return (base_root / candidate).resolve()
         return candidate.resolve()
-    return (project_root() / DEFAULT_DATABASE_RELATIVE).resolve()
+    return (base_root / DEFAULT_DATABASE_RELATIVE).resolve()
 
 
 def hash_password(password: str) -> str:

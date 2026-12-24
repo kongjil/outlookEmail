@@ -28,6 +28,12 @@ with patch.dict(os.environ, {
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv('SECRET_KEY', 'source-forwarding-test')
     monkeypatch.setattr(web, 'DATABASE', str(tmp_path / 'source.db'))
+    # 避免本机代理 Fake-IP DNS (如 198.18.x.x) 干扰虚拟 Worker 域名解析
+    monkeypatch.setattr(
+        web.socket,
+        'getaddrinfo',
+        lambda host, port, *a, **kw: [(web.socket.AF_INET, web.socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))],
+    )
     monkeypatch.setitem(web.app.config, 'TESTING', True)
     monkeypatch.setitem(web.app.config, 'WTF_CSRF_ENABLED', False)
     with web.app.app_context():

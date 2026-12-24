@@ -16,7 +16,7 @@ EMAIL_SHARE_MAX_DURATION_MINUTES = 60 * 24 * 365 * 5
 EMAIL_SHARE_MAX_EMAIL_COUNT = 50
 EMAIL_SHARE_CANDIDATE_PAGE_SIZE = EMAIL_SHARE_MAX_EMAIL_COUNT
 EMAIL_SHARE_MAX_TIED_CANDIDATES_PER_FOLDER = 500
-EMAIL_SHARE_STABLE_ID_MODES = {'graph', 'uid'}
+EMAIL_SHARE_STABLE_ID_MODES = {'graph', 'uid', 'freemail'}
 EMAIL_SHARE_STATUS_ACTIVE = 'active'
 EMAIL_SHARE_STATUS_EXPIRED = 'expired'
 EMAIL_SHARE_STATUS_REVOKED = 'revoked'
@@ -30,8 +30,64 @@ _email_share_junk_floors_lock = threading.Lock()
 _email_share_junk_floors: Dict[int, tuple[datetime, set[str]]] = {}
 
 
+def _parse_persisted_junk_floor(share: Optional[Dict[str, Any]]) -> Optional[tuple[datetime, set[str]]]:
+    if not share:
+        return None
+    raw_floor_at = str(share.get('junk_floor_at') or '').strip()
+    if not raw_floor_at:
+        return None
+    floor_dt = parse_email_datetime(raw_floor_at) or parse_share_timestamp(raw_floor_at)
+    if floor_dt is None:
+        return None
+    raw_ids = share.get('junk_floor_ids')
+    tied_ids: set[str] = set()
+    if isinstance(raw_ids, str) and raw_ids.strip():
+        try:
+            parsed = json.loads(raw_ids)
+            if isinstance(parsed, list):
+                tied_ids = {str(item) for item in parsed if str(item)}
+        except Exception:
+            tied_ids = set()
+    elif isinstance(raw_ids, (list, set, tuple)):
+        tied_ids = {str(item) for item in raw_ids if str(item)}
+    return (floor_dt, tied_ids)
+
+
+def _load_share_junk_floor(share_id: int, share: Optional[Dict[str, Any]] = None) -> Optional[tuple[datetime, set[str]]]:
+    sid = int(share_id)
+    if isinstance(share, dict) and 'junk_floor_at' in share:
+        parsed = _parse_persisted_junk_floor(share)
+        with _email_share_junk_floors_lock:
+            if parsed is not None:
+                _email_share_junk_floors[sid] = parsed
+            else:
+                _email_share_junk_floors.pop(sid, None)
+        return parsed
+    try:
+        row = get_db().execute(
+            'SELECT junk_floor_at, junk_floor_ids FROM email_share_links WHERE id = ? LIMIT 1',
+            (sid,),
+        ).fetchone()
+    except Exception:
+        with _email_share_junk_floors_lock:
+            return _email_share_junk_floors.get(sid)
+    if not row:
+        with _email_share_junk_floors_lock:
+            _email_share_junk_floors.pop(sid, None)
+        return None
+    parsed = _parse_persisted_junk_floor(dict(row))
+    with _email_share_junk_floors_lock:
+        if parsed is not None:
+            _email_share_junk_floors[sid] = parsed
+        else:
+            _email_share_junk_floors.pop(sid, None)
+    return parsed
+
+
 def _record_share_junk_floor(share_id: int, visible_emails: list[Dict[str, Any]], max_email_count: int) -> None:
     if not share_id or max_email_count <= 0:
+        return
+    if _load_share_junk_floor(int(share_id)) is not None:
         return
     junk_items = [
         item for item in (visible_emails or [])
@@ -48,15 +104,39 @@ def _record_share_junk_floor(share_id: int, visible_emails: list[Dict[str, Any]]
     floor_dt = window[-1][1]
     tied_ids = {str(item.get('id') or '') for item, dt in window if dt == floor_dt}
     with _email_share_junk_floors_lock:
-        if share_id not in _email_share_junk_floors:
-            _email_share_junk_floors[share_id] = (floor_dt, tied_ids)
+        if int(share_id) not in _email_share_junk_floors:
+            _email_share_junk_floors[int(share_id)] = (floor_dt, tied_ids)
+    try:
+        db = get_db()
+        db.execute(
+            '''
+            UPDATE email_share_links
+            SET junk_floor_at = COALESCE(junk_floor_at, ?),
+                junk_floor_ids = CASE
+                    WHEN junk_floor_at IS NULL THEN ?
+                    ELSE junk_floor_ids
+                END,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            ''',
+            (floor_dt.isoformat(), json.dumps(sorted(tied_ids), ensure_ascii=False), int(share_id)),
+        )
+        db.commit()
+    except Exception:
+        try:
+            get_db().rollback()
+        except Exception:
+            pass
 
 
-def _filter_by_share_junk_floor(share_id: Optional[int], emails: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
+def _filter_by_share_junk_floor(
+    share_id: Optional[int],
+    emails: list[Dict[str, Any]],
+    share: Optional[Dict[str, Any]] = None,
+) -> list[Dict[str, Any]]:
     if not share_id:
         return emails
-    with _email_share_junk_floors_lock:
-        floor_entry = _email_share_junk_floors.get(int(share_id))
+    floor_entry = _load_share_junk_floor(int(share_id), share=share)
     if not floor_entry:
         return emails
     floor_dt, tied_ids = floor_entry
@@ -252,10 +332,12 @@ def serialize_email_share_row(row: Any) -> Dict[str, Any]:
     except Exception:
         app.logger.warning('Failed to decrypt email share token for share id=%s', share.get('id'))
 
+    display_email = str(share.get('target_email') or share.get('email') or '').strip()
     return {
         'id': share.get('id'),
         'account_id': share.get('account_id'),
-        'email': share.get('email') or '',
+        'email': display_email,
+        'target_email': display_email,
         'expires_at': share.get('expires_at'),
         'never_expires': bool(share.get('never_expires')),
         'max_email_count': get_email_share_max_email_count(share),
@@ -358,6 +440,20 @@ def resolve_active_email_share(token: str) -> tuple[Optional[Dict[str, Any]], Op
     if not account or str(account.get('status') or 'active').strip().lower() != 'active':
         return share, None, EMAIL_SHARE_STATUS_INVALID
 
+    target_email = normalize_email_address(share.get('target_email') or '')
+    primary_email = normalize_email_address(account.get('email') or '')
+    if target_email and target_email != primary_email:
+        # 还原 iCloud 隐藏邮箱 / 手动别名隔离上下文，避免静默回退暴露整个父级主邮箱
+        resolved_target = resolve_account_by_address(target_email)
+        if (
+            not resolved_target
+            or resolved_target.get('id') is None
+            or int(resolved_target['id']) != int(share['account_id'])
+            or str(resolved_target.get('status') or 'active').strip().lower() != 'active'
+        ):
+            return share, None, EMAIL_SHARE_STATUS_INVALID
+        account = resolved_target
+
     if should_touch_email_share_access(share):
         touch_email_share_access(int(share['id']))
     return share, account, status
@@ -434,11 +530,21 @@ def email_share_error_response(status: str):
     )
 
 
+def get_email_share_display_email(account: Dict[str, Any], share: Optional[Dict[str, Any]] = None) -> str:
+    return str(
+        (account.get('icloud_address') if isinstance(account, dict) else '')
+        or (account.get('matched_alias') if isinstance(account, dict) else '')
+        or (share.get('target_email') if isinstance(share, dict) else '')
+        or (account.get('email') if isinstance(account, dict) else '')
+    ).strip()
+
+
 def reject_share_if_account_mismatch(account: Dict[str, Any]) -> Optional[Any]:
     requested_email = str(request.args.get('email') or '').strip()
     if not requested_email:
         return None
-    if normalize_email_address(requested_email) != normalize_email_address(account.get('email', '')):
+    expected_email = get_email_share_display_email(account)
+    if normalize_email_address(requested_email) != normalize_email_address(expected_email):
         return jsonify({'success': False, 'error': '分享链接无权访问该邮箱'}), 403
     return None
 
@@ -495,7 +601,7 @@ def collect_email_share_candidate_page(
         return email_share_visible_messages_error()
 
     request_method = str(result.get('request_method') or '').strip().lower()
-    if request_method not in {'graph', 'imap'}:
+    if request_method not in {'graph', 'imap', 'freemail'}:
         return email_share_visible_messages_error()
     if state['request_method'] not in (None, request_method):
         return email_share_visible_messages_error()
@@ -517,7 +623,12 @@ def collect_email_share_candidate_page(
         methods.append(method)
 
     page_dates = []
-    expected_id_mode = 'graph' if request_method == 'graph' else 'uid'
+    if request_method == 'graph':
+        expected_id_mode = 'graph'
+    elif request_method == 'freemail':
+        expected_id_mode = 'freemail'
+    else:
+        expected_id_mode = 'uid'
     for item in raw_emails:
         if not isinstance(item, dict) or not item.get('id'):
             return email_share_visible_messages_error()
@@ -525,6 +636,9 @@ def collect_email_share_candidate_page(
         candidate = dict(item)
         candidate['folder'] = folder
         id_mode = normalize_email_share_message_id_mode(candidate.get('id_mode'))
+        if request_method == 'freemail' and not id_mode:
+            id_mode = 'freemail'
+            candidate['id_mode'] = 'freemail'
         received_at = email_share_message_datetime(candidate)
         if (
             received_at is None
@@ -704,18 +818,32 @@ def api_create_email_share():
         data = {}
 
     account = None
+    requested_email_addr = str(data.get('email') or '').strip()
     account_id = data.get('account_id')
-    if account_id:
+    if requested_email_addr:
+        account = get_account_by_email(requested_email_addr)
+        if account and account_id:
+            try:
+                if account.get('id') is not None and int(account['id']) != int(account_id):
+                    account = None
+            except (TypeError, ValueError):
+                account = None
+    if not account and account_id:
         try:
             account = get_account_by_id(int(account_id))
         except (TypeError, ValueError):
             account = None
     if not account:
-        email_addr = str(data.get('email') or '').strip()
-        if email_addr:
-            account = get_account_by_email(email_addr)
-    if not account:
         return jsonify({'success': False, 'error': '邮箱账号不存在'}), 404
+    if account.get('id') is None:
+        return jsonify({'success': False, 'error': '泛收（Catch-All）虚拟邮箱暂不支持创建分享链接'}), 400
+
+    target_email = normalize_email_address(
+        account.get('icloud_address')
+        or account.get('matched_alias')
+        or account.get('email')
+        or ''
+    )
 
     duration_minutes, never_expires, max_email_count, payload_error = parse_email_share_create_payload(data)
     if payload_error:
@@ -736,13 +864,14 @@ def api_create_email_share():
         db,
         '''
         INSERT INTO email_share_links (
-            account_id, token_hash, token_encrypted, expires_at, never_expires, max_email_count,
+            account_id, target_email, token_hash, token_encrypted, expires_at, never_expires, max_email_count,
             access_code_hash, allow_actions
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''',
         (
             int(account['id']),
+            target_email,
             hash_email_share_token(token),
             encrypt_data(token),
             expires_at,
@@ -835,6 +964,7 @@ def api_delete_email_share(share_id):
         db.commit()
         return jsonify({'success': True})
     except Exception as e:
+        db.rollback()
         return jsonify({'success': False, 'error': f'删除失败: {str(e)}'})
 
 
@@ -915,7 +1045,7 @@ def view_email_share(token):
     account_email = ''
     if status == EMAIL_SHARE_STATUS_ACTIVE:
         if has_email_share_access(share):
-            account_email = share.get('email', '')
+            account_email = str(share.get('target_email') or share.get('email') or '').strip()
         else:
             status = EMAIL_SHARE_STATUS_ACCESS_CODE_REQUIRED
     return render_template(
@@ -975,7 +1105,7 @@ def api_email_share_status(token):
     return jsonify({
         'success': True,
         'status': status,
-        'email': account.get('email', ''),
+        'email': get_email_share_display_email(account, share),
         'never_expires': bool(share.get('never_expires')),
         'expires_at': share.get('expires_at'),
         'max_email_count': get_email_share_max_email_count(share),
@@ -1004,7 +1134,10 @@ def api_email_share_get_emails(token):
         return jsonify(fetch_limited_email_share_emails(
             account, folder, skip, top, max_email_count, share_id=int(share['id'])
         ))
-    return jsonify(fetch_account_emails(account, folder, skip, top))
+    result = fetch_account_emails(account, folder, skip, top)
+    if not result.get('success') and result.get('code') == 'PAGINATION_LIMIT_EXCEEDED':
+        return jsonify(result), 400
+    return jsonify(result)
 
 
 @app.route('/api/share/email/<token>/email/<path:message_id>', methods=['GET'])
@@ -1023,12 +1156,14 @@ def api_email_share_get_email_detail(token, message_id):
 
     method = normalize_remote_mail_method(request.args.get('method', 'graph'))
     id_mode = normalize_email_share_message_id_mode(request.args.get('id_mode'))
+    if account.get('account_type') == 'freemail' and not id_mode:
+        id_mode = 'freemail'
     max_email_count = get_email_share_max_email_count(share)
     if max_email_count is not None:
         visible_result = resolve_email_share_visible_messages(account, max_email_count, folder)
         if not visible_result.get('success'):
             return jsonify(visible_result)
-        allowed_visible = _filter_by_share_junk_floor(int(share['id']), visible_result['emails'])
+        allowed_visible = _filter_by_share_junk_floor(int(share['id']), visible_result['emails'], share=share)
         visible_email = find_email_share_visible_message(
             allowed_visible, message_id, folder, id_mode
         )
@@ -1065,6 +1200,8 @@ def api_email_share_not_junk(token):
 
     if not bool(share.get('allow_actions')):
         return jsonify({'success': False, 'error': '此分享链接未允许访客执行操作'}), 403
+    if account.get('account_type') == 'freemail':
+        return jsonify({'success': False, 'error': 'Freemail 域名邮箱暂不支持标记非垃圾邮件'}), 400
 
     data = get_request_json_dict()
     if data is None:

@@ -82,11 +82,16 @@ def fetch_code_response(raw, timeout=8, limit=65536):
             raise CodeFetchError(delay)
         chunks, size = [], 0
         while True:
+            if getattr(response, 'isclosed', None) and response.isclosed():
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ValueError('接码读取超时')
-            sock = connection.sock or response.fp.raw._sock
-            sock.settimeout(remaining)
+            raw_fp = getattr(response, 'fp', None)
+            raw_stream = getattr(raw_fp, 'raw', None)
+            sock = connection.sock or getattr(raw_stream, '_sock', None)
+            if sock is not None:
+                sock.settimeout(remaining)
             chunk = response.read1(min(8192, limit + 1 - size))
             if not chunk:
                 break

@@ -242,13 +242,14 @@ def test_same_account_token_exchanges_are_serialized(outlook_db):
 def test_full_refresh_keeps_manual_all_and_scheduled_due_sets_separate(outlook_db, monkeypatch):
     due = _add_outlook('due@example.com')
     later = _add_outlook('later@example.com')
+    current_now = datetime.now(UTC8)
     outlook_db.execute(
         'UPDATE accounts SET refresh_token_expires_at = ? WHERE id = ?',
-        ((NOW + timedelta(days=2)).isoformat(), due['id']),
+        ((current_now + timedelta(days=2)).isoformat(), due['id']),
     )
     outlook_db.execute(
         'UPDATE accounts SET refresh_token_expires_at = ? WHERE id = ?',
-        ((NOW + timedelta(days=40)).isoformat(), later['id']),
+        ((current_now + timedelta(days=40)).isoformat(), later['id']),
     )
     outlook_db.execute("UPDATE settings SET value = '7' WHERE key = 'refresh_token_expires_within_days'")
     processed = []

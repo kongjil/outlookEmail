@@ -2,6 +2,7 @@ from __future__ import annotations
 from outlook_web.icloud_mail import message_recipient_headers
 
 import secrets
+import ssl
 import threading
 
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -207,26 +208,49 @@ def get_proxy_failover_candidates(primary_proxy_url: str = '',
     return candidates
 
 
+def _is_socks_proxy_error(exc: Exception) -> bool:
+    try:
+        import socks as _socks_mod
+        proxy_err_cls = getattr(_socks_mod, 'ProxyError', None)
+        if proxy_err_cls is not None and isinstance(exc, proxy_err_cls):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def is_proxy_connection_error(exc: Exception) -> bool:
     if isinstance(exc, requests.exceptions.ProxyError):
         return True
     if isinstance(exc, requests.exceptions.ConnectTimeout):
         return True
-    if not isinstance(exc, requests.exceptions.ConnectionError):
-        return False
-    message = str(exc).lower()
-    return any(marker in message for marker in (
-        'socks',
-        'proxy',
-        'tunnel connection failed',
-        'connection refused',
-        'host unreachable',
-    ))
+    if _is_socks_proxy_error(exc):
+        return True
+    if isinstance(exc, requests.exceptions.RequestException):
+        if not isinstance(exc, requests.exceptions.ConnectionError):
+            return False
+        message = str(exc).lower()
+        return any(marker in message for marker in (
+            'socks',
+            'proxy',
+            'tunnel connection failed',
+            'connection refused',
+            'host unreachable',
+        ))
+    if isinstance(exc, (TimeoutError, socket.timeout, ConnectionError, ssl.SSLError, OSError)):
+        return True
+    return False
 
 
 def should_retry_next_proxy(exc: Exception, proxy_candidate: str) -> bool:
     if proxy_candidate == DIRECT_PROXY_SENTINEL:
-        return isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+        if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+            return True
+        if not isinstance(exc, requests.exceptions.RequestException) and isinstance(
+            exc, (TimeoutError, socket.timeout, ConnectionError, ssl.SSLError, OSError)
+        ):
+            return True
+        return False
     return is_proxy_connection_error(exc)
 
 
@@ -859,14 +883,19 @@ def _open_single_imap_ssl_connection(host: str, port: int = IMAP_PORT,
     return _ProxiedIMAP4_SSL(host, port, proxy_spec=proxy_spec, timeout=timeout)
 
 
+def _normalize_non_empty_fallback_proxies(fallback_proxy_urls: Optional[List[str]]) -> List[str]:
+    return [str(item or '').strip() for item in (fallback_proxy_urls or []) if str(item or '').strip()]
+
+
 def open_imap_ssl_connection(host: str, port: int = IMAP_PORT,
                              proxy_url: str = '', timeout: Optional[float] = IMAP_TIMEOUT,
                              fallback_proxy_urls: Optional[List[str]] = None):
     """创建连接级代理隔离的 IMAP SSL 连接（支持主备代理故障转移），同时兼容测试打桩。"""
-    if not fallback_proxy_urls:
+    cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+    if not cleaned_fallbacks:
         return _open_single_imap_ssl_connection(host, port, proxy_url=proxy_url, timeout=timeout)
 
-    candidates = get_proxy_failover_candidates(proxy_url or '', fallback_proxy_urls)
+    candidates = get_proxy_failover_candidates(proxy_url or '', cleaned_fallbacks)
     if not candidates:
         return _open_single_imap_ssl_connection(host, port, proxy_url='', timeout=timeout)
 
@@ -1497,6 +1526,7 @@ def mark_emails_read_graph_result(client_id: str, refresh_token: str, message_id
     for index in range(0, len(normalized_ids), batch_size):
         batch = normalized_ids[index:index + batch_size]
         batch_requests = []
+        valid_batch_items: List[tuple[int, str]] = []
         for batch_index, message_id in enumerate(batch):
             try:
                 rel_url = _build_graph_message_url(message_id, relative=True)
@@ -1512,6 +1542,7 @@ def mark_emails_read_graph_result(client_id: str, refresh_token: str, message_id
                     ),
                 })
                 continue
+            valid_batch_items.append((batch_index, message_id))
             batch_requests.append({
                 'id': str(batch_index),
                 'method': 'PATCH',
@@ -1546,7 +1577,7 @@ def mark_emails_read_graph_result(client_id: str, refresh_token: str, message_id
                     500,
                     str(exc)
                 )
-            } for message_id in batch)
+            } for _batch_index, message_id in valid_batch_items)
             continue
 
         if response.status_code != 200:
@@ -1557,13 +1588,13 @@ def mark_emails_read_graph_result(client_id: str, refresh_token: str, message_id
                 response.status_code,
                 get_response_details(response)
             )
-            errors.extend({'id': message_id, 'error': error_payload} for message_id in batch)
+            errors.extend({'id': message_id, 'error': error_payload} for _batch_index, message_id in valid_batch_items)
             continue
 
         response_items = response.json().get('responses', [])
         response_map = {str(item.get('id')): item for item in response_items}
 
-        for batch_index, message_id in enumerate(batch):
+        for batch_index, message_id in valid_batch_items:
             item = response_map.get(str(batch_index))
             status_code = int(item.get('status', 0) or 0) if item else 0
             if status_code in {200, 202, 204}:
@@ -1982,11 +2013,7 @@ def get_emails_imap_with_server(account: str, client_id: str, refresh_token: str
         }
     finally:
         if connection:
-            try:
-                with imap_timed_stage(timing, 'logout'):
-                    connection.logout()
-            except Exception:
-                pass
+            close_imap_connection(connection, timing)
         log_imap_stage(timing, 'total', timing['started_at'], timing.get('error_type', '-'))
 
 
@@ -2030,10 +2057,7 @@ def get_raw_email_imap(account: str, client_id: str, refresh_token: str, message
             continue
         finally:
             if connection:
-                try:
-                    connection.logout()
-                except Exception:
-                    pass
+                close_imap_connection(connection)
     return None
 
 
@@ -2225,10 +2249,7 @@ def _get_email_detail_imap_result_once(account: str, client_id: str, refresh_tok
             return last_server_error
         finally:
             if connection:
-                try:
-                    connection.logout()
-                except Exception:
-                    pass
+                close_imap_connection(connection)
     return last_server_error or {'success': False, 'error': '获取邮件详情失败'}
 
 
@@ -2443,15 +2464,21 @@ def get_message_attachment_by_id(msg, attachment_id: str) -> Optional[Dict[str, 
 def get_raw_email_imap_generic(email_addr: str, imap_password: str, imap_host: str,
                                imap_port: int, message_id: str, folder: str = 'inbox',
                                provider: str = 'custom', proxy_url: str = '',
-                               preferred_id_mode: str = 'uid') -> Optional[bytes]:
+                               preferred_id_mode: str = 'uid',
+                               fallback_proxy_urls: Optional[List[str]] = None) -> Optional[bytes]:
     """使用通用 IMAP 获取原始 MIME 邮件源码。"""
     if not message_id:
         return None
 
     connection = None
     try:
-        connection = create_imap_connection(imap_host, imap_port, proxy_url)
+        cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+        if cleaned_fallbacks:
+            connection = create_imap_connection(imap_host, imap_port, proxy_url, fallback_proxy_urls=cleaned_fallbacks)
+        else:
+            connection = create_imap_connection(imap_host, imap_port, proxy_url)
         connection.login(email_addr, imap_password)
+        send_imap_id(connection, provider, imap_host)
         selected_folder, _folder_diagnostics = resolve_imap_folder(connection, provider, folder, readonly=True)
         if not selected_folder:
             return None
@@ -2470,10 +2497,7 @@ def get_raw_email_imap_generic(email_addr: str, imap_password: str, imap_host: s
         return None
     finally:
         if connection:
-            try:
-                connection.logout()
-            except Exception:
-                pass
+            close_imap_connection(connection)
 
 
 def build_email_detail_from_message(msg, message_id: str, date_value: str = '') -> Dict[str, Any]:
@@ -2496,11 +2520,21 @@ def has_message_attachments(msg) -> bool:
     return len(extract_message_attachments(msg)) > 0
 
 
-def create_imap_connection(imap_host: str, imap_port: int = 993, proxy_url: str = ''):
+def create_imap_connection(imap_host: str, imap_port: int = 993, proxy_url: str = '',
+                           fallback_proxy_urls: Optional[List[str]] = None):
     host = (imap_host or '').strip()
     port = int(imap_port or 993)
     if not host:
         raise ValueError('IMAP host 不能为空')
+    cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+    if cleaned_fallbacks:
+        return open_imap_ssl_connection(
+            host,
+            port,
+            proxy_url=proxy_url,
+            timeout=IMAP_TIMEOUT,
+            fallback_proxy_urls=cleaned_fallbacks,
+        )
     return open_imap_ssl_connection(host, port, proxy_url=proxy_url, timeout=IMAP_TIMEOUT)
 
 
@@ -2800,22 +2834,24 @@ def is_imap_search_response_too_large(attempts: List[Dict[str, Any]]) -> bool:
 
 def reopen_imap_session_for_sequence_fetch(email_addr: str, imap_password: str, imap_host: str,
                                            imap_port: int, proxy_url: str, provider: str,
-                                           folder_name: str) -> tuple[Optional[Any], int]:
+                                           folder_name: str,
+                                           fallback_proxy_urls: Optional[List[str]] = None) -> tuple[Optional[Any], int]:
     """连接因 SEARCH 响应超限失步后，重连并重新 SELECT 同一文件夹。
 
     返回 (新连接, 新的 EXISTS 数)；任一步失败返回 (None, 0)，由调用方维持原报错。
     """
     mail = None
     try:
-        mail = create_imap_connection(imap_host, imap_port, proxy_url)
+        cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+        if cleaned_fallbacks:
+            mail = create_imap_connection(imap_host, imap_port, proxy_url, fallback_proxy_urls=cleaned_fallbacks)
+        else:
+            mail = create_imap_connection(imap_host, imap_port, proxy_url)
         mail.login(email_addr, imap_password)
         send_imap_id(mail, provider, imap_host)
         selected, attempts = try_select_imap_folder(mail, folder_name, readonly=True)
         if not selected:
-            try:
-                mail.logout()
-            except Exception:
-                pass
+            close_imap_connection(mail)
             return None, 0
         exists = 0
         for attempt in reversed(attempts):
@@ -2826,10 +2862,7 @@ def reopen_imap_session_for_sequence_fetch(email_addr: str, imap_password: str, 
         return mail, exists
     except Exception:
         if mail is not None:
-            try:
-                mail.logout()
-            except Exception:
-                pass
+            close_imap_connection(mail)
         return None, 0
 
 
@@ -3237,18 +3270,20 @@ def mark_emails_read_imap_batch(email_addr: str, client_id: str, refresh_token: 
         }
     finally:
         if connection:
-            try:
-                connection.logout()
-            except Exception:
-                pass
+            close_imap_connection(connection)
 
 
 def mark_emails_read_imap_generic_result(email_addr: str, imap_password: str, imap_host: str,
                                          items: List[Dict[str, Any]], imap_port: int = 993,
-                                         provider: str = 'custom', proxy_url: str = '') -> Dict[str, Any]:
+                                         provider: str = 'custom', proxy_url: str = '',
+                                         fallback_proxy_urls: Optional[List[str]] = None) -> Dict[str, Any]:
     mail = None
     try:
-        mail = create_imap_connection(imap_host, imap_port, proxy_url)
+        cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+        if cleaned_fallbacks:
+            mail = create_imap_connection(imap_host, imap_port, proxy_url, fallback_proxy_urls=cleaned_fallbacks)
+        else:
+            mail = create_imap_connection(imap_host, imap_port, proxy_url)
         try:
             mail.login(email_addr, imap_password)
         except imaplib.IMAP4.error as exc:
@@ -3278,10 +3313,7 @@ def mark_emails_read_imap_generic_result(email_addr: str, imap_password: str, im
         }
     finally:
         if mail:
-            try:
-                mail.logout()
-            except Exception:
-                pass
+            close_imap_connection(mail)
 
 
 def delete_email_items_imap(mail, items: List[Dict[str, Any]], provider: str,
@@ -3439,18 +3471,20 @@ def delete_emails_imap_batch(email_addr: str, client_id: str, refresh_token: str
         }
     finally:
         if connection:
-            try:
-                connection.logout()
-            except Exception:
-                pass
+            close_imap_connection(connection)
 
 
 def delete_emails_imap_generic_result(email_addr: str, imap_password: str, imap_host: str,
                                       items: List[Dict[str, Any]], imap_port: int = 993,
-                                      provider: str = 'custom', proxy_url: str = '') -> Dict[str, Any]:
+                                      provider: str = 'custom', proxy_url: str = '',
+                                      fallback_proxy_urls: Optional[List[str]] = None) -> Dict[str, Any]:
     mail = None
     try:
-        mail = create_imap_connection(imap_host, imap_port, proxy_url)
+        cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+        if cleaned_fallbacks:
+            mail = create_imap_connection(imap_host, imap_port, proxy_url, fallback_proxy_urls=cleaned_fallbacks)
+        else:
+            mail = create_imap_connection(imap_host, imap_port, proxy_url)
         try:
             mail.login(email_addr, imap_password)
         except imaplib.IMAP4.error as exc:
@@ -3482,10 +3516,7 @@ def delete_emails_imap_generic_result(email_addr: str, imap_password: str, imap_
         }
     finally:
         if mail:
-            try:
-                mail.logout()
-            except Exception:
-                pass
+            close_imap_connection(mail)
 
 
 MOVE_IMAP_MAX_MESSAGE_BYTES = 25 * 1024 * 1024
@@ -3757,20 +3788,22 @@ def move_emails_imap_batch(email_addr: str, client_id: str, refresh_token: str,
         }
     finally:
         if connection:
-            try:
-                connection.logout()
-            except Exception:
-                pass
+            close_imap_connection(connection)
 
 
 def move_emails_imap_generic_result(email_addr: str, imap_password: str, imap_host: str,
                                     items: List[Dict[str, Any]], destination: str = 'inbox',
                                     imap_port: int = 993, provider: str = 'custom',
-                                    proxy_url: str = '') -> Dict[str, Any]:
+                                    proxy_url: str = '',
+                                    fallback_proxy_urls: Optional[List[str]] = None) -> Dict[str, Any]:
     """通过账号密码 IMAP 搬移邮件（GMX / 阿里云企业邮等自建账号）。"""
     mail = None
     try:
-        mail = create_imap_connection(imap_host, imap_port, proxy_url)
+        cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+        if cleaned_fallbacks:
+            mail = create_imap_connection(imap_host, imap_port, proxy_url, fallback_proxy_urls=cleaned_fallbacks)
+        else:
+            mail = create_imap_connection(imap_host, imap_port, proxy_url)
         try:
             mail.login(email_addr, imap_password)
         except imaplib.IMAP4.error as exc:
@@ -3806,10 +3839,7 @@ def move_emails_imap_generic_result(email_addr: str, imap_password: str, imap_ho
         }
     finally:
         if mail:
-            try:
-                mail.logout()
-            except Exception:
-                pass
+            close_imap_connection(mail)
 
 
 def new_imap_timing_context(account: str, host: str, folder: str, operation: str) -> Dict[str, Any]:
@@ -3964,14 +3994,22 @@ def fetch_imap_list_items(mail, message_ids: List[bytes], id_mode: str,
         return items
 
 
-def close_imap_list_connection(mail, timing: Dict[str, Any], discard: bool = False) -> None:
+def close_imap_connection(mail, timing: Optional[Dict[str, Any]] = None, discard: bool = False) -> None:
+    if mail is None:
+        return
     try:
         if not discard:
             sock = getattr(mail, 'sock', None)
             if sock is not None:
-                timeout = sock.gettimeout()
-                sock.settimeout(min(timeout, 1) if timeout is not None else 1)
-            with imap_timed_stage(timing, 'logout'):
+                try:
+                    timeout = sock.gettimeout()
+                    sock.settimeout(min(timeout, 1) if timeout is not None else 1)
+                except Exception:
+                    pass
+            if timing is not None:
+                with imap_timed_stage(timing, 'logout'):
+                    mail.logout()
+            else:
                 mail.logout()
     except Exception:
         pass
@@ -3983,10 +4021,15 @@ def close_imap_list_connection(mail, timing: Dict[str, Any], discard: bool = Fal
                 pass
 
 
+def close_imap_list_connection(mail, timing: Dict[str, Any], discard: bool = False) -> None:
+    close_imap_connection(mail, timing=timing, discard=discard)
+
+
 def get_emails_imap_generic(email_addr: str, imap_password: str, imap_host: str,
                             imap_port: int = 993, folder: str = 'inbox',
                             provider: str = 'custom', skip: int = 0, top: int = 20,
-                            proxy_url: str = '', recipient_address: str = '') -> Dict[str, Any]:
+                            proxy_url: str = '', recipient_address: str = '',
+                            fallback_proxy_urls: Optional[List[str]] = None) -> Dict[str, Any]:
     require_stable_ids = email_share_stable_ids_context.get()
     mail = None
     imap_id_info = {}
@@ -3997,7 +4040,11 @@ def get_emails_imap_generic(email_addr: str, imap_password: str, imap_host: str,
         top = max(1, int(top or 20))
         for attempt in range(2 if is_gmail else 1):
             with imap_timed_stage(timing, 'connect'):
-                mail = create_imap_connection(imap_host, imap_port, proxy_url)
+                cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+                if cleaned_fallbacks:
+                    mail = create_imap_connection(imap_host, imap_port, proxy_url, fallback_proxy_urls=cleaned_fallbacks)
+                else:
+                    mail = create_imap_connection(imap_host, imap_port, proxy_url)
             login_socket = getattr(mail, 'sock', None) if is_gmail else None
             if login_socket is not None:
                 login_timeout = login_socket.gettimeout()
@@ -4130,12 +4177,17 @@ def get_emails_imap_generic(email_addr: str, imap_password: str, imap_host: str,
                         # 重连后按序列号 1..EXISTS 枚举（SEARCH ALL 的结果本就是 1..N），
                         # 只 FETCH 当前页，避开超限问题
                         new_mail, new_exists = reopen_imap_session_for_sequence_fetch(
-                            email_addr, imap_password, imap_host, imap_port, proxy_url, provider, selected)
+                            email_addr,
+                            imap_password,
+                            imap_host,
+                            imap_port,
+                            proxy_url,
+                            provider,
+                            selected,
+                            fallback_proxy_urls=fallback_proxy_urls,
+                        )
                         if new_mail is not None:
-                            try:
-                                mail.logout()
-                            except Exception:
-                                pass
+                            close_imap_connection(mail)
                             mail = new_mail
                             selected_exists = new_exists
                             sequence_ids = build_sequence_message_ids(new_exists)
@@ -4206,7 +4258,8 @@ def get_email_detail_imap_generic_result(email_addr: str, imap_password: str, im
                                          imap_port: int = 993, message_id: str = '',
                                          folder: str = 'inbox', provider: str = 'custom',
                                          proxy_url: str = '', strict_id_mode: bool = False,
-                                         preferred_id_mode: str = 'uid') -> Dict[str, Any]:
+                                         preferred_id_mode: str = 'uid',
+                                         fallback_proxy_urls: Optional[List[str]] = None) -> Dict[str, Any]:
     if not message_id:
         return {'success': False, 'error': build_error_payload('EMAIL_DETAIL_INVALID', 'message_id 不能为空', 'ValidationError', 400, '')}
 
@@ -4215,7 +4268,11 @@ def get_email_detail_imap_generic_result(email_addr: str, imap_password: str, im
     timing = new_imap_timing_context(email_addr, imap_host, folder, 'detail')
     try:
         with imap_timed_stage(timing, 'connect'):
-            mail = create_imap_connection(imap_host, imap_port, proxy_url)
+            cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+            if cleaned_fallbacks:
+                mail = create_imap_connection(imap_host, imap_port, proxy_url, fallback_proxy_urls=cleaned_fallbacks)
+            else:
+                mail = create_imap_connection(imap_host, imap_port, proxy_url)
         try:
             with imap_timed_stage(timing, 'login'):
                 mail.login(email_addr, imap_password)
@@ -4320,11 +4377,7 @@ def get_email_detail_imap_generic_result(email_addr: str, imap_password: str, im
         return {'success': False, 'error': build_error_payload('IMAP_CONNECT_FAILED', sanitize_error_details(str(exc)) or 'IMAP 连接失败', 'IMAPConnectError', 502, '')}
     finally:
         if mail:
-            try:
-                with imap_timed_stage(timing, 'logout'):
-                    mail.logout()
-            except Exception:
-                pass
+            close_imap_connection(mail, timing)
         log_imap_stage(timing, 'total', timing['started_at'], timing.get('error_type', '-'))
 
 
@@ -4448,10 +4501,7 @@ def download_email_attachment_imap_result(account: str, client_id: str, refresh_
             return last_error_result
         finally:
             if connection:
-                try:
-                    connection.logout()
-                except Exception:
-                    pass
+                close_imap_connection(connection)
     return last_error_result or {'success': False, 'error': '获取附件失败'}
 
 
@@ -4459,14 +4509,19 @@ def download_email_attachment_imap_generic_result(email_addr: str, imap_password
                                                   imap_port: int = 993, message_id: str = '',
                                                   attachment_id: str = '', folder: str = 'inbox',
                                                   provider: str = 'custom', proxy_url: str = '',
-                                                  preferred_id_mode: str = 'uid') -> Dict[str, Any]:
+                                                  preferred_id_mode: str = 'uid',
+                                                  fallback_proxy_urls: Optional[List[str]] = None) -> Dict[str, Any]:
     """使用通用 IMAP 下载邮件附件"""
     if not message_id or not attachment_id:
         return {'success': False, 'error': build_error_payload('ATTACHMENT_INVALID', '附件参数不完整', 'ValidationError', 400, '')}
 
     mail = None
     try:
-        mail = create_imap_connection(imap_host, imap_port, proxy_url)
+        cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+        if cleaned_fallbacks:
+            mail = create_imap_connection(imap_host, imap_port, proxy_url, fallback_proxy_urls=cleaned_fallbacks)
+        else:
+            mail = create_imap_connection(imap_host, imap_port, proxy_url)
         try:
             mail.login(email_addr, imap_password)
         except imaplib.IMAP4.error as exc:
@@ -4581,10 +4636,7 @@ def download_email_attachment_imap_generic_result(email_addr: str, imap_password
         }
     finally:
         if mail:
-            try:
-                mail.logout()
-            except Exception:
-                pass
+            close_imap_connection(mail)
 
 
 def parse_email_datetime(value: str) -> Optional[datetime]:

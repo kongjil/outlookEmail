@@ -11,6 +11,36 @@ if TYPE_CHECKING:
 
 # ==================== GPTMail 临时邮箱 API ====================
 
+TEMP_EMAIL_VALID_PROVIDERS = {'gptmail', 'duckmail', 'cloudflare'}
+TEMP_EMAIL_IMPORT_MAX_LINES = 500
+TEMP_EMAIL_BATCH_ACTION_MAX = 500
+
+
+def _parse_duckmail_timestamp(raw_value: Any) -> int:
+    if raw_value in (None, ''):
+        return 0
+    if isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool):
+        return int(raw_value)
+    try:
+        return int(datetime.fromisoformat(str(raw_value).replace('Z', '+00:00')).timestamp())
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def _validate_duckmail_base_url(base_url: str) -> Optional[str]:
+    normalized = str(base_url or '').strip().rstrip('/')
+    if not normalized:
+        return 'DuckMail API 地址不能为空'
+    parsed = urlparse(normalized)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return 'DuckMail API 地址必须是有效的 http(s) URL'
+    if parsed.username is not None or parsed.password is not None:
+        return 'DuckMail API 地址不允许包含凭据'
+    if is_disallowed_ssrf_host(parsed.hostname):
+        return 'DuckMail API 地址不允许指向内网、回环或保留地址'
+    return None
+
+
 def gptmail_request(method: str, endpoint: str, params: dict = None, json_data: dict = None) -> Optional[Dict]:
     """发送 GPTMail API 请求"""
     try:
@@ -23,14 +53,16 @@ def gptmail_request(method: str, endpoint: str, params: dict = None, json_data: 
         }
         
         if method.upper() == 'GET':
-            response = requests.get(url, headers=headers, params=params, timeout=30)
+            response = requests.get(url, headers=headers, params=params, timeout=30, allow_redirects=False)
         elif method.upper() == 'POST':
-            response = requests.post(url, headers=headers, json=json_data, timeout=30)
+            response = requests.post(url, headers=headers, json=json_data, timeout=30, allow_redirects=False)
         elif method.upper() == 'DELETE':
-            response = requests.delete(url, headers=headers, params=params, timeout=30)
+            response = requests.delete(url, headers=headers, params=params, timeout=30, allow_redirects=False)
         else:
             return None
-        
+
+        if 300 <= response.status_code < 400:
+            return {'success': False, 'error': f'API 返回非预期重定向: {response.status_code}'}
         if response.status_code == 200:
             return response.json()
         else:
@@ -68,8 +100,11 @@ def get_temp_emails_from_api(email_addr: str) -> Optional[List[Dict]]:
 
 def get_temp_email_detail_from_api(message_id: str, email_addr: str = None) -> Optional[Dict]:
     """从 GPTMail API 获取邮件详情"""
+    safe_id = quote(str(message_id or '').strip(), safe='')
+    if not safe_id:
+        return None
     params = {'email': email_addr} if email_addr else None
-    result = gptmail_request('GET', f'/api/email/{message_id}', params=params)
+    result = gptmail_request('GET', f'/api/email/{safe_id}', params=params)
 
     if result and result.get('success'):
         return result.get('data')
@@ -78,7 +113,10 @@ def get_temp_email_detail_from_api(message_id: str, email_addr: str = None) -> O
 
 def delete_temp_email_from_api(message_id: str) -> bool:
     """从 GPTMail API 删除邮件"""
-    result = gptmail_request('DELETE', f'/api/email/{message_id}')
+    safe_id = quote(str(message_id or '').strip(), safe='')
+    if not safe_id:
+        return False
+    result = gptmail_request('DELETE', f'/api/email/{safe_id}')
     return result and result.get('success', False)
 
 
@@ -144,13 +182,16 @@ def cloudflare_temp_request(method: str, endpoint: str, jwt: str = None,
             headers["x-admin-auth"] = admin_password
 
         if method.upper() == 'GET':
-            response = requests.get(url, headers=headers, params=params, timeout=30)
+            response = requests.get(url, headers=headers, params=params, timeout=30, allow_redirects=False)
         elif method.upper() == 'POST':
-            response = requests.post(url, headers=headers, params=params, json=json_data, timeout=30)
+            response = requests.post(url, headers=headers, params=params, json=json_data, timeout=30, allow_redirects=False)
         elif method.upper() == 'DELETE':
-            response = requests.delete(url, headers=headers, params=params, timeout=30)
+            response = requests.delete(url, headers=headers, params=params, timeout=30, allow_redirects=False)
         else:
             return {'success': False, 'error': '不支持的请求方法'}
+
+        if 300 <= response.status_code < 400:
+            return {'success': False, 'error': f'Cloudflare API 返回非预期重定向: HTTP {response.status_code}', 'status_code': response.status_code}
 
         if response.status_code in (200, 201):
             try:
@@ -538,9 +579,17 @@ def request_cloudflare_ai_usernames(config: Dict[str, Any], count: int,
             },
             json=payload,
             timeout=30,
+            allow_redirects=False,
         )
     except Exception as exc:
         return {'success': False, 'error': f'AI 用户名生成请求失败: {exc}', 'usernames': []}
+
+    if 300 <= response.status_code < 400:
+        return {
+            'success': False,
+            'error': f'AI 用户名生成失败: 返回非预期重定向 HTTP {response.status_code}',
+            'usernames': [],
+        }
 
     if response.status_code >= 400:
         return {
@@ -847,7 +896,7 @@ def cloudflare_delete_address(address_id: str, channel: Optional[Dict[str, Any]]
         return False
     result = cloudflare_temp_request(
         'DELETE',
-        f'/admin/delete_address/{quote(str(address_id))}',
+        f'/admin/delete_address/{quote(str(address_id).strip(), safe="")}',
         admin_auth=True,
         channel=channel,
     )
@@ -874,23 +923,28 @@ def duckmail_request(method: str, endpoint: str, token: str = None,
                      json_data: dict = None, params: dict = None) -> Optional[Dict]:
     """发送 DuckMail API 请求"""
     try:
-        base_url = get_duckmail_base_url().rstrip('/')
+        base_url = get_duckmail_base_url().strip().rstrip('/')
+        base_url_error = _validate_duckmail_base_url(base_url)
+        if base_url_error:
+            return {'success': False, 'error': base_url_error}
         url = f"{base_url}{endpoint}"
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
         if method.upper() == 'GET':
-            response = requests.get(url, headers=headers, params=params, timeout=30)
+            response = requests.get(url, headers=headers, params=params, timeout=30, allow_redirects=False)
         elif method.upper() == 'POST':
-            response = requests.post(url, headers=headers, json=json_data, timeout=30)
+            response = requests.post(url, headers=headers, json=json_data, timeout=30, allow_redirects=False)
         elif method.upper() == 'PATCH':
-            response = requests.patch(url, headers=headers, json=json_data, timeout=30)
+            response = requests.patch(url, headers=headers, json=json_data, timeout=30, allow_redirects=False)
         elif method.upper() == 'DELETE':
-            response = requests.delete(url, headers=headers, params=params, timeout=30)
+            response = requests.delete(url, headers=headers, params=params, timeout=30, allow_redirects=False)
         else:
             return None
 
+        if 300 <= response.status_code < 400:
+            return {'success': False, 'error': f'DuckMail API 返回非预期重定向: {response.status_code}'}
         if response.status_code == 204:
             return {'success': True}
         elif response.status_code in (200, 201):
@@ -947,7 +1001,10 @@ def duckmail_get_messages(token: str, page: int = 1) -> Optional[List[Dict]]:
 
 def duckmail_get_message_detail(token: str, message_id: str) -> Optional[Dict]:
     """获取 DuckMail 邮件详情（含 body）"""
-    result = duckmail_request('GET', f'/messages/{message_id}', token=token)
+    safe_id = quote(str(message_id or '').strip(), safe='')
+    if not safe_id:
+        return None
+    result = duckmail_request('GET', f'/messages/{safe_id}', token=token)
     if result and result.get('id'):
         return result
     return None
@@ -955,13 +1012,19 @@ def duckmail_get_message_detail(token: str, message_id: str) -> Optional[Dict]:
 
 def duckmail_delete_message(token: str, message_id: str) -> bool:
     """删除 DuckMail 邮件"""
-    result = duckmail_request('DELETE', f'/messages/{message_id}', token=token)
+    safe_id = quote(str(message_id or '').strip(), safe='')
+    if not safe_id:
+        return False
+    result = duckmail_request('DELETE', f'/messages/{safe_id}', token=token)
     return result is not None and result.get('success', False)
 
 
 def duckmail_delete_account(token: str, account_id: str) -> bool:
     """删除 DuckMail 账户"""
-    result = duckmail_request('DELETE', f'/accounts/{account_id}', token=token)
+    safe_id = quote(str(account_id or '').strip(), safe='')
+    if not safe_id:
+        return False
+    result = duckmail_request('DELETE', f'/accounts/{safe_id}', token=token)
     return result is not None and result.get('success', False)
 
 
@@ -1358,8 +1421,8 @@ def get_temp_email_group_id() -> int:
     return row['id'] if row else 2
 
 
-def load_temp_emails() -> List[Dict]:
-    """加载所有临时邮箱"""
+def load_temp_emails(*, include_secret: bool = False) -> List[Dict]:
+    """加载所有临时邮箱（默认隐藏凭据字段，仅导出等二次验证场景传入 include_secret=True）。"""
     db = get_db()
     cursor = db.execute('''
         SELECT te.*, cc.name AS cloudflare_channel_name
@@ -1372,6 +1435,12 @@ def load_temp_emails() -> List[Dict]:
     for row in rows:
         item = dict(row)
         item['tags'] = get_temp_email_tags(item['id'])
+        if not include_secret:
+            item['duckmail_password_configured'] = bool(item.get('duckmail_password'))
+            item['duckmail_token_configured'] = bool(item.get('duckmail_token'))
+            item.pop('duckmail_token', None)
+            item.pop('duckmail_password', None)
+            item.pop('cloudflare_jwt', None)
         emails.append(item)
     return emails
 
@@ -1412,13 +1481,18 @@ def add_temp_email_tag(temp_email_id: int, tag_id: int) -> bool:
     """给临时邮箱添加标签"""
     db = get_db()
     try:
-        db.execute(
-            'INSERT OR IGNORE INTO temp_email_tags (temp_email_id, tag_id) VALUES (?, ?)',
-            (temp_email_id, tag_id)
-        )
+        with recoverable_write(db):
+            db.execute(
+                'INSERT OR IGNORE INTO temp_email_tags (temp_email_id, tag_id) VALUES (?, ?)',
+                (temp_email_id, tag_id)
+            )
         db.commit()
         return True
     except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
         return False
 
 
@@ -1426,13 +1500,18 @@ def remove_temp_email_tag(temp_email_id: int, tag_id: int) -> bool:
     """移除临时邮箱标签"""
     db = get_db()
     try:
-        db.execute(
-            'DELETE FROM temp_email_tags WHERE temp_email_id = ? AND tag_id = ?',
-            (temp_email_id, tag_id)
-        )
+        with recoverable_write(db):
+            db.execute(
+                'DELETE FROM temp_email_tags WHERE temp_email_id = ? AND tag_id = ?',
+                (temp_email_id, tag_id)
+            )
         db.commit()
         return True
     except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
         return False
 
 
@@ -1489,21 +1568,29 @@ def add_temp_email(email_addr: str, provider: str = 'gptmail',
                    cloudflare_address_id: str = None,
                    cloudflare_channel_id: Optional[int] = None) -> bool:
     """添加临时邮箱"""
+    normalized_email = normalize_email_address(email_addr)
+    if not normalized_email:
+        return False
     db = get_db()
     try:
-        db.execute('''INSERT INTO temp_emails (
-                        email, provider, duckmail_token, duckmail_account_id, duckmail_password,
-                        cloudflare_address_id, cloudflare_channel_id
-                      ) VALUES (?, ?, ?, ?, ?, ?, ?)''',
-                   (email_addr, provider,
-                    encrypt_data(duckmail_token) if duckmail_token else None,
-                    duckmail_account_id,
-                    encrypt_data(duckmail_password) if duckmail_password else None,
-                    cloudflare_address_id,
-                    cloudflare_channel_id))
+        with recoverable_write(db):
+            db.execute('''INSERT INTO temp_emails (
+                            email, provider, duckmail_token, duckmail_account_id, duckmail_password,
+                            cloudflare_address_id, cloudflare_channel_id
+                          ) VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                       (normalized_email, provider,
+                        encrypt_data(duckmail_token) if duckmail_token else None,
+                        duckmail_account_id,
+                        encrypt_data(duckmail_password) if duckmail_password else None,
+                        cloudflare_address_id,
+                        cloudflare_channel_id))
         db.commit()
         return True
     except sqlite3.IntegrityError:
+        try:
+            db.rollback()
+        except Exception:
+            pass
         return False
 
 
@@ -1526,12 +1613,15 @@ def upsert_cloudflare_temp_email(email_addr: str, channel: Dict[str, Any],
             '''
             UPDATE temp_emails
             SET provider = ?,
+                duckmail_token = NULL,
+                duckmail_account_id = NULL,
+                duckmail_password = NULL,
                 cloudflare_jwt = NULL,
                 cloudflare_address_id = ?,
                 cloudflare_channel_id = ?
-            WHERE email = ?
+            WHERE id = ?
             ''',
-            ('cloudflare', address_id, channel_id, normalized_email),
+            ('cloudflare', address_id, channel_id, existing['id']),
         )
         db.commit()
         return 'updated', int(existing['id'])
@@ -1576,11 +1666,16 @@ def delete_temp_email(email_addr: str) -> bool:
         return False
     db = get_db()
     try:
-        db.execute('DELETE FROM temp_email_messages WHERE LOWER(email_address) = LOWER(?)', (normalized,))
-        db.execute('DELETE FROM temp_emails WHERE LOWER(email) = LOWER(?)', (normalized,))
+        with recoverable_write(db):
+            db.execute('DELETE FROM temp_email_messages WHERE LOWER(email_address) = LOWER(?)', (normalized,))
+            db.execute('DELETE FROM temp_emails WHERE LOWER(email) = LOWER(?)', (normalized,))
         db.commit()
         return True
     except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
         return False
 
 
@@ -1610,6 +1705,11 @@ def save_temp_email_messages(email_addr: str, messages: List[Dict]) -> int:
     """保存临时邮件到数据库（避免刷新列表清空已缓存的正文，并隔离不同邮箱同 ID 覆盖）。"""
     normalized_addr = normalize_email_address(email_addr) or email_addr
     db = get_db()
+    owner_row = db.execute(
+        'SELECT email FROM temp_emails WHERE LOWER(email) = LOWER(?) LIMIT 1',
+        (normalized_addr,),
+    ).fetchone()
+    fk_email_addr = owner_row['email'] if owner_row else normalized_addr
     saved = 0
     for msg in messages:
         msg_id = str(msg.get('id') or '').strip()
@@ -1639,7 +1739,7 @@ def save_temp_email_messages(email_addr: str, messages: List[Dict]) -> int:
                     WHERE LOWER(temp_email_messages.email_address) = LOWER(excluded.email_address)
                 ''', (
                     effective_id,
-                    normalized_addr,
+                    fk_email_addr,
                     msg.get('from_address', ''),
                     msg.get('subject', ''),
                     msg.get('content', ''),
@@ -1748,17 +1848,31 @@ def api_batch_manage_temp_email_tags():
     if data is None:
         return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     temp_email_ids = data.get('temp_email_ids', [])
-    tag_id = data.get('tag_id')
+    raw_tag_id = data.get('tag_id')
     action = data.get('action')
 
-    if not temp_email_ids or not tag_id or action not in {'add', 'remove'}:
-        return jsonify({'success': False, 'error': '参数不完整'})
+    if not isinstance(temp_email_ids, list) or not temp_email_ids or action not in {'add', 'remove'}:
+        return jsonify({'success': False, 'error': '参数不完整或格式错误'}), 400
+    if len(temp_email_ids) > TEMP_EMAIL_BATCH_ACTION_MAX:
+        return jsonify({'success': False, 'error': f'单次最多处理 {TEMP_EMAIL_BATCH_ACTION_MAX} 个临时邮箱'}), 400
+    if isinstance(raw_tag_id, bool):
+        return jsonify({'success': False, 'error': '标签 ID 无效'}), 400
+    try:
+        tag_id = int(raw_tag_id)
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'error': '标签 ID 无效'}), 400
+    if tag_id <= 0:
+        return jsonify({'success': False, 'error': '标签 ID 无效'}), 400
 
     count = 0
     for temp_email_id in temp_email_ids:
+        if isinstance(temp_email_id, bool):
+            continue
         try:
             normalized_id = int(temp_email_id)
         except (TypeError, ValueError):
+            continue
+        if normalized_id <= 0:
             continue
 
         if action == 'add':
@@ -1780,16 +1894,22 @@ def api_batch_delete_temp_emails():
         return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     temp_email_ids = data.get('temp_email_ids', [])
 
-    if not temp_email_ids:
-        return jsonify({'success': False, 'error': '请选择要删除的临时邮箱'})
+    if not isinstance(temp_email_ids, list) or not temp_email_ids:
+        return jsonify({'success': False, 'error': '请选择要删除的临时邮箱'}), 400
+    if len(temp_email_ids) > TEMP_EMAIL_BATCH_ACTION_MAX:
+        return jsonify({'success': False, 'error': f'单次最多删除 {TEMP_EMAIL_BATCH_ACTION_MAX} 个临时邮箱'}), 400
 
     deleted_emails = []
     missing_ids = []
 
     for temp_email_id in temp_email_ids:
+        if isinstance(temp_email_id, bool):
+            continue
         try:
             normalized_id = int(temp_email_id)
         except (TypeError, ValueError):
+            continue
+        if normalized_id <= 0:
             continue
 
         temp_email = get_temp_email_by_id(normalized_id)
@@ -1983,15 +2103,19 @@ def api_import_temp_emails():
     data = get_request_json_dict()
     if data is None:
         return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
-    import_text = data.get('account_string', '').strip()
-    provider = data.get('provider', 'gptmail')
+    import_text = str(data.get('account_string') or '').strip()
+    provider = str(data.get('provider') or 'gptmail').strip().lower()
     tag_ids = data.get('tag_ids', [])
     cloudflare_channel_id = data.get('cloudflare_channel_id', data.get('channel_id'))
 
+    if provider not in TEMP_EMAIL_VALID_PROVIDERS:
+        return jsonify({'success': False, 'error': '临时邮箱渠道类型无效'}), 400
     if not import_text:
         return jsonify({'success': False, 'error': '请输入要导入的临时邮箱'})
 
-    lines = import_text.strip().split('\n')
+    lines = [raw_line.strip() for raw_line in import_text.splitlines() if raw_line.strip()]
+    if len(lines) > TEMP_EMAIL_IMPORT_MAX_LINES:
+        return jsonify({'success': False, 'error': f'单次最多导入 {TEMP_EMAIL_IMPORT_MAX_LINES} 行临时邮箱'}), 400
     added = 0
     updated = 0
     skipped = 0
@@ -2083,6 +2207,14 @@ def api_import_temp_emails():
                             import_errors.append(f'Cloudflare 渠道不存在: {channel_name}')
                         elif not current_cloudflare_channel.get('enabled'):
                             import_errors.append(f'Cloudflare 渠道不可用: {channel_name}')
+                        else:
+                            try:
+                                dec_pwd = decrypt_data(current_cloudflare_channel.get('admin_password', '')).strip()
+                            except Exception:
+                                dec_pwd = ''
+                            if not current_cloudflare_channel.get('worker_domain') or not dec_pwd:
+                                import_errors.append(f'Cloudflare 渠道配置不完整或密码无法解密: {channel_name}')
+                                current_cloudflare_channel = None
                     else:
                         current_cloudflare_channel, channel_error = get_enabled_cloudflare_channel_for_import(cloudflare_channel_id)
                         if channel_error:
@@ -2151,6 +2283,10 @@ def api_import_temp_emails():
                 else:
                     skipped += 1
         except Exception:
+            try:
+                get_db().rollback()
+            except Exception:
+                pass
             skipped += 1
 
     total = added + updated
@@ -2473,22 +2609,28 @@ def api_generate_temp_email():
     data = get_request_json_dict()
     if data is None:
         return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
-    provider = data.get('provider', 'gptmail')
+    provider = str(data.get('provider') or 'gptmail').strip().lower()
+    if provider not in TEMP_EMAIL_VALID_PROVIDERS:
+        return jsonify({'success': False, 'error': '临时邮箱渠道类型无效'}), 400
 
     if provider == 'duckmail':
         # DuckMail: 需要 domain、username、password
-        domain = data.get('domain', '')
-        username = data.get('username', '')
-        password = data.get('password', '')
+        domain = str(data.get('domain') or '').strip().lower().lstrip('@').rstrip('.')
+        username = str(data.get('username') or '').strip().lower()
+        password = str(data.get('password') or '')
 
         if not domain or not username:
             return jsonify({'success': False, 'error': '请输入用户名和域名'})
         if len(username) < 3:
             return jsonify({'success': False, 'error': '用户名至少 3 个字符'})
+        if any(ch in username for ch in ('@', ' ', '\t', '\r', '\n')) or '.' not in domain or any(ch in domain for ch in ('@', ' ', '\t', '\r', '\n')):
+            return jsonify({'success': False, 'error': '用户名或域名格式无效'})
         if not password or len(password) < 6:
             return jsonify({'success': False, 'error': '密码至少 6 个字符'})
 
-        email_addr = f"{username}@{domain}"
+        email_addr = normalize_email_address(f"{username}@{domain}")
+        if not email_addr:
+            return jsonify({'success': False, 'error': '邮箱地址格式无效'})
 
         # 检查本地数据库是否已存在
         existing = get_temp_email_by_address(email_addr)
@@ -2531,8 +2673,8 @@ def api_generate_temp_email():
         if not channel.get('enabled'):
             return jsonify({'success': False, 'error': 'Cloudflare 渠道不可用，不能创建邮箱'})
 
-        domain = data.get('domain', '').strip()
-        username = data.get('username', '').strip() or None
+        domain = str(data.get('domain') or '').strip().lower()
+        username = str(data.get('username') or '').strip() or None
 
         if username and len(username) < 3:
             return jsonify({'success': False, 'error': '用户名至少 3 个字符，或留空随机生成'})
@@ -2666,7 +2808,7 @@ def api_generate_temp_emails_batch():
     if not channel.get('enabled'):
         return jsonify({'success': False, 'error': 'Cloudflare 渠道不可用，不能创建邮箱'})
 
-    domain = data.get('domain', '').strip()
+    domain = str(data.get('domain') or '').strip().lower()
     if not domain:
         domains = channel.get('email_domains', [])
         if not domains:
@@ -2798,7 +2940,7 @@ def api_get_temp_email_messages(email_addr):
                 'content': msg.get('text', ''),
                 'html_content': html_content,
                 'has_html': bool(html_content or msg.get('hasAttachments') is not None and msg.get('html')),
-                'timestamp': int(datetime.fromisoformat(msg['createdAt'].replace('Z', '+00:00')).timestamp()) if msg.get('createdAt') else 0
+                'timestamp': _parse_duckmail_timestamp(msg.get('createdAt'))
             })
         save_temp_email_messages(email_addr, unified_messages)
 
@@ -2907,12 +3049,20 @@ def api_get_temp_email_message_detail(email_addr, message_id):
         if not token:
             return jsonify({'success': False, 'error': 'DuckMail Token 无效'})
 
-        detail = duckmail_get_message_detail(token, message_id)
+        normalized_addr = normalize_email_address(email_addr) or email_addr
+        namespace_prefix = f'{normalized_addr}:'
+        upstream_message_id = (
+            message_id[len(namespace_prefix):]
+            if isinstance(message_id, str) and message_id.startswith(namespace_prefix) and len(message_id) > len(namespace_prefix)
+            else message_id
+        )
+        detail = duckmail_get_message_detail(token, upstream_message_id)
         if detail:
             from_info = detail.get('from', {})
             from_addr = from_info.get('address', '') if isinstance(from_info, dict) else str(from_info)
             html_content = _extract_duckmail_html(detail.get('html'))
             text_content = detail.get('text', '')
+            parsed_ts = _parse_duckmail_timestamp(detail.get('createdAt'))
 
             # 更新本地缓存
             save_temp_email_messages(email_addr, [{
@@ -2922,7 +3072,7 @@ def api_get_temp_email_message_detail(email_addr, message_id):
                 'content': text_content,
                 'html_content': html_content,
                 'has_html': bool(html_content),
-                'timestamp': int(datetime.fromisoformat(detail['createdAt'].replace('Z', '+00:00')).timestamp()) if detail.get('createdAt') else 0
+                'timestamp': parsed_ts
             }])
 
             body = html_content if html_content else text_content
@@ -2938,7 +3088,7 @@ def api_get_temp_email_message_detail(email_addr, message_id):
                     'body': body,
                     'body_type': body_type,
                     'date': detail.get('createdAt', ''),
-                    'timestamp': int(datetime.fromisoformat(detail['createdAt'].replace('Z', '+00:00')).timestamp()) if detail.get('createdAt') else 0
+                    'timestamp': parsed_ts
                 }
             })
         else:
@@ -3056,7 +3206,7 @@ def api_refresh_temp_email_messages(email_addr):
                     'content': msg.get('text', ''),
                     'html_content': html_content,
                     'has_html': bool(html_content),
-                    'timestamp': int(datetime.fromisoformat(msg['createdAt'].replace('Z', '+00:00')).timestamp()) if msg.get('createdAt') else 0
+                    'timestamp': _parse_duckmail_timestamp(msg.get('createdAt'))
                 })
             saved = save_temp_email_messages(email_addr, unified_messages)
 

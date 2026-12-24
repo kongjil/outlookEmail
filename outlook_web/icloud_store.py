@@ -277,22 +277,21 @@ class ICloudStore:
         invalid = set(fields) - AUTO_CREATE_RUNTIME_FIELDS
         if invalid:
             raise ValueError('自动生成运行状态字段无效')
-        current = self.auto_create_config(account_id)
-        current.update(fields)
-        cols = (
-            'account_id', 'enabled', 'batch_size', 'alias_interval_seconds', 'interval_minutes',
-            'max_active_aliases', 'label_template', 'note_template', 'next_seq', 'next_run_at',
-            'last_run_at', 'last_success_at', 'last_batch_requested', 'last_batch_created',
-            'last_status', 'last_error', 'disabled_reason',
-        )
-        update_cols = [c for c in cols if c != 'account_id']
-        sql = (
-            'INSERT INTO icloud_auto_create_configs (' + ','.join(cols) + ') '
-            'VALUES (' + ','.join('?' for _ in cols) + ') '
-            'ON CONFLICT(account_id) DO UPDATE SET ' + ','.join(f'{c}=excluded.{c}' for c in update_cols)
-        )
+        self.account(account_id)
+        if not fields:
+            return self.auto_create_config(account_id)
+        update_cols = [col for col in fields if col in AUTO_CREATE_RUNTIME_FIELDS]
+        set_clause = ', '.join(f'{col}=?' for col in update_cols)
+        values = [fields[col] for col in update_cols]
         with self.db:
-            self.db.execute(sql, [current[c] for c in cols])
+            self.db.execute(
+                'INSERT OR IGNORE INTO icloud_auto_create_configs (account_id) VALUES (?)',
+                (account_id,),
+            )
+            self.db.execute(
+                f'UPDATE icloud_auto_create_configs SET {set_clause} WHERE account_id=?',
+                (*values, account_id),
+            )
         return self.auto_create_config(account_id)
 
     def count_active_aliases(self, account_id):

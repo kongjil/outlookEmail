@@ -10,8 +10,8 @@ if TYPE_CHECKING:
 
 
 def get_cloudflare_admin_password() -> str:
-    """获取 Cloudflare Temp Email 管理密码"""
-    password = get_setting('cloudflare_admin_password')
+    """获取 Cloudflare Temp Email 管理密码（支持自动解密）"""
+    password = get_setting_decrypted('cloudflare_admin_password', None)
     return password if password is not None else CLOUDFLARE_ADMIN_PASSWORD
 
 
@@ -2645,7 +2645,12 @@ def delete_project(project_key: str) -> Optional[Dict[str, Any]]:
         raise
 
 
-def get_project_scope_accounts(project_id: int, db=None) -> List[sqlite3.Row]:
+def get_project_scope_accounts(
+    project_id: int,
+    db=None,
+    *,
+    allowed_group_ids: Optional[set] = None,
+) -> List[sqlite3.Row]:
     database = db or get_db()
     project_row = database.execute(
         'SELECT id, scope_mode, use_alias_email FROM projects WHERE id = ?',
@@ -2656,6 +2661,8 @@ def get_project_scope_accounts(project_id: int, db=None) -> List[sqlite3.Row]:
 
     if project_row['scope_mode'] == 'groups':
         scope_group_ids = expand_group_ids_with_descendants(load_project_group_ids(project_id, database), database)
+        if allowed_group_ids is not None:
+            scope_group_ids = [gid for gid in scope_group_ids if gid in allowed_group_ids]
         if not scope_group_ids:
             account_rows = []
         else:
@@ -2670,13 +2677,29 @@ def get_project_scope_accounts(project_id: int, db=None) -> List[sqlite3.Row]:
                 scope_group_ids
             ).fetchall()
     else:
-        account_rows = database.execute(
-            '''
-            SELECT DISTINCT a.id, a.email, a.group_id
-            FROM accounts a
-            ORDER BY a.id ASC
-            ''',
-        ).fetchall()
+        if allowed_group_ids is not None:
+            sorted_allowed = sorted(int(gid) for gid in allowed_group_ids)
+            if not sorted_allowed:
+                account_rows = []
+            else:
+                placeholders = ','.join('?' * len(sorted_allowed))
+                account_rows = database.execute(
+                    f'''
+                    SELECT DISTINCT a.id, a.email, a.group_id
+                    FROM accounts a
+                    WHERE a.group_id IN ({placeholders})
+                    ORDER BY a.id ASC
+                    ''',
+                    sorted_allowed,
+                ).fetchall()
+        else:
+            account_rows = database.execute(
+                '''
+                SELECT DISTINCT a.id, a.email, a.group_id
+                FROM accounts a
+                ORDER BY a.id ASC
+                ''',
+            ).fetchall()
 
     if not parse_bool_flag(project_row['use_alias_email'], False):
         scope_accounts: List[Dict[str, Any]] = []
@@ -2801,7 +2824,12 @@ def reconcile_deleted_project_accounts(project_id: int, db=None) -> int:
     return len(rows)
 
 
-def sync_project_scope(project_id: int, db=None) -> int:
+def sync_project_scope(
+    project_id: int,
+    db=None,
+    *,
+    allowed_group_ids: Optional[set] = None,
+) -> int:
     database = db or get_db()
     existing_rows = database.execute(
         '''
@@ -2818,7 +2846,11 @@ def sync_project_scope(project_id: int, db=None) -> int:
     added_count = 0
     seen_normalized_emails = set()
 
-    for account_row in get_project_scope_accounts(project_id, db=database):
+    for account_row in get_project_scope_accounts(
+        project_id,
+        db=database,
+        allowed_group_ids=allowed_group_ids,
+    ):
         normalized_email = normalize_email_address(account_row['email'])
         if not normalized_email or normalized_email in seen_normalized_emails:
             continue
@@ -2939,6 +2971,7 @@ def start_project(
     group_ids_provided: bool = False,
     use_alias_email: Optional[bool] = None,
     use_alias_email_provided: bool = False,
+    allowed_group_ids: Optional[set] = None,
 ) -> Dict[str, Any]:
     db = get_db()
     normalized_key = normalize_project_key(project_key)
@@ -3011,7 +3044,7 @@ def start_project(
             )
 
         deleted_count = reconcile_deleted_project_accounts(project_id, db=db)
-        added_count = sync_project_scope(project_id, db=db)
+        added_count = sync_project_scope(project_id, db=db, allowed_group_ids=allowed_group_ids)
         total_count = int(
             db.execute(
                 'SELECT COUNT(*) AS count FROM project_accounts WHERE project_id = ?',
@@ -3422,10 +3455,36 @@ def release_project_account(project_key: str, account_id: int, claim_token: str,
         raise
 
 
+def _enforce_project_account_row_scope(db, row, scope_policy: Optional[Dict[str, Any]]) -> None:
+    """在事务内校验实际命中的 project_accounts 行是否满足对外 API 分组与后缀策略。"""
+    if not scope_policy or (not scope_policy.get('restrict_groups') and not scope_policy.get('allowed_suffixes')):
+        return
+    acc_group_id = None
+    acc_email = ''
+    if row['account_id'] is not None:
+        acc_row = db.execute(
+            'SELECT group_id, email FROM accounts WHERE id = ? LIMIT 1',
+            (int(row['account_id']),),
+        ).fetchone()
+        if acc_row:
+            acc_group_id = acc_row['group_id']
+            acc_email = str(acc_row['email'] or '').strip()
+    effective_group_id = acc_group_id if acc_group_id is not None else row['source_group_id']
+    effective_email = str(row['normalized_email'] or acc_email or '').strip()
+    allowed, deny_reason = check_external_api_account_access(
+        {'group_id': effective_group_id, 'email': effective_email},
+        email_addr=effective_email,
+        policy=scope_policy,
+    )
+    if not allowed:
+        raise PermissionError(deny_reason)
+
+
 def update_project_account_status(project_key: str, account_id: Optional[int], from_status: str, to_status: str,
                                   action: str, detail: str = '', *,
                                   project_account_id: Optional[int] = None,
-                                  email: str = '') -> bool:
+                                  email: str = '',
+                                  scope_policy: Optional[Dict[str, Any]] = None) -> bool:
     if to_status not in PROJECT_ACCOUNT_STATUSES:
         return False
     normalized_email = normalize_email_address(email)
@@ -3465,6 +3524,7 @@ def update_project_account_status(project_key: str, account_id: Optional[int], f
         if not row or row['status'] != from_status:
             db.rollback()
             return False
+        _enforce_project_account_row_scope(db, row, scope_policy)
         db.execute(
             '''
             UPDATE project_accounts
@@ -3495,7 +3555,8 @@ def update_project_account_status(project_key: str, account_id: Optional[int], f
 
 def reset_project_account_failed(project_key: str, account_id: Optional[int], detail: str = '', *,
                                  project_account_id: Optional[int] = None,
-                                 email: str = '') -> bool:
+                                 email: str = '',
+                                 scope_policy: Optional[Dict[str, Any]] = None) -> bool:
     return update_project_account_status(
         project_key,
         account_id,
@@ -3505,12 +3566,14 @@ def reset_project_account_failed(project_key: str, account_id: Optional[int], de
         detail,
         project_account_id=project_account_id,
         email=email,
+        scope_policy=scope_policy,
     )
 
 
 def remove_project_account(project_key: str, account_id: Optional[int], detail: str = '', *,
                            project_account_id: Optional[int] = None,
-                           email: str = '') -> bool:
+                           email: str = '',
+                           scope_policy: Optional[Dict[str, Any]] = None) -> bool:
     normalized_key = normalize_project_key(project_key)
     normalized_email = normalize_email_address(email)
     if project_account_id is None and not normalized_email and account_id is None:
@@ -3553,6 +3616,7 @@ def remove_project_account(project_key: str, account_id: Optional[int], detail: 
         if not row or row['status'] in ('claiming', 'removed', 'deleted'):
             db.rollback()
             return False
+        _enforce_project_account_row_scope(db, row, scope_policy)
         db.execute(
             '''
             UPDATE project_accounts
@@ -3587,7 +3651,8 @@ def remove_project_account(project_key: str, account_id: Optional[int], detail: 
 
 def restore_project_account(project_key: str, account_id: Optional[int], detail: str = '', *,
                             project_account_id: Optional[int] = None,
-                            email: str = '') -> bool:
+                            email: str = '',
+                            scope_policy: Optional[Dict[str, Any]] = None) -> bool:
     return update_project_account_status(
         project_key,
         account_id,
@@ -3597,6 +3662,7 @@ def restore_project_account(project_key: str, account_id: Optional[int], detail:
         detail,
         project_account_id=project_account_id,
         email=email,
+        scope_policy=scope_policy,
     )
 
 
@@ -4110,23 +4176,37 @@ def sanitize_input(text: str, max_length: int = 500) -> str:
 
 def log_audit(action: str, resource_type: str, resource_id: str = None, details: str = None):
     """
-    记录审计日志
+    记录审计日志（使用保存点/回滚隔离异常，避免污染 PostgreSQL 事务或提前提交外层事务）
     :param action: 操作类型（如 'export', 'delete', 'update'）
     :param resource_type: 资源类型（如 'account', 'group'）
     :param resource_id: 资源ID
     :param details: 详细信息
     """
+    db = None
+    in_outer_tx = False
     try:
         db = get_db()
+        in_outer_tx = bool(getattr(db, 'in_transaction', False))
         user_ip = request.remote_addr if request else 'unknown'
-        db.execute('''
-            INSERT INTO audit_logs (action, resource_type, resource_id, user_ip, details)
-            VALUES (?, ?, ?, ?, ?)
-        ''', (action, resource_type, resource_id, user_ip, details))
-        db.commit()
+        if in_outer_tx:
+            with recoverable_write(db):
+                db.execute('''
+                    INSERT INTO audit_logs (action, resource_type, resource_id, user_ip, details)
+                    VALUES (?, ?, ?, ?, ?)
+                ''', (action, resource_type, resource_id, user_ip, details))
+        else:
+            db.execute('''
+                INSERT INTO audit_logs (action, resource_type, resource_id, user_ip, details)
+                VALUES (?, ?, ?, ?, ?)
+            ''', (action, resource_type, resource_id, user_ip, details))
+            db.commit()
     except Exception:
-        # 审计日志失败不应影响主流程
-        pass
+        # 审计日志失败不应影响主流程，但未处于外层事务时必须回滚防止 PostgreSQL 连接进入中止态
+        if db is not None and not in_outer_tx:
+            try:
+                db.rollback()
+            except Exception:
+                pass
 
 
 def decode_header_value(header_value: str) -> str:
@@ -4409,14 +4489,16 @@ def parse_imap_account_string(account_str: str, provider: str = 'custom', imap_h
                 return None
         else:
             password = remainder
-        if not imap_host:
+        if not imap_host or imap_port < 1 or imap_port > 65535:
+            return None
+        if is_disallowed_ssrf_host(imap_host):
             return None
     else:
         password = remainder.split('----', 1)[0] if '----' in remainder else remainder
         imap_host = provider_meta.get('imap_host', '')
         imap_port = int(provider_meta.get('imap_port', 993) or 993)
 
-    if not password or not imap_host:
+    if not password or not imap_host or imap_port < 1 or imap_port > 65535:
         return None
 
     return {

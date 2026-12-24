@@ -8,7 +8,7 @@ from random import SystemRandom
 
 from outlook_web.database import connect_database
 from outlook_web.icloud_client import ICloudClient
-from outlook_web.icloud_codes import fetch_code_response, fresh_code
+from outlook_web.icloud_codes import CodeFetchError, fetch_code_response, fresh_code
 from outlook_web.icloud_protocol import AppleProtocolError
 from outlook_web.icloud_store import ICloudStore
 
@@ -484,15 +484,25 @@ class ICloudManager:
             client.check()
             started = self.clock()
             with self.lock(account_id):
+                client.deadline = time.monotonic() + 30
+                client.check()
                 client.login(password)
             if client.snapshot()['state'] == 'verification_required':
+                last_code_error = None
                 for _ in range(18):
                     if self.stopped.wait(5):
                         raise AppleProtocolError('cancelled')
                     # Waiting for a code never holds the account operation lock.
                     if client.cancelled():
                         raise AppleProtocolError('cancelled')
-                    current = fetch_code_response(url)
+                    try:
+                        current = fetch_code_response(url)
+                    except (CodeFetchError, ValueError) as fetch_error:
+                        last_code_error = fetch_error
+                        if getattr(fetch_error, 'retry_after', 0) >= 60:
+                            raise
+                        continue
+                    last_code_error = None
                     code = fresh_code(current, baseline, started, self.clock())
                     if code:
                         with self.lock(account_id):
@@ -501,7 +511,11 @@ class ICloudManager:
                             client.verify(code)
                         break
                 else:
-                    raise AppleProtocolError('temporary_failure', 'verify_code')
+                    raise AppleProtocolError(
+                        'temporary_failure',
+                        'verify_code',
+                        retry_after=getattr(last_code_error, 'retry_after', 0) if last_code_error else 0,
+                    )
             if not self._success(account, row, client):
                 raise AppleProtocolError('cancelled')
         except (ValueError, AppleProtocolError) as error:

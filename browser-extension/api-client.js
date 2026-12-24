@@ -44,19 +44,54 @@
     return `${parsed.protocol}//${parsed.host}/*`;
   }
 
+  function isInsecureRemoteHttpUrl(serverUrl) {
+    const raw = trimUrl(serverUrl);
+    if (!raw) return false;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'http:') return false;
+      const host = String(parsed.hostname || '').toLowerCase();
+      return !['localhost', '127.0.0.1', '::1', '[::1]', '0.0.0.0'].includes(host);
+    } catch {
+      return false;
+    }
+  }
+
   function requestPermission(permissions) {
+    if (typeof chrome === 'undefined' || !chrome.permissions || typeof chrome.permissions.request !== 'function') {
+      return Promise.resolve(true);
+    }
     return new Promise((resolve) => {
-      chrome.permissions.request(permissions, (granted) => {
-        resolve(granted === true);
-      });
+      try {
+        chrome.permissions.request(permissions, (granted) => {
+          if (chrome.runtime && chrome.runtime.lastError) {
+            resolve(false);
+            return;
+          }
+          resolve(granted === true);
+        });
+      } catch {
+        resolve(false);
+      }
     });
   }
 
   function containsPermission(permissions) {
+    if (typeof chrome === 'undefined' || !chrome.permissions || typeof chrome.permissions.contains !== 'function') {
+      return Promise.resolve(true);
+    }
     return new Promise((resolve) => {
-      chrome.permissions.contains(permissions, (granted) => {
-        resolve(granted === true);
-      });
+      try {
+        chrome.permissions.contains(permissions, (granted) => {
+          if (chrome.runtime && chrome.runtime.lastError) {
+            resolve(false);
+            return;
+          }
+          resolve(granted === true);
+        });
+      } catch {
+        resolve(false);
+      }
     });
   }
 
@@ -212,8 +247,17 @@
       throw new Error((payload && (payload.error || payload.message)) || '登录失败');
     }
 
+    const launchUrl = new URL(payload.launch_url, serverUrl).href;
+    let token = String(payload.token || '').trim();
+    if (!token) {
+      const match = String(payload.launch_url || '').match(/\/extension-login\/([^/?#]+)/);
+      if (match) {
+        token = decodeURIComponent(match[1]);
+      }
+    }
     return {
-      launchUrl: new URL(payload.launch_url, serverUrl).href,
+      launchUrl,
+      token,
       expiresIn: payload.expires_in || 60,
     };
   }
@@ -367,7 +411,25 @@
 
     try {
       const launch = await loginForLaunch(config, '/');
-      await fetchRaw(launch.launchUrl, { method: 'GET' });
+      let loggedInViaPost = false;
+      if (launch.token) {
+        try {
+          const postResp = await fetchRaw(`${serverUrl}/extension-login`, {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ token: launch.token }),
+          });
+          loggedInViaPost = postResp.ok;
+        } catch {
+          loggedInViaPost = false;
+        }
+      }
+      if (!loggedInViaPost) {
+        await fetchRaw(launch.launchUrl, { method: 'GET' });
+      }
       await getCsrfToken(config);
       return true;
     } catch (error) {
@@ -594,6 +656,7 @@
 
   window.OutlookExtensionApi = {
     trimUrl,
+    isInsecureRemoteHttpUrl,
     ensureHostPermission,
     loginForLaunch,
     loginWithPasswordSession,

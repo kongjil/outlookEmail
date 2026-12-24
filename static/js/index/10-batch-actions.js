@@ -232,8 +232,6 @@
             const batchOutlookAutoAuthBtn = document.getElementById('batchOutlookAutoAuthBtn');
             const batchCopyBtn = document.getElementById('batchCopyEmailsBtn');
             const batchExportBtn = document.getElementById('batchExportAccountsBtn');
-            const batchEnableForwardingBtn = document.getElementById('batchEnableForwardingBtn');
-            const batchDisableForwardingBtn = document.getElementById('batchDisableForwardingBtn');
             const batchProxyBtn = document.getElementById('batchProxyBtn');
             const batchAddTagBtn = document.getElementById('batchAddTagBtn');
             const batchRemoveTagBtn = document.getElementById('batchRemoveTagBtn');
@@ -241,11 +239,7 @@
             const batchDeleteBtn = document.getElementById('batchDeleteAccountsBtn');
             const panel = document.getElementById('accountPanel');
             const refreshableChecked = checked.filter(cb => cb.dataset.refreshable === 'true');
-            const autoAuthChecked = checked.filter(cb => (cb.dataset.accountType || 'outlook') !== 'imap');
-            const enableForwardingChecked = checked.filter(cb => cb.dataset.forwardEnabled !== 'true');
-            const disableForwardingChecked = checked.filter(cb => cb.dataset.forwardEnabled === 'true');
-            const isForwardingUpdating = batchEnableForwardingBtn?.dataset.loading === 'true'
-                || batchDisableForwardingBtn?.dataset.loading === 'true';
+            const autoAuthChecked = checked.filter(cb => String(cb.dataset.accountType || 'outlook').toLowerCase() === 'outlook');
             const isTempContext = !!isTempEmailGroup;
             const loadedAccountCount = allCheckboxes.length;
             const totalAccountCount = Number(accountPaginationState?.total) || loadedAccountCount;
@@ -257,8 +251,6 @@
             if (batchRefreshBtn) batchRefreshBtn.style.display = isTempContext ? 'none' : 'inline-flex';
             if (batchOutlookAutoAuthBtn) batchOutlookAutoAuthBtn.style.display = isTempContext ? 'none' : 'inline-flex';
             if (batchExportBtn) batchExportBtn.style.display = isTempContext ? 'none' : 'inline-flex';
-            if (batchEnableForwardingBtn) batchEnableForwardingBtn.style.display = isTempContext ? 'none' : 'inline-flex';
-            if (batchDisableForwardingBtn) batchDisableForwardingBtn.style.display = isTempContext ? 'none' : 'inline-flex';
             if (batchProxyBtn) batchProxyBtn.style.display = isTempContext ? 'none' : 'inline-flex';
             if (batchMoveGroupBtn) batchMoveGroupBtn.style.display = isTempContext ? 'none' : 'inline-flex';
             if (batchAddTagBtn) batchAddTagBtn.style.display = 'inline-flex';
@@ -324,28 +316,6 @@
                         batchProxyBtn.textContent = checked.length > 1 ? `代理 (${checked.length})` : '代理';
                     }
                 }
-                if (batchEnableForwardingBtn) {
-                    batchEnableForwardingBtn.disabled = enableForwardingChecked.length === 0 || isForwardingUpdating;
-                    batchEnableForwardingBtn.title = enableForwardingChecked.length === 0
-                        ? '所选账号已全部开启转发'
-                        : '';
-                    if (batchEnableForwardingBtn.dataset.loading !== 'true') {
-                        batchEnableForwardingBtn.textContent = enableForwardingChecked.length > 0
-                            ? `开启转发${enableForwardingChecked.length !== checked.length ? ` (${enableForwardingChecked.length})` : ''}`
-                            : '开启转发';
-                    }
-                }
-                if (batchDisableForwardingBtn) {
-                    batchDisableForwardingBtn.disabled = disableForwardingChecked.length === 0 || isForwardingUpdating;
-                    batchDisableForwardingBtn.title = disableForwardingChecked.length === 0
-                        ? '所选账号已全部取消转发'
-                        : '';
-                    if (batchDisableForwardingBtn.dataset.loading !== 'true') {
-                        batchDisableForwardingBtn.textContent = disableForwardingChecked.length > 0
-                            ? `取消转发${disableForwardingChecked.length !== checked.length ? ` (${disableForwardingChecked.length})` : ''}`
-                            : '取消转发';
-                    }
-                }
                 if (batchDeleteBtn) {
                     const isDeleting = batchDeleteBtn.dataset.loading === 'true';
                     batchDeleteBtn.disabled = isDeleting;
@@ -386,18 +356,6 @@
                     batchProxyBtn.dataset.loading = 'false';
                     batchProxyBtn.textContent = '代理';
                     batchProxyBtn.title = '';
-                }
-                if (batchEnableForwardingBtn) {
-                    batchEnableForwardingBtn.disabled = false;
-                    batchEnableForwardingBtn.dataset.loading = 'false';
-                    batchEnableForwardingBtn.textContent = '开启转发';
-                    batchEnableForwardingBtn.title = '';
-                }
-                if (batchDisableForwardingBtn) {
-                    batchDisableForwardingBtn.disabled = false;
-                    batchDisableForwardingBtn.dataset.loading = 'false';
-                    batchDisableForwardingBtn.textContent = '取消转发';
-                    batchDisableForwardingBtn.title = '';
                 }
                 if (batchDeleteBtn) {
                     batchDeleteBtn.disabled = false;
@@ -468,8 +426,6 @@
                     export: document.getElementById('batchExportAccountsBtn'),
                     refresh: document.getElementById('batchRefreshTokensBtn'),
                     outlookAutoAuth: document.getElementById('batchOutlookAutoAuthBtn'),
-                    enableForwarding: document.getElementById('batchEnableForwardingBtn'),
-                    disableForwarding: document.getElementById('batchDisableForwardingBtn'),
                     enableAccounts: document.getElementById('batchEnableAccountsBtn'),
                     disableAccounts: document.getElementById('batchDisableAccountsBtn'),
                     proxy: document.getElementById('batchProxyBtn'),
@@ -766,7 +722,7 @@
             }
 
             const eligibleAccounts = getAccountBatchSelectedAccounts(context)
-                .filter(account => String(account.account_type || 'outlook').toLowerCase() !== 'imap');
+                .filter(account => String(account.account_type || 'outlook').toLowerCase() === 'outlook');
             const accountIds = eligibleAccounts
                 .map(account => normalizeAccountBatchId(account.id))
                 .filter(Number.isFinite);
@@ -817,7 +773,7 @@
 
             const accountIds = getAccountBatchSelectedIds(context);
             const refreshableCount = getAccountBatchSelectedAccounts(context)
-                .filter(account => String(account.account_type || 'outlook').toLowerCase() !== 'imap')
+                .filter(account => String(account.account_type || 'outlook').toLowerCase() === 'outlook')
                 .length;
 
             if (!accountIds.length) {

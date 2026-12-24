@@ -15,6 +15,16 @@ import web_outlook_app
 
 class CloudflareChannelTestCase(unittest.TestCase):
     def setUp(self):
+        # 避免本机代理 Fake-IP DNS (如 198.18.x.x) 干扰虚拟 Worker/AI 测试域名解析
+        dns_patcher = patch.object(
+            web_outlook_app.socket,
+            'getaddrinfo',
+            side_effect=lambda host, port, *a, **kw: [
+                (web_outlook_app.socket.AF_INET, web_outlook_app.socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))
+            ],
+        )
+        dns_patcher.start()
+        self.addCleanup(dns_patcher.stop)
         self.app = web_outlook_app.app
         self.app.config['TESTING'] = True
         self.app.config['WTF_CSRF_ENABLED'] = False

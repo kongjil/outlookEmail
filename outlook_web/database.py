@@ -37,8 +37,18 @@ def connect_database(path, *, timeout=5, busy_timeout=None, rows=True):
     if not url:
         db = sqlite3.connect(path, timeout=timeout)
         db.execute('PRAGMA foreign_keys = ON')
-        if busy_timeout is not None:
-            db.execute(f'PRAGMA busy_timeout = {int(busy_timeout)}')
+        effective_busy_timeout = 15000 if busy_timeout is None else int(busy_timeout)
+        db.execute(f'PRAGMA busy_timeout = {effective_busy_timeout}')
+        path_text = str(path or '').strip()
+        if path_text and path_text != ':memory:' and not path_text.startswith('file::memory:'):
+            try:
+                mode_row = db.execute('PRAGMA journal_mode').fetchone()
+                current_mode = str(mode_row[0] if mode_row else '').strip().lower()
+                if current_mode != 'wal':
+                    db.execute('PRAGMA journal_mode = WAL')
+                db.execute('PRAGMA synchronous = NORMAL')
+            except sqlite3.OperationalError:
+                pass
         if rows:
             db.row_factory = sqlite3.Row
         return db
@@ -181,11 +191,36 @@ def _postgres_trigger(query):
     )
 
 
+def _translate_pg_error(driver, exc):
+    diag = getattr(exc, 'diag', None)
+    message = getattr(diag, 'message_primary', None) or str(exc)
+    if isinstance(exc, driver.IntegrityError):
+        return sqlite3.IntegrityError(message)
+    sqlstate = str(getattr(exc, 'sqlstate', '') or '')
+    if isinstance(exc, driver.OperationalError) or sqlstate in {'42P01', '42703', '55P03', '57014'}:
+        return sqlite3.OperationalError(message)
+    if isinstance(exc, driver.DatabaseError):
+        return sqlite3.DatabaseError(message)
+    return sqlite3.Error(message)
+
+
 class _PostgresConnection:
     def __init__(self, connection, driver, rows):
         self._connection = connection
         self._driver = driver
         self.row_factory = sqlite3.Row if rows else None
+
+    @property
+    def in_transaction(self):
+        info = getattr(self._connection, 'info', None)
+        status = getattr(info, 'transaction_status', None)
+        if status is None:
+            return bool(getattr(self._connection, 'in_transaction', False))
+        try:
+            # psycopg.pq.TransactionStatus: IDLE=0, ACTIVE=1, INTRANS=2, INERROR=3
+            return int(status) in (1, 2, 3)
+        except (TypeError, ValueError):
+            return str(status).upper().endswith(('ACTIVE', 'INTRANS', 'INERROR'))
 
     def cursor(self):
         factory = _row_factory if self.row_factory else self._driver.rows.tuple_row
@@ -235,16 +270,16 @@ class _PostgresCursor:
                     self._cursor.execute(statement)
             else:
                 self._cursor.execute(_bind_pg_params(query) if params else query, params or None)
-        except self._driver.IntegrityError as exc:
-            # Existing callers translate SQLite integrity errors into domain/API errors.
-            raise sqlite3.IntegrityError(exc.diag.message_primary) from None
+        except self._driver.Error as exc:
+            # Existing callers translate SQLite errors into domain/API errors.
+            raise _translate_pg_error(self._driver, exc) from None
         return self
 
     def executemany(self, query, params):
         try:
             self._cursor.executemany(_bind_pg_params(_postgres_query(query)), params)
-        except self._driver.IntegrityError as exc:
-            raise sqlite3.IntegrityError(exc.diag.message_primary) from None
+        except self._driver.Error as exc:
+            raise _translate_pg_error(self._driver, exc) from None
         return self
 
     @property

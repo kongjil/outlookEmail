@@ -113,10 +113,14 @@ def icloud_status(account_id):
 
 
 def icloud_wake(account_id):
-    if scheduler_instance is None:
+    need_init = False
+    with scheduler_lock:
+        if scheduler_instance is None:
+            need_init = True
+        else:
+            icloud_manager.schedule(account_id)
+    if need_init:
         init_scheduler()
-    else:
-        icloud_manager.schedule(account_id)
 
 
 @app.route('/api/icloud/managed-mailboxes', methods=['GET'])
@@ -163,6 +167,7 @@ def api_icloud_account(account_id):
         elif request.method == 'DELETE':
             if icloud_payload().get('confirm') is not True:
                 raise ValueError('请确认删除本地主号；不会删除 Apple 地址或收信账号')
+            icloud_manager.stop_auto_create_batch(account_id)
             store.delete(account_id)
             icloud_manager.schedule(account_id)
             return jsonify({'success': True})
@@ -267,19 +272,43 @@ def api_icloud_auto_create(account_id):
         return jsonify({'success': False, 'error': str(error)}), 400
 
 
+_ICLOUD_ACCOUNT_MUTATION_EXACT_PATHS = {
+    '/api/accounts',
+    '/api/accounts/batch-delete',
+    '/api/accounts/batch-update-status',
+    '/api/accounts/batch-update-group',
+    '/api/accounts/batch-update-proxy',
+    '/api/external/accounts',
+    '/api/external/accounts/batch-update-group',
+}
+_ICLOUD_ACCOUNT_MUTATION_RE = re.compile(
+    r'^/api/accounts/\d+(?:/aliases)?$|^/api/(?:external/)?accounts/email/|^/api/batch(?:/|$)'
+)
+
+
+def _is_icloud_account_mutation_request(method: str, path: str) -> bool:
+    if method not in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+        return False
+    if path in _ICLOUD_ACCOUNT_MUTATION_EXACT_PATHS:
+        return True
+    return bool(_ICLOUD_ACCOUNT_MUTATION_RE.match(path or ''))
+
+
 @app.after_request
 def icloud_response_policy(response):
     if request.path.startswith('/api/icloud/'):
         response.headers['Cache-Control'] = 'no-store'
     # Explicit mailbox mutations are events, not a periodic account scan.
-    if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'} and response.status_code < 400 and (
-            request.path.startswith(('/api/accounts', '/api/batch', '/api/external/accounts'))):
-        store = icloud_store()
-        ids = [row[0] for row in store.db.execute('SELECT id FROM icloud_accounts WHERE mailbox_account_id IS NOT NULL OR binding_lost=1')]
-        for account_id in ids:
-            with store.db:
-                store.project(account_id)
-            icloud_wake(account_id)
+    if response.status_code < 400 and _is_icloud_account_mutation_request(request.method, request.path):
+        try:
+            store = icloud_store()
+            ids = [row[0] for row in store.db.execute('SELECT id FROM icloud_accounts WHERE mailbox_account_id IS NOT NULL OR binding_lost=1')]
+            for account_id in ids:
+                with store.db:
+                    store.project(account_id)
+                icloud_wake(account_id)
+        except Exception as exc:
+            app.logger.warning('[icloud] after_request projection skipped: path=%s error=%s', request.path, exc)
     return response
 
 

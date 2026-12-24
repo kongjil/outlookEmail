@@ -78,7 +78,10 @@ class AuditFixesRegressionTests(unittest.TestCase):
             self.assertEqual(row['error_summary'], '')
 
     def test_sse_endpoints_include_anti_buffering_headers(self):
-        resp = self.client.get('/api/accounts/refresh-all')
+        task_resp = self.client.post('/api/accounts/refresh-all-task', json={})
+        self.assertEqual(task_resp.status_code, 200)
+        task_id = task_resp.get_json()['task_id']
+        resp = self.client.get(f'/api/accounts/refresh-all?task_id={task_id}')
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.headers.get('Cache-Control'), 'no-cache')
         self.assertEqual(resp.headers.get('X-Accel-Buffering'), 'no')
@@ -87,7 +90,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
         with web_outlook_app.app.app_context():
             db = web_outlook_app.get_db()
             timeout_ms = db.execute('PRAGMA busy_timeout').fetchone()[0]
-            self.assertEqual(timeout_ms, 10000)
+            self.assertEqual(timeout_ms, 15000)
 
     def test_refresh_selected_rejects_non_dict_body_and_chunks_large_id_lists(self):
         bad_resp = self.client.post('/api/accounts/refresh-selected', json=[1, 2, 3])

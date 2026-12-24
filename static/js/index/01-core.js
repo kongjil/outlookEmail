@@ -2278,11 +2278,15 @@
         // 通用确认模态框 - 替代原生 confirm()
         let _genericConfirmResolve = null;
 
-        function showConfirmModal(message, { title = "确认操作", confirmText = "确认", danger = true } = {}) {
+        function showConfirmModal(message, { title = "确认操作", confirmText = "确认", cancelText = "取消", danger = true } = {}) {
             return new Promise((resolve) => {
                 _genericConfirmResolve = resolve;
                 document.getElementById('genericConfirmTitle').textContent = title;
                 document.getElementById('genericConfirmMsg').textContent = message;
+                const cancelBtn = document.getElementById('genericConfirmCancelBtn');
+                if (cancelBtn) {
+                    cancelBtn.textContent = cancelText;
+                }
                 const btn = document.getElementById('genericConfirmBtn');
                 btn.textContent = confirmText;
                 btn.className = danger ? 'btn btn-danger' : 'btn btn-primary';
@@ -2320,7 +2324,7 @@
             document.getElementById('refreshErrorEmail').textContent = `账号：${accountEmail || '未知'}`;
             document.getElementById('refreshErrorMessage').textContent = errorMessage;
             const reauthorizeBtn = document.getElementById('reauthorizeAccountFromErrorBtn');
-            const canReauthorize = !!accountId && String(accountType || 'outlook').toLowerCase() !== 'imap';
+            const canReauthorize = !!accountId && String(accountType || 'outlook').toLowerCase() === 'outlook';
             if (reauthorizeBtn) {
                 reauthorizeBtn.style.display = canReauthorize ? '' : 'none';
                 reauthorizeBtn.onclick = function () {

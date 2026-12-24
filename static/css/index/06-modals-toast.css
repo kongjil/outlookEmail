@@ -2824,9 +2824,9 @@
         .external-api-scope-box {
             margin-top: 10px;
             padding: 12px;
-            border: 1px solid var(--border-color, #e5e7eb);
+            border: 1px solid var(--skin-border, #e5e7eb);
             border-radius: 8px;
-            background: var(--bg-secondary, #f9fafb);
+            background: var(--skin-surface-soft, #f9fafb);
         }
 
         .external-api-scope-box[hidden] {
@@ -2887,7 +2887,7 @@
 
         .external-api-group-meta {
             font-size: 11px;
-            color: #6b7280;
+            color: var(--skin-text-muted, #6b7280);
             flex: 0 0 auto;
         }
 
@@ -2901,9 +2901,9 @@
         .external-api-suffix-chip {
             padding: 4px 10px;
             border-radius: 999px;
-            border: 1px solid var(--border-color, #d1d5db);
-            background: var(--bg-primary, #ffffff);
-            color: inherit;
+            border: 1px solid var(--skin-border-strong, #d1d5db);
+            background: var(--skin-surface, #ffffff);
+            color: var(--skin-text, inherit);
             font-size: 12px;
             cursor: pointer;
             transition: all 0.15s ease;
@@ -2914,9 +2914,9 @@
         }
 
         .external-api-suffix-chip.is-active {
-            background: #1a1a1a;
-            color: #ffffff;
-            border-color: #1a1a1a;
+            background: var(--skin-primary, #1a1a1a);
+            color: var(--skin-primary-text, #ffffff);
+            border-color: var(--skin-primary, #1a1a1a);
         }
 
         .external-api-keys-header {
@@ -2931,9 +2931,9 @@
         .external-api-key-editor {
             margin: 10px 0 12px;
             padding: 14px;
-            border: 1px solid var(--border-color, #d1d5db);
+            border: 1px solid var(--skin-border-strong, #d1d5db);
             border-radius: 10px;
-            background: var(--bg-secondary, #f9fafb);
+            background: var(--skin-surface-soft, #f9fafb);
         }
 
         .external-api-key-editor[hidden] {
@@ -2967,18 +2967,18 @@
 
         .external-api-key-empty {
             padding: 14px;
-            border: 1px dashed var(--border-color, #d1d5db);
+            border: 1px dashed var(--skin-border-strong, #d1d5db);
             border-radius: 8px;
             font-size: 13px;
-            color: #6b7280;
+            color: var(--skin-text-muted, #6b7280);
             text-align: center;
         }
 
         .external-api-key-card {
             padding: 12px 14px;
-            border: 1px solid var(--border-color, #e5e7eb);
+            border: 1px solid var(--skin-border, #e5e7eb);
             border-radius: 10px;
-            background: var(--bg-primary, #ffffff);
+            background: var(--skin-surface, #ffffff);
             display: flex;
             flex-direction: column;
             gap: 8px;
@@ -3054,7 +3054,7 @@
         .external-api-key-code {
             padding: 4px 8px;
             border-radius: 6px;
-            background: var(--bg-secondary, #f3f4f6);
+            background: var(--skin-surface-soft, #f3f4f6);
             font-size: 12px;
             word-break: break-all;
         }
@@ -3070,13 +3070,13 @@
             padding: 3px 8px;
             border-radius: 6px;
             font-size: 12px;
-            background: var(--bg-secondary, #f3f4f6);
+            background: var(--skin-surface-soft, #f3f4f6);
             color: inherit;
         }
 
         .external-api-key-meta {
             font-size: 11px;
-            color: #6b7280;
+            color: var(--skin-text-muted, #6b7280);
             margin-left: auto;
         }
 
@@ -3089,9 +3089,9 @@
 
         .freemail-stat-card {
             padding: 10px 12px;
-            border: 1px solid var(--border-color, #e5e7eb);
+            border: 1px solid var(--skin-border, #e5e7eb);
             border-radius: 8px;
-            background: var(--bg-secondary, #f9fafb);
+            background: var(--skin-surface-soft, #f9fafb);
             display: flex;
             flex-direction: column;
             gap: 4px;
@@ -3099,7 +3099,7 @@
 
         .freemail-stat-card span {
             font-size: 11px;
-            color: #6b7280;
+            color: var(--skin-text-muted, #6b7280);
         }
 
         .freemail-stat-card strong {
@@ -3110,7 +3110,7 @@
             display: flex;
             gap: 6px;
             margin-bottom: 12px;
-            border-bottom: 1px solid var(--border-color, #e5e7eb);
+            border-bottom: 1px solid var(--skin-border, #e5e7eb);
             padding-bottom: 8px;
             flex-wrap: wrap;
         }
@@ -3118,9 +3118,9 @@
         .freemail-tab-btn {
             padding: 6px 12px;
             border-radius: 8px;
-            border: 1px solid var(--border-color, #d1d5db);
-            background: var(--bg-primary, #ffffff);
-            color: inherit;
+            border: 1px solid var(--skin-border-strong, #d1d5db);
+            background: var(--skin-surface, #ffffff);
+            color: var(--skin-text, inherit);
             font-size: 13px;
             cursor: pointer;
         }

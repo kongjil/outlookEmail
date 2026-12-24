@@ -208,15 +208,39 @@ def enqueue_forwarding_event(db, route, message_id, received_at, payload, source
         return None
     address = forwarding_store.normalize_address(route['email_address'])
     identity = (route['source_type'], route['source_id'], address, str(message_id))
-    old = db.execute('SELECT id FROM forwarding_events WHERE source_type=? AND source_id=? AND email_address=? AND message_id=?', identity).fetchone()
-    if old:
-        return old['id']
     channel_ids = [cid for cid in sorted(set(route['channel_ids']))
                    if received_at >= route['active_since'].get(cid, 0)
                    or route.get('replay_requested_at', 0) > 0 and route['replay_requested_at'] >= route['active_since'].get(cid, 0)]
+    old = db.execute('SELECT id, payload_json FROM forwarding_events WHERE source_type=? AND source_id=? AND email_address=? AND message_id=?', identity).fetchone()
+    now = time.time()
+    if old:
+        existing_cids = {
+            row['channel_id']
+            for row in db.execute(
+                'SELECT channel_id FROM forwarding_deliveries WHERE event_id=? AND channel_id IS NOT NULL',
+                (old['id'],),
+            ).fetchall()
+        }
+        missing_channel_ids = [cid for cid in channel_ids if cid not in existing_cids]
+        if missing_channel_ids:
+            if not old['payload_json'] and payload is not None:
+                db.execute(
+                    'UPDATE forwarding_events SET payload_json=? WHERE id=? AND payload_json IS NULL',
+                    (json.dumps(payload, ensure_ascii=False), old['id']),
+                )
+            for channel_id in missing_channel_ids:
+                channel = forwarding_store.get_channel(db, channel_id)
+                if not channel:
+                    continue
+                succeeded = route['source_type'] == 'account' and channel['legacy_key'] and has_forward_log(
+                    db, route['source_id'], str(message_id), forwarding_store.LOG_TYPES[channel['type']],
+                )
+                status = 'succeeded' if succeeded else 'pending' if channel['enabled'] else 'blocked'
+                db.execute('INSERT OR IGNORE INTO forwarding_deliveries(event_id,channel_id,channel_name,channel_type,target_version,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+                           (old['id'], channel_id, channel['name'], channel['type'], channel['target_version'], status, now, now))
+        return old['id']
     if not channel_ids:
         return None
-    now = time.time()
     event_id = insert_id(
         db, 'INSERT OR IGNORE INTO forwarding_events(source_type,source_id,email_address,message_id,received_at,source_name,group_id,payload_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
         (*identity, received_at, source_name, group_id, json.dumps(payload, ensure_ascii=False), now),
@@ -336,15 +360,16 @@ def recover_stale_sending_deliveries(db=None):
             conn.close()
 
 
-def retry_forwarding_deliveries():
+def retry_forwarding_deliveries(*, already_reconciled: bool = False):
     db = open_forwarding_db_connection()
     counts = {'processed_count': 0, 'failed_count': 0, 'channel_send_ms': 0,
               'email_success_count': 0, 'telegram_success_count': 0, 'wecom_success_count': 0, 'feishu_success_count': 0}
     try:
         # Called only after the shared run lock: a sending row left by an earlier
         # process has an uncertain remote result and can now be retried.
-        recover_stale_sending_deliveries(db)
-        reconcile_forwarding_deliveries(db)
+        if not already_reconciled:
+            recover_stale_sending_deliveries(db)
+            reconcile_forwarding_deliveries(db)
         ids = db.execute("SELECT event_id FROM forwarding_deliveries WHERE status IN ('pending','failed') AND next_attempt_at<=? GROUP BY event_id ORDER BY MIN(id) LIMIT 200", (time.time(),)).fetchall()
         for row in ids:
             _, failed = process_forwarding_event(db, row['event_id'], counts)
@@ -588,17 +613,9 @@ def run_forwarding_sources_parallel(accounts, workers, config):
                     }
                 else:
                     value = {
-                        'account_id': source_row.get('id'),
-                        'email': source_row.get('email', ''),
-                        'fetched_count': 0,
+                        **build_forwarding_account_result(source_row),
                         'had_processing_failure': True,
                         'error': err_msg,
-                        'channel_send_ms': 0,
-                        'email_success_count': 0,
-                        'telegram_success_count': 0,
-                        'wecom_success_count': 0,
-                        'feishu_success_count': 0,
-                        'total_ms': 0,
                     }
             (cf_results if is_cf else results).append(value)
     return results, cf_results
@@ -649,17 +666,42 @@ def api_forwarding_history():
         AND (CASE d.channel_type WHEN 'smtp' THEN 'email' ELSE d.channel_type END)=l.channel)'''
     query = f'SELECT * FROM ({current} UNION ALL {legacy}) history WHERE 1=1'
     params = []
+    int_args = {'source_id', 'group_id', 'channel_id'}
     for arg in ('source_type', 'source_id', 'group_id', 'channel_id', 'status', 'email_address'):
-        if request.args.get(arg):
+        raw_val = request.args.get(arg)
+        if raw_val:
             if arg == 'email_address':
                 query += ' AND LOWER(email_address)=?'
-                params.append(request.args[arg].strip().lower())
+                params.append(raw_val.strip().lower())
+            elif arg in int_args:
+                try:
+                    int_val = int(raw_val.strip())
+                except ValueError:
+                    return jsonify({'success': False, 'error': f'筛选参数 {arg} 必须为整数'}), 400
+                query += f' AND {arg}=?'
+                params.append(int_val)
             else:
                 query += f' AND {arg}=?'
-                params.append(request.args[arg])
+                params.append(raw_val)
     query += ' ORDER BY updated_at DESC,id DESC LIMIT ? OFFSET ?'
     rows = [dict(row) for row in db.execute(query, params + [limit, offset])]
+    positive_delivery_ids = [int(row['id']) for row in rows if row.get('id') is not None and int(row['id']) > 0]
+    attempts_by_delivery: Dict[int, List[Dict[str, Any]]] = {}
+    if positive_delivery_ids:
+        placeholders = ','.join('?' for _ in positive_delivery_ids)
+        attempt_rows = db.execute(
+            f'SELECT delivery_id,status,error_message,created_at FROM forwarding_attempts WHERE delivery_id IN ({placeholders}) ORDER BY id',
+            positive_delivery_ids,
+        ).fetchall()
+        for attempt in attempt_rows:
+            did = int(attempt['delivery_id'])
+            attempts_by_delivery.setdefault(did, []).append({
+                'status': attempt['status'],
+                'error_message': attempt['error_message'],
+                'created_at': attempt['created_at'],
+            })
     for row in rows:
-        row['attempt_history'] = [dict(r) for r in db.execute('SELECT status,error_message,created_at FROM forwarding_attempts WHERE delivery_id=? ORDER BY id', (row['id'],))]
+        did = int(row['id']) if row.get('id') is not None else 0
+        row['attempt_history'] = attempts_by_delivery.get(did, []) if did > 0 else []
     scans = [dict(r) for r in db.execute('SELECT s.*,w.name AS worker_name FROM cloudflare_forward_scan_state s JOIN cloudflare_channels w ON w.id=s.worker_id ORDER BY s.worker_id')]
     return jsonify({'success': True, 'history': rows, 'scans': scans, 'limit': limit, 'offset': offset})

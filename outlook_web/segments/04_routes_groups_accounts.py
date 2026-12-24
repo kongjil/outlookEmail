@@ -96,6 +96,41 @@ def normalize_extension_next_path(next_path: str) -> str:
     return value
 
 
+def _is_same_client_ip(expected_ip: Any, actual_ip: Any) -> bool:
+    exp = str(expected_ip or '').strip()
+    act = str(actual_ip or '').strip()
+    if not exp or exp == 'unknown' or not act or act == 'unknown':
+        return True
+    loopbacks = {'127.0.0.1', '::1', '::ffff:127.0.0.1'}
+    if exp in loopbacks and act in loopbacks:
+        return True
+    return exp == act
+
+
+def _consume_extension_login_token(token: str) -> tuple[Optional[Dict[str, Any]], int]:
+    """校验并原子消费一次性扩展登录票据（含客户端 IP 与会话版本绑定）。"""
+    prune_extension_login_tokens()
+    clean_token = str(token or '').strip()
+    if not clean_token:
+        return None, 401
+    client_ip = (request.remote_addr or '').strip() or 'unknown'
+    with extension_login_tokens_lock:
+        payload = extension_login_tokens.get(clean_token)
+        if not payload:
+            return None, 401
+        if float(payload.get('expires_at', 0)) <= time.time():
+            extension_login_tokens.pop(clean_token, None)
+            return None, 401
+        if not _is_same_client_ip(payload.get('ip'), client_ip):
+            return None, 403
+        payload = extension_login_tokens.pop(clean_token, None)
+
+    token_version = str(payload.get('login_session_version') or DEFAULT_LOGIN_SESSION_VERSION)
+    if token_version != get_login_session_version():
+        return None, 401
+    return payload, 200
+
+
 @app.route('/api/extension/login', methods=['POST'])
 @csrf_exempt
 def api_extension_login():
@@ -126,31 +161,70 @@ def api_extension_login():
             'expires_at': time.time() + EXTENSION_LOGIN_TOKEN_TTL_SECONDS,
             'next': next_path,
             'login_session_version': get_login_session_version(),
+            'ip': client_ip,
         }
 
     return jsonify({
         'success': True,
+        'token': token,
         'launch_url': url_for('extension_login', token=token, next=next_path),
+        'post_url': url_for('extension_login_post'),
         'expires_in': EXTENSION_LOGIN_TOKEN_TTL_SECONDS,
     })
+
+
+@app.route('/extension-login', methods=['POST'])
+@csrf_exempt
+def extension_login_post():
+    """以 POST 请求体消费扩展一次性登录票据，避免票据落入 URL 访问日志。"""
+    raw_data = request.get_json(silent=True)
+    if isinstance(raw_data, dict):
+        token = str(raw_data.get('token') or '').strip()
+        next_override = str(raw_data.get('next') or '').strip()
+        wants_json = True
+    else:
+        token = str(request.form.get('token') or '').strip()
+        next_override = str(request.form.get('next') or '').strip()
+        wants_json = 'application/json' in str(request.headers.get('Accept') or '').lower()
+
+    payload, status_code = _consume_extension_login_token(token)
+    if not payload:
+        if wants_json:
+            resp = jsonify({'success': False, 'error': '扩展登录票据无效、已过期或客户端不匹配'})
+            resp.status_code = status_code
+        else:
+            resp = redirect(url_for('login'))
+        resp.headers['Referrer-Policy'] = 'no-referrer'
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+
+    establish_web_login_session()
+    target_path = normalize_extension_next_path(next_override or payload.get('next') or '/')
+    if wants_json:
+        resp = jsonify({'success': True, 'redirect': target_path})
+    else:
+        resp = redirect(target_path)
+    resp.headers['Referrer-Policy'] = 'no-referrer'
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
 
 
 @app.route('/extension-login/<token>', methods=['GET'])
 @csrf_exempt
 def extension_login(token):
     """消费扩展一次性登录票据，在服务端域名下建立 Web Session。"""
-    prune_extension_login_tokens()
-    with extension_login_tokens_lock:
-        payload = extension_login_tokens.pop(str(token or ''), None)
+    payload, _status_code = _consume_extension_login_token(token)
     if not payload:
-        return redirect(url_for('login'))
-
-    token_version = str(payload.get('login_session_version') or DEFAULT_LOGIN_SESSION_VERSION)
-    if token_version != get_login_session_version():
-        return redirect(url_for('login'))
+        resp = redirect(url_for('login'))
+        resp.headers['Referrer-Policy'] = 'no-referrer'
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
 
     establish_web_login_session()
-    return redirect(normalize_extension_next_path(payload.get('next') or '/'))
+    resp = redirect(normalize_extension_next_path(payload.get('next') or '/'))
+    resp.headers['Referrer-Policy'] = 'no-referrer'
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
 
 
 @app.route('/favicon.ico')
@@ -300,6 +374,15 @@ def _get_group_icloud_managed_counts() -> Dict[int, int]:
     return {int(row['group_id']): int(row['cnt'] or 0) for row in rows if row['group_id'] is not None}
 
 
+def _get_group_icloud_managed_count_recursive(
+    group_id: int,
+    icloud_counts: Dict[int, int],
+    db=None,
+) -> int:
+    descendant_ids = get_descendant_group_ids(int(group_id), db)
+    return sum(int(icloud_counts.get(int(gid), 0) or 0) for gid in descendant_ids)
+
+
 @app.route('/api/groups', methods=['GET'])
 @login_required
 def api_get_groups():
@@ -317,7 +400,7 @@ def api_get_groups():
         else:
             group['account_count'] = get_group_account_count(group['id'])
             group['descendant_account_count'] = get_group_account_count(group['id'], recursive=True)
-            group['icloud_managed_count'] = icloud_counts.get(int(group['id']), 0)
+            group['icloud_managed_count'] = _get_group_icloud_managed_count_recursive(group['id'], icloud_counts)
             group['sort_position'] = get_group_sort_position(group['id'])
     return jsonify({'success': True, 'groups': groups})
 
@@ -338,7 +421,7 @@ def api_get_group(group_id):
         icloud_counts = _get_group_icloud_managed_counts()
         group['account_count'] = get_group_account_count(group_id)
         group['descendant_account_count'] = get_group_account_count(group_id, recursive=True)
-        group['icloud_managed_count'] = icloud_counts.get(int(group_id), 0)
+        group['icloud_managed_count'] = _get_group_icloud_managed_count_recursive(group_id, icloud_counts)
         group['sort_position'] = get_group_sort_position(group_id)
     return jsonify({'success': True, 'group': group})
 
@@ -518,23 +601,69 @@ def append_temp_email_export_sections(lines: List[str], temp_emails: List[Dict[s
     return exported_count
 
 
-@app.route('/api/groups/<int:group_id>/export')
-@login_required
-def api_export_group(group_id):
-    """导出分组下的所有邮箱账号为 TXT 文件（需要二次验证）"""
-    # 检查二次验证token（加锁原子消费）
-    verify_token = str(request.args.get('verify_token') or '').strip()
-    import time
+def _extract_export_verify_token_no_query() -> tuple[str, Optional[Any]]:
+    """从 POST 请求体或 X-Export-Verify-Token 请求头提取导出验证令牌，显式拒绝 URL 查询串传参。"""
+    if request.method == 'GET' and 'verify_token' in request.args:
+        return '', (jsonify({
+            'success': False,
+            'error': '禁止通过 URL 查询参数传递验证令牌，请使用 POST 请求体或 X-Export-Verify-Token 请求头',
+            'need_verify': True,
+        }), 400)
+    header_token = str(request.headers.get('X-Export-Verify-Token') or '').strip()
+    if header_token:
+        return header_token, None
+    if request.method == 'POST':
+        raw_data = request.get_json(silent=True)
+        if isinstance(raw_data, dict):
+            body_token = str(raw_data.get('verify_token') or '').strip()
+            if body_token:
+                return body_token, None
+        form_token = str(request.form.get('verify_token') or '').strip()
+        if form_token:
+            return form_token, None
+    return '', None
+
+
+def _consume_export_verify_token(verify_token: Any) -> tuple[Optional[Dict[str, Any]], Optional[Any]]:
+    """原子校验并消费导出二次验证令牌（校验有效期、客户端 IP 与会话绑定）。"""
+    token_str = str(verify_token or '').strip()
     now = time.time()
+    client_ip = (request.remote_addr or '').strip() or 'unknown'
+    current_sid = str(session.get('_export_verify_session_id') or '').strip()
+
     with export_verify_tokens_lock:
         expired_keys = [k for k, v in export_verify_tokens.items() if v.get('expires', 0) < now]
         for expired_key in expired_keys:
             export_verify_tokens.pop(expired_key, None)
-        token_data = export_verify_tokens.pop(verify_token, None) if verify_token else None
-    if not token_data:
-        return jsonify({'success': False, 'error': '需要二次验证', 'need_verify': True}), 401
-    if token_data['expires'] < now:
-        return jsonify({'success': False, 'error': '验证已过期，请重新验证', 'need_verify': True}), 401
+        token_data = export_verify_tokens.get(token_str) if token_str else None
+        if not token_data:
+            return None, (jsonify({'success': False, 'error': '需要二次验证', 'need_verify': True}), 401)
+        if token_data['expires'] < now:
+            export_verify_tokens.pop(token_str, None)
+            return None, (jsonify({'success': False, 'error': '验证已过期，请重新验证', 'need_verify': True}), 401)
+        expected_ip = token_data.get('ip')
+        expected_sid = str(token_data.get('session_id') or '').strip()
+        if not _is_same_client_ip(expected_ip, client_ip) or (expected_sid and current_sid != expected_sid):
+            return None, (jsonify({
+                'success': False,
+                'error': '二次验证令牌与当前会话或客户端不匹配，请重新验证',
+                'need_verify': True,
+            }), 403)
+        token_data = export_verify_tokens.pop(token_str, None)
+
+    return token_data, None
+
+
+@app.route('/api/groups/<int:group_id>/export', methods=['GET', 'POST'])
+@login_required
+def api_export_group(group_id):
+    """导出分组下的所有邮箱账号为 TXT 文件（需要二次验证）"""
+    verify_token, extract_error = _extract_export_verify_token_no_query()
+    if extract_error:
+        return extract_error
+    _token_data, verify_error = _consume_export_verify_token(verify_token)
+    if verify_error:
+        return verify_error
 
     group = get_group_by_id(group_id)
     if not group:
@@ -545,7 +674,7 @@ def api_export_group(group_id):
 
     if is_temp_group:
         # 临时邮箱分组从 temp_emails 表获取数据
-        temp_emails = load_temp_emails()
+        temp_emails = load_temp_emails(include_secret=True)
         if not temp_emails:
             return jsonify({'success': False, 'error': '该分组下没有临时邮箱'})
 
@@ -606,7 +735,7 @@ def build_group_export_content(group_ids: List[int], *, include_descendants: boo
             continue
 
         if group['name'] == '临时邮箱':
-            temp_emails = load_temp_emails()
+            temp_emails = load_temp_emails(include_secret=True)
             if not temp_emails:
                 continue
 
@@ -677,19 +806,16 @@ def build_all_groups_export_content() -> Dict[str, Any]:
     return build_group_export_content([group['id'] for group in groups], include_descendants=False)
 
 
-@app.route('/api/accounts/export')
+@app.route('/api/accounts/export', methods=['GET', 'POST'])
 @login_required
 def api_export_all_accounts():
     """导出所有邮箱账号为 TXT 文件（需要二次验证）"""
-    # 检查二次验证token（使用内存存储）
-    verify_token = request.args.get('verify_token')
-    now = time.time()
-    with export_verify_tokens_lock:
-        token_data = export_verify_tokens.pop(verify_token, None) if verify_token else None
-    if not token_data:
-        return jsonify({'success': False, 'error': '需要二次验证', 'need_verify': True}), 401
-    if token_data['expires'] < now:
-        return jsonify({'success': False, 'error': '验证已过期，请重新验证', 'need_verify': True}), 401
+    verify_token, extract_error = _extract_export_verify_token_no_query()
+    if extract_error:
+        return extract_error
+    _token_data, verify_error = _consume_export_verify_token(verify_token)
+    if verify_error:
+        return verify_error
 
 
     # 使用 load_accounts 获取所有账号（自动解密）
@@ -731,16 +857,12 @@ def api_export_selected_accounts():
     data = raw_data if isinstance(raw_data, dict) else {}
     group_ids = data.get('group_ids', [])
     account_ids = data.get('account_ids', [])
-    verify_token = data.get('verify_token')
+    verify_token = data.get('verify_token') or request.headers.get('X-Export-Verify-Token')
 
-    # 检查二次验证token（使用内存存储，原子消费避免重放）
-    now = time.time()
-    with export_verify_tokens_lock:
-        token_data = export_verify_tokens.pop(verify_token, None) if verify_token else None
-    if not token_data:
-        return jsonify({'success': False, 'error': '需要二次验证', 'need_verify': True}), 401
-    if token_data['expires'] < now:
-        return jsonify({'success': False, 'error': '验证已过期，请重新验证', 'need_verify': True}), 401
+    # 检查二次验证token（加锁原子消费并校验 IP 与会话绑定）
+    _token_data, verify_error = _consume_export_verify_token(verify_token)
+    if verify_error:
+        return verify_error
 
     if account_ids:
         export_payload = build_selected_account_export_content(account_ids)
@@ -827,14 +949,20 @@ def api_generate_export_verify_token():
 
     reset_login_attempts(client_ip)
 
-    # 生成一次性验证token
+    # 生成一次性验证token（绑定客户端 IP 与当前会话标识）
     verify_token = secrets.token_urlsafe(32)
+    session_bind_id = str(session.get('_export_verify_session_id') or '').strip()
+    if not session_bind_id:
+        session_bind_id = secrets.token_hex(16)
+        session['_export_verify_session_id'] = session_bind_id
+        session.modified = True
 
     # 存储到内存字典（设置5分钟过期）
     current_time = time.time()
     with export_verify_tokens_lock:
         export_verify_tokens[verify_token] = {
             'ip': client_ip,
+            'session_id': session_bind_id,
             'expires': current_time + 300  # 5分钟有效期
         }
         expired_tokens = [k for k, v in export_verify_tokens.items() if v['expires'] < current_time]
@@ -1079,6 +1207,8 @@ def api_external_import_accounts():
         }), 403
 
     imap_host = (data.get('imap_host', '') or '').strip()
+    if imap_host and is_disallowed_ssrf_host(imap_host):
+        return jsonify({'success': False, 'error': 'IMAP 服务器地址不允许为本地或内网地址'}), 400
     try:
         imap_port = int(data.get('imap_port', 993) or 993)
     except (TypeError, ValueError):
@@ -1280,12 +1410,139 @@ def api_external_batch_update_account_group():
 # ==================== 对外项目 API ====================
 
 
+def check_external_api_project_access(
+    project: Optional[Dict[str, Any]],
+    policy: Optional[Dict[str, Any]] = None,
+    *,
+    require_full_ownership: bool = True,
+    db=None,
+) -> tuple[bool, str]:
+    """统一校验对外 API 对指定项目的分组访问权限。"""
+    effective = policy if policy is not None else get_external_api_scope_policy()
+    if not effective.get('restrict_groups'):
+        return True, ''
+    if not project:
+        return False, '项目不存在'
+
+    allowed_set = effective.get('allowed_group_id_set') or set()
+    if not allowed_set:
+        return False, '对外 API 已开启分组限制，但尚未勾选任何允许调用的分组'
+
+    scope_mode = str(project.get('scope_mode') or 'all').strip().lower()
+    proj_gids = [int(g) for g in (project.get('group_ids') or [])]
+    database = db or get_db()
+
+    if require_full_ownership:
+        if scope_mode != 'groups' or not proj_gids:
+            return False, '该项目面向全部分组，未授权给当前受限对外 API 调用'
+        if any(gid not in allowed_set for gid in proj_gids):
+            return False, '该项目包含未授权给对外 API 调用的分组'
+        if project.get('id') is not None:
+            pa_group_rows = database.execute(
+                '''
+                SELECT DISTINCT COALESCE(a.group_id, pa.source_group_id) AS gid
+                FROM project_accounts pa
+                LEFT JOIN accounts a ON a.id = pa.account_id
+                WHERE pa.project_id = ?
+                  AND COALESCE(a.group_id, pa.source_group_id) IS NOT NULL
+                ''',
+                (int(project['id']),),
+            ).fetchall()
+            for row in pa_group_rows:
+                gid = int(row['gid'])
+                if gid not in allowed_set:
+                    return False, '该项目已纳入未授权分组的邮箱账号，拒绝越权操作'
+        return True, ''
+
+    # 只读项目池筛选与领取：允许全部分组共享项目或与允许分组存在交集的项目
+    if scope_mode == 'all':
+        return True, ''
+    if not proj_gids:
+        return False, '该项目分组范围未授权给对外 API 调用'
+    expanded = set(expand_group_ids_with_descendants(proj_gids, database))
+    if not (expanded & allowed_set):
+        return False, '该项目所属分组未授权给对外 API 调用'
+    return True, ''
+
+
+def _sanitize_external_project_payload(
+    project: Dict[str, Any],
+    policy: Optional[Dict[str, Any]] = None,
+    *,
+    db=None,
+) -> Dict[str, Any]:
+    """按当前对外 API 分组与后缀策略重算项目统计并脱敏未授权分组 ID。"""
+    effective = policy if policy is not None else get_external_api_scope_policy()
+    if not effective.get('restrict_groups') and not effective.get('allowed_suffixes'):
+        return dict(project)
+
+    sanitized = dict(project)
+    allowed_set = effective.get('allowed_group_id_set') or set()
+    if effective.get('restrict_groups'):
+        if sanitized.get('scope_mode') == 'groups':
+            sanitized['group_ids'] = [
+                int(gid) for gid in (sanitized.get('group_ids') or []) if int(gid) in allowed_set
+            ]
+        else:
+            sanitized['group_ids'] = list(effective.get('allowed_group_ids') or [])
+
+    if sanitized.get('id') is not None:
+        database = db or get_db()
+        rows = database.execute(
+            '''
+            SELECT pa.status, pa.normalized_email, pa.source_group_id, a.email, a.group_id
+            FROM project_accounts pa
+            LEFT JOIN accounts a ON a.id = pa.account_id
+            WHERE pa.project_id = ?
+            ''',
+            (int(sanitized['id']),),
+        ).fetchall()
+        counts = {
+            'total_count': 0,
+            'to_claim_count': 0,
+            'claiming_count': 0,
+            'done_count': 0,
+            'failed_count': 0,
+            'removed_count': 0,
+            'deleted_count': 0,
+        }
+        status_field_map = {
+            'toClaim': 'to_claim_count',
+            'claiming': 'claiming_count',
+            'done': 'done_count',
+            'failed': 'failed_count',
+            'removed': 'removed_count',
+            'deleted': 'deleted_count',
+        }
+        for row in rows:
+            eff_gid = row['group_id'] if row['group_id'] is not None else row['source_group_id']
+            eff_email = str(row['normalized_email'] or row['email'] or '').strip()
+            if not is_group_allowed_for_external_api(eff_gid, effective):
+                continue
+            if not is_email_suffix_allowed_for_external_api(eff_email, effective):
+                continue
+            counts['total_count'] += 1
+            field_name = status_field_map.get(str(row['status'] or ''))
+            if field_name:
+                counts[field_name] += 1
+        sanitized.update(counts)
+    return sanitized
+
+
 @app.route('/api/external/projects', methods=['GET'])
 @csrf_exempt
 @api_key_required
 def api_external_get_projects():
-    """对外 API：获取项目列表"""
+    """对外 API：获取项目列表（受对外 API 分组与后缀范围约束）"""
+    policy = get_external_api_scope_policy()
     projects = load_projects()
+    if policy.get('restrict_groups') or policy.get('allowed_suffixes'):
+        visible_projects = []
+        for proj in projects:
+            allowed, _reason = check_external_api_project_access(proj, policy, require_full_ownership=True)
+            if allowed:
+                visible_projects.append(_sanitize_external_project_payload(proj, policy))
+        projects = visible_projects
     return jsonify({
         'success': True,
         'total': len(projects),
@@ -1297,10 +1554,19 @@ def api_external_get_projects():
 @csrf_exempt
 @api_key_required
 def api_external_get_project(project_key):
-    """对外 API：获取项目详情"""
+    """对外 API：获取项目详情（受对外 API 分组与后缀范围约束）"""
+    policy = get_external_api_scope_policy()
     project = get_project_by_key(project_key)
     if not project:
         return jsonify({'success': False, 'error': '项目不存在'}), 404
+    allowed, deny_reason = check_external_api_project_access(project, policy, require_full_ownership=True)
+    if not allowed:
+        return jsonify({
+            'success': False,
+            'error': deny_reason,
+            'code': 'EXTERNAL_API_SCOPE_DENIED',
+        }), 403
+    project = _sanitize_external_project_payload(project, policy)
     return jsonify({'success': True, 'data': {'project': project}})
 
 
@@ -1323,6 +1589,17 @@ def api_external_get_project_accounts(project_key):
     result = load_project_accounts(project_key, status=status, group_id=group_id, provider=provider, keyword=keyword)
     if not result:
         return jsonify({'success': False, 'error': '项目不存在'}), 404
+    allowed, deny_reason = check_external_api_project_access(
+        result.get('project'),
+        policy,
+        require_full_ownership=False,
+    )
+    if not allowed:
+        return jsonify({
+            'success': False,
+            'error': deny_reason,
+            'code': 'EXTERNAL_API_SCOPE_DENIED',
+        }), 403
     if policy.get('restrict_groups') or policy.get('allowed_suffixes'):
         filtered_accounts = [
             item for item in result.get('accounts', [])
@@ -1332,7 +1609,8 @@ def api_external_get_project_accounts(project_key):
                 policy,
             )
         ]
-        result = dict(result, accounts=filtered_accounts)
+        sanitized_project = _sanitize_external_project_payload(result.get('project') or {}, policy)
+        result = dict(result, project=sanitized_project, accounts=filtered_accounts)
     return jsonify({
         'success': True,
         'total': len(result['accounts']),
@@ -1406,6 +1684,7 @@ def api_external_start_project():
     use_alias_email = data.get('use_alias_email') if use_alias_email_provided else None
 
     policy = get_external_api_scope_policy()
+    allowed_scope_group_set = None
     if policy.get('restrict_groups'):
         allowed_gids = policy.get('allowed_group_ids') or []
         allowed_set = policy.get('allowed_group_id_set') or set()
@@ -1415,6 +1694,19 @@ def api_external_start_project():
                 'error': '对外 API 已开启分组限制，但尚未勾选任何允许调用的分组',
                 'code': 'EXTERNAL_API_SCOPE_DENIED',
             }), 403
+        existing_project = get_project_by_key(project_key)
+        if existing_project:
+            proj_allowed, proj_deny_reason = check_external_api_project_access(
+                existing_project,
+                policy,
+                require_full_ownership=True,
+            )
+            if not proj_allowed:
+                return jsonify({
+                    'success': False,
+                    'error': proj_deny_reason,
+                    'code': 'EXTERNAL_API_SCOPE_DENIED',
+                }), 403
         normalized_req_gids = normalize_project_group_ids(group_ids) if group_ids_provided else []
         if normalized_req_gids:
             disallowed = [gid for gid in normalized_req_gids if gid not in allowed_set]
@@ -1428,6 +1720,7 @@ def api_external_start_project():
         else:
             group_ids = list(allowed_gids)
             group_ids_provided = True
+        allowed_scope_group_set = set(allowed_set)
 
     try:
         project = start_project(
@@ -1438,11 +1731,15 @@ def api_external_start_project():
             group_ids_provided=group_ids_provided,
             use_alias_email=use_alias_email,
             use_alias_email_provided=use_alias_email_provided,
+            allowed_group_ids=allowed_scope_group_set,
         )
     except ValueError as exc:
         return jsonify({'success': False, 'error': str(exc)}), 400
     except Exception as exc:
         return jsonify({'success': False, 'error': str(exc)}), 500
+
+    if policy.get('restrict_groups') or policy.get('allowed_suffixes'):
+        project = _sanitize_external_project_payload(project, policy)
 
     log_audit(
         'start',
@@ -1656,17 +1953,21 @@ def api_external_reset_project_failed(project_key):
     account_id, project_account_id, email, error_response = _parse_project_account_locator(data)
     if error_response:
         return error_response
-    scope_error = _check_external_project_locator_scope(project_key, account_id, project_account_id, email)
-    if scope_error:
-        return scope_error
+    policy = get_external_api_scope_policy()
 
-    if reset_project_account_failed(
-        project_key,
-        account_id,
-        detail,
-        project_account_id=project_account_id,
-        email=email,
-    ):
+    try:
+        updated = reset_project_account_failed(
+            project_key,
+            account_id,
+            detail,
+            project_account_id=project_account_id,
+            email=email,
+            scope_policy=policy,
+        )
+    except PermissionError as exc:
+        return jsonify({'success': False, 'error': str(exc), 'code': 'EXTERNAL_API_SCOPE_DENIED'}), 403
+
+    if updated:
         log_audit(
             'reset',
             'project',
@@ -1690,17 +1991,21 @@ def api_external_remove_project_account(project_key):
     account_id, project_account_id, email, error_response = _parse_project_account_locator(data)
     if error_response:
         return error_response
-    scope_error = _check_external_project_locator_scope(project_key, account_id, project_account_id, email)
-    if scope_error:
-        return scope_error
+    policy = get_external_api_scope_policy()
 
-    if remove_project_account(
-        project_key,
-        account_id,
-        detail,
-        project_account_id=project_account_id,
-        email=email,
-    ):
+    try:
+        removed = remove_project_account(
+            project_key,
+            account_id,
+            detail,
+            project_account_id=project_account_id,
+            email=email,
+            scope_policy=policy,
+        )
+    except PermissionError as exc:
+        return jsonify({'success': False, 'error': str(exc), 'code': 'EXTERNAL_API_SCOPE_DENIED'}), 403
+
+    if removed:
         log_audit(
             'remove',
             'project',
@@ -1724,17 +2029,21 @@ def api_external_restore_project_account(project_key):
     account_id, project_account_id, email, error_response = _parse_project_account_locator(data)
     if error_response:
         return error_response
-    scope_error = _check_external_project_locator_scope(project_key, account_id, project_account_id, email)
-    if scope_error:
-        return scope_error
+    policy = get_external_api_scope_policy()
 
-    if restore_project_account(
-        project_key,
-        account_id,
-        detail,
-        project_account_id=project_account_id,
-        email=email,
-    ):
+    try:
+        restored = restore_project_account(
+            project_key,
+            account_id,
+            detail,
+            project_account_id=project_account_id,
+            email=email,
+            scope_policy=policy,
+        )
+    except PermissionError as exc:
+        return jsonify({'success': False, 'error': str(exc), 'code': 'EXTERNAL_API_SCOPE_DENIED'}), 403
+
+    if restored:
         log_audit(
             'restore',
             'project',
@@ -1749,7 +2058,14 @@ def api_external_restore_project_account(project_key):
 @csrf_exempt
 @api_key_write_required
 def api_external_archive_project(project_key):
-    """对外 API：停用项目（需读写权限）"""
+    """对外 API：停用项目（需读写权限；受对外 API 分组范围约束）"""
+    policy = get_external_api_scope_policy()
+    existing = get_project_by_key(project_key)
+    if not existing:
+        return jsonify({'success': False, 'error': '项目不存在'}), 404
+    allowed, deny_reason = check_external_api_project_access(existing, policy, require_full_ownership=True)
+    if not allowed:
+        return jsonify({'success': False, 'error': deny_reason, 'code': 'EXTERNAL_API_SCOPE_DENIED'}), 403
     try:
         project = set_project_status(project_key, 'archived')
     except ValueError as exc:
@@ -1757,6 +2073,7 @@ def api_external_archive_project(project_key):
     if not project:
         return jsonify({'success': False, 'error': '项目不存在'}), 404
 
+    project = _sanitize_external_project_payload(project, policy)
     log_audit('archive', 'project', project_key, '对外 API 停用项目（archived）')
     return jsonify({'success': True, 'message': '项目已停用', 'data': {'project': project}})
 
@@ -1765,7 +2082,14 @@ def api_external_archive_project(project_key):
 @csrf_exempt
 @api_key_write_required
 def api_external_restore_project(project_key):
-    """对外 API：恢复停用的项目（需读写权限）"""
+    """对外 API：恢复停用的项目（需读写权限；受对外 API 分组范围约束）"""
+    policy = get_external_api_scope_policy()
+    existing = get_project_by_key(project_key)
+    if not existing:
+        return jsonify({'success': False, 'error': '项目不存在'}), 404
+    allowed, deny_reason = check_external_api_project_access(existing, policy, require_full_ownership=True)
+    if not allowed:
+        return jsonify({'success': False, 'error': deny_reason, 'code': 'EXTERNAL_API_SCOPE_DENIED'}), 403
     try:
         project = set_project_status(project_key, 'active')
     except ValueError as exc:
@@ -1773,6 +2097,7 @@ def api_external_restore_project(project_key):
     if not project:
         return jsonify({'success': False, 'error': '项目不存在'}), 404
 
+    project = _sanitize_external_project_payload(project, policy)
     log_audit('restore', 'project', project_key, '对外 API 恢复项目（active）')
     return jsonify({'success': True, 'message': '项目已恢复', 'data': {'project': project}})
 
@@ -1781,7 +2106,14 @@ def api_external_restore_project(project_key):
 @csrf_exempt
 @api_key_write_required
 def api_external_delete_project(project_key):
-    """对外 API：删除项目及其邮箱池关联（需读写权限）"""
+    """对外 API：删除项目及其邮箱池关联（需读写权限；受对外 API 分组范围约束）"""
+    policy = get_external_api_scope_policy()
+    existing = get_project_by_key(project_key)
+    if not existing:
+        return jsonify({'success': False, 'error': '项目不存在'}), 404
+    allowed, deny_reason = check_external_api_project_access(existing, policy, require_full_ownership=True)
+    if not allowed:
+        return jsonify({'success': False, 'error': deny_reason, 'code': 'EXTERNAL_API_SCOPE_DENIED'}), 403
     try:
         summary = delete_project(project_key)
     except ValueError as exc:
@@ -2129,12 +2461,34 @@ def api_batch_manage_tags():
     data = get_request_json_dict()
     if data is None:
         return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
-    account_ids = data.get('account_ids', [])
-    tag_id = data.get('tag_id')
-    action = data.get('action')  # add, remove
+    raw_account_ids = data.get('account_ids')
+    raw_tag_id = data.get('tag_id')
+    action = str(data.get('action') or '').strip().lower()
 
-    if not account_ids or not tag_id or not action:
-        return jsonify({'success': False, 'error': '参数不完整'})
+    if not isinstance(raw_account_ids, list) or not raw_account_ids:
+        return jsonify({'success': False, 'error': 'account_ids 必须为非空数组'}), 400
+    if action not in ('add', 'remove'):
+        return jsonify({'success': False, 'error': 'action 仅支持 add 或 remove'}), 400
+    if isinstance(raw_tag_id, bool):
+        return jsonify({'success': False, 'error': 'tag_id 无效'}), 400
+    try:
+        tag_id = int(raw_tag_id)
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'error': 'tag_id 无效'}), 400
+    if tag_id <= 0:
+        return jsonify({'success': False, 'error': 'tag_id 无效'}), 400
+
+    account_ids = []
+    for item in raw_account_ids:
+        if isinstance(item, bool):
+            return jsonify({'success': False, 'error': 'account_ids 包含无效账号 ID'}), 400
+        try:
+            acc_id = int(item)
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'error': 'account_ids 包含无效账号 ID'}), 400
+        if acc_id <= 0:
+            return jsonify({'success': False, 'error': 'account_ids 包含无效账号 ID'}), 400
+        account_ids.append(acc_id)
 
     count = 0
     for acc_id in account_ids:

@@ -161,8 +161,8 @@ function renderFreemailMailDomainsTable() {
                 <td>${escapeHtml(source)} / <strong>${escapeHtml(status)}</strong></td>
                 <td>${escapeHtml(dnsText)}${item.dns_restore_until ? `<br><small>至 ${escapeHtml(String(item.dns_restore_until))}</small>` : ''}</td>
                 <td>
-                    ${isRetired && !dnsActive ? `<button type="button" class="btn btn-secondary btn-sm" onclick="freemailDomainDnsAction('restore-dns', '${escapeHtml(domain)}')">恢复 DNS</button>` : ''}
-                    ${isRetired && dnsActive ? `<button type="button" class="btn btn-secondary btn-sm" onclick="freemailDomainDnsAction('remove-dns', '${escapeHtml(domain)}')">移除 DNS</button>` : ''}
+                    ${isRetired && !dnsActive ? `<button type="button" class="btn btn-secondary btn-sm" data-fm-dns-action="restore-dns" data-domain="${escapeHtml(domain)}">恢复 DNS</button>` : ''}
+                    ${isRetired && dnsActive ? `<button type="button" class="btn btn-secondary btn-sm" data-fm-dns-action="remove-dns" data-domain="${escapeHtml(domain)}">移除 DNS</button>` : ''}
                 </td>
             </tr>
         `;
@@ -202,7 +202,7 @@ function renderFreemailModal() {
     if (listEl) {
         listEl.innerHTML = freemailUI.instances.length
             ? freemailUI.instances.map(inst => `
-                <button type="button" class="icloud-account-item ${inst.id === freemailUI.selectedId ? 'active' : ''}" data-fm-select="${inst.id}">
+                <button type="button" class="icloud-account" aria-current="${inst.id === freemailUI.selectedId ? 'true' : 'false'}" data-fm-select="${inst.id}">
                     <strong>${escapeHtml(inst.name || inst.base_url)}</strong>
                     <span>${escapeHtml(inst.base_url)}</span>
                     <span>分组：${escapeHtml(inst.group_name || `ID:${inst.group_id || 1}`)} · 本地 ${inst.local_mailbox_count || 0} / 远端 ${inst.remote_total_mailboxes || 0}</span>
@@ -221,6 +221,7 @@ function renderFreemailModal() {
     if (fmEl('fmEnabled')) fmEl('fmEnabled').checked = selected ? !!selected.enabled : true;
     if (fmEl('fmCatchAll')) fmEl('fmCatchAll').checked = selected ? !!selected.catch_all_enabled : true;
     if (fmEl('fmMoveExisting')) fmEl('fmMoveExisting').checked = false;
+    if (fmEl('fmDeleteRemoveLocal')) fmEl('fmDeleteRemoveLocal').checked = false;
     if (fmEl('fmCredentialHint')) {
         fmEl('fmCredentialHint').textContent = selected
             ? `管理员 Token：${selected.token_configured ? '已加密保存（留空保持不变）' : '未配置'}`
@@ -274,14 +275,12 @@ async function loadFreemailInstancesQuietly() {
     }
 }
 
-async function refreshMainGroupUI(targetGroupId = null) {
+async function refreshMainGroupUI() {
     if (typeof accountsCache === 'object' && accountsCache !== null) {
         Object.keys(accountsCache).forEach(k => delete accountsCache[k]);
     }
     if (typeof loadGroups === 'function') {
         await loadGroups();
-    } else if (typeof refreshVisibleAccountList === 'function' && targetGroupId && Number(currentGroupId) === Number(targetGroupId)) {
-        await refreshVisibleAccountList(true);
     }
 }
 
@@ -355,7 +354,13 @@ async function deleteFreemailSentItem(sentId) {
 }
 
 document.addEventListener('click', event => {
-    const selectBtn = event.target.closest('[data-fm-select]');
+    const dnsBtn = event.target?.closest?.('[data-fm-dns-action]');
+    if (dnsBtn) {
+        freemailDomainDnsAction(dnsBtn.dataset.fmDnsAction, dnsBtn.dataset.domain || '');
+        return;
+    }
+
+    const selectBtn = event.target?.closest?.('[data-fm-select]');
     if (selectBtn) {
         freemailUI.selectedId = Number(selectBtn.dataset.fmSelect);
         freemailUI.mailDomains = [];
@@ -399,11 +404,14 @@ document.addEventListener('click', event => {
         });
     } else if (action === 'delete-instance') {
         fmRun(async () => {
-            if (!(await showConfirmModal('确定删除该本地 Freemail 实例配置吗？（仅删除本地配置，不会删除远端 Cloudflare 数据）', { title: '删除 Freemail 实例', confirmText: '确认删除' }))) {
+            const removeLocal = !!fmEl('fmDeleteRemoveLocal')?.checked;
+            const confirmMsg = removeLocal
+                ? '确定删除该本地 Freemail 实例配置并同时清理已同步到本地分组的镜像邮箱行吗？（不会删除远端 Cloudflare 数据）'
+                : '确定删除该本地 Freemail 实例配置吗？（仅删除本地配置，保留已同步的本地镜像邮箱，不会删除远端 Cloudflare 数据）';
+            if (!(await showConfirmModal(confirmMsg, { title: '删除 Freemail 实例', confirmText: '确认删除', cancelText: '放弃删除' }))) {
                 return;
             }
-            const removeLocal = await showConfirmModal('是否同时清理该实例已同步到本地分组的镜像邮箱行？（点击取消则仅解绑保留本地记录）', { title: '清理本地镜像', confirmText: '同时清理本地镜像', cancelText: '保留本地记录' });
-            const res = await fmRequest(`/instances/${freemailUI.selectedId}`, 'DELETE', { remove_local_accounts: !!removeLocal });
+            const res = await fmRequest(`/instances/${freemailUI.selectedId}`, 'DELETE', { remove_local_accounts: removeLocal });
             freemailUI.selectedId = null;
             freemailUI.mailDomains = [];
             await loadFreemailInstances();

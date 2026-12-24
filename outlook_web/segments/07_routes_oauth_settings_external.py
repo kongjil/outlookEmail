@@ -53,8 +53,11 @@ def exchange_oauth_code_for_tokens(redirected_url: str, *,
     except Exception:
         incoming_state = ''
     expected_state = str(session.get('oauth_manual_state') or '').strip()
-    if incoming_state and expected_state and not secrets.compare_digest(incoming_state, expected_state):
-        return {'success': False, 'error': 'OAuth state 校验失败，请重新生成授权链接后再试'}
+    if expected_state:
+        if not incoming_state or not secrets.compare_digest(incoming_state, expected_state):
+            return {'success': False, 'error': 'OAuth state 校验失败，请重新生成授权链接后再试'}
+    elif incoming_state:
+        return {'success': False, 'error': 'OAuth state 已过期或无效，请重新生成授权链接后再试'}
 
     token_url = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
     token_data = {
@@ -659,18 +662,79 @@ def api_validate_cron():
         })
 
 
+MASKED_SECRET_SETTING_KEYS = (
+    'external_api_key',
+    'gptmail_api_key',
+    'duckmail_api_key',
+    'cloudflare_admin_password',
+    'smtp_password',
+    'telegram_bot_token',
+    'wecom_webhook_url',
+)
+
+
+def _is_truthy_clear_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    return str(value or '').strip().lower() in ('true', '1', 'yes', 'on')
+
+
+def _validate_wecom_webhook_url(raw_url: str) -> Optional[str]:
+    cleaned = str(raw_url or '').strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if (
+        parsed.scheme.lower() != 'https'
+        or (parsed.hostname or '').lower() != 'qyapi.weixin.qq.com'
+        or parsed.path != '/cgi-bin/webhook/send'
+        or is_disallowed_ssrf_host(parsed.hostname)
+    ):
+        return '企业微信 Webhook 地址必须为 https://qyapi.weixin.qq.com/cgi-bin/webhook/send'
+    return None
+
+
+def _validate_http_ssrf_url(raw_url: str, label: str) -> Optional[str]:
+    cleaned = str(raw_url or '').strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc or not parsed.hostname:
+        return f'{label}必须是有效的 http(s) 地址'
+    if is_disallowed_ssrf_host(parsed.hostname):
+        return f'{label}不允许为本地或内网地址'
+    return None
+
+
 @app.route('/api/settings', methods=['GET'])
 @login_required
 def api_get_settings():
-    """获取所有设置"""
+    """获取所有设置（敏感凭据仅返回已配置状态与掩码，并禁止浏览器与代理缓存）"""
     settings = get_all_settings()
-    # 移除敏感凭据与会话版本，不向前端暴露密码哈希
+    # 移除敏感凭据与会话版本，不向前端暴露密码哈希或明文密钥
     pwd = settings.pop('login_password', '')
     settings.pop('login_session_version', None)
     if pwd:
         settings['login_password_masked'] = '********'
-    # 返回解密后的对外 API Key
-    settings['external_api_key'] = get_external_api_key()
+
+    secret_resolvers = {
+        'external_api_key': get_external_api_key,
+        'gptmail_api_key': get_gptmail_api_key,
+        'duckmail_api_key': get_duckmail_api_key,
+        'cloudflare_admin_password': get_cloudflare_admin_password,
+        'smtp_password': lambda: get_setting_decrypted('smtp_password', ''),
+        'telegram_bot_token': lambda: get_setting_decrypted('telegram_bot_token', ''),
+        'wecom_webhook_url': lambda: get_setting_decrypted('wecom_webhook_url', ''),
+    }
+    for secret_key, resolver in secret_resolvers.items():
+        settings.pop(secret_key, None)
+        plain_val = str(resolver() or '').strip()
+        settings[secret_key] = ''
+        settings[f'{secret_key}_configured'] = bool(plain_val)
+        settings[f'{secret_key}_masked'] = '********' if plain_val else ''
+
     # 返回对外 API Key 权限级别（未配置时默认 readonly）
     settings['external_api_key_permission'] = get_external_api_key_permission()
     # 返回对外 API 分组与邮箱后缀调用范围控制
@@ -683,12 +747,10 @@ def api_get_settings():
         settings['freemail_known_domains'] = freemail_store().list_all_known_domains()
     except Exception:
         settings['freemail_known_domains'] = []
-    # 返回 DuckMail 设置
+    # 返回 DuckMail 与 Cloudflare 非密钥设置
     settings['duckmail_base_url'] = get_duckmail_base_url()
-    settings['duckmail_api_key'] = get_duckmail_api_key()
     settings['cloudflare_worker_domain'] = get_cloudflare_worker_domain()
     settings['cloudflare_email_domains'] = ', '.join(get_cloudflare_email_domains())
-    settings['cloudflare_admin_password'] = get_cloudflare_admin_password()
     settings.pop('cloudflare_ai_username_api_key', None)
     cloudflare_ai_api_key = get_setting_decrypted('cloudflare_ai_username_api_key', '')
     settings['cloudflare_ai_username_enabled'] = get_setting('cloudflare_ai_username_enabled', 'false')
@@ -738,16 +800,13 @@ def api_get_settings():
     settings['smtp_host'] = get_setting('smtp_host', '')
     settings['smtp_port'] = get_setting('smtp_port', '465')
     settings['smtp_username'] = get_setting('smtp_username', '')
-    settings['smtp_password'] = get_setting_decrypted('smtp_password', '')
     settings['smtp_from_email'] = get_setting('smtp_from_email', '')
     settings['smtp_provider'] = normalize_smtp_forward_provider(get_setting('smtp_provider', 'custom'))
     settings['smtp_use_tls'] = get_setting('smtp_use_tls', 'false')
     settings['smtp_use_ssl'] = get_setting('smtp_use_ssl', 'true')
-    settings['telegram_bot_token'] = get_setting_decrypted('telegram_bot_token', '')
     settings['telegram_chat_id'] = get_setting('telegram_chat_id', '')
     settings['telegram_topic_id'] = get_setting('telegram_topic_id', '')
     settings['telegram_proxy_url'] = get_setting('telegram_proxy_url', '')
-    settings['wecom_webhook_url'] = get_setting_decrypted('wecom_webhook_url', '')
     for key in ('feishu_webhook_url', 'feishu_sign_secret'):
         settings.pop(key, None)
         settings[f'{key}_configured'] = bool(get_setting_decrypted(key, ''))
@@ -773,7 +832,11 @@ def api_get_settings():
             )['next_run']
         except Exception:
             settings['webdav_backup_next_run'] = ''
-    return jsonify({'success': True, 'settings': settings})
+    resp = jsonify({'success': True, 'settings': settings})
+    resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    resp.headers['Pragma'] = 'no-cache'
+    resp.headers['Expires'] = '0'
+    return resp
 
 
 def _setting_text(value: Any, label: str, errors: List[str]) -> Optional[str]:
@@ -850,13 +913,22 @@ def api_update_settings():
         except ValueError as exc:
             return jsonify({'success': False, 'error': str(exc)})
 
+    client_ip = (request.remote_addr or '').strip() or 'unknown'
     webdav_backup_changed = has_webdav_backup_setting_changes(data)
     if webdav_backup_changed:
+        allowed, remaining_time = check_rate_limit(client_ip)
+        if not allowed:
+            return jsonify({
+                'success': False,
+                'error': f'密码验证失败次数过多，请在 {remaining_time} 秒后重试',
+            }), 429
         confirm_password = str(data.get('webdav_backup_verify_password') or '')
         if not confirm_password:
             return jsonify({'success': False, 'error': '修改 WebDAV 备份设置需要验证登录密码'})
         if not verify_login_password(confirm_password):
+            record_login_failure(client_ip)
             return jsonify({'success': False, 'error': 'WebDAV 备份设置验证失败：登录密码错误'})
+        reset_login_attempts(client_ip)
 
         proposed_backup = {
             key: normalize_webdav_backup_setting_value(key, get_current_webdav_backup_setting_value(key))
@@ -868,11 +940,11 @@ def api_update_settings():
 
         if proposed_backup['webdav_backup_enabled'] == 'true':
             backup_url = proposed_backup['webdav_backup_url']
-            parsed_url = urlparse(backup_url)
             if not backup_url:
                 return jsonify({'success': False, 'error': '启用 WebDAV 备份时必须填写 WebDAV 目录 URL'})
-            if parsed_url.scheme not in ('http', 'https') or not parsed_url.netloc:
-                return jsonify({'success': False, 'error': 'WebDAV 目录 URL 必须是有效的 http(s) 地址'})
+            backup_url_error = _validate_http_ssrf_url(backup_url, 'WebDAV 目录 URL')
+            if backup_url_error:
+                return jsonify({'success': False, 'error': backup_url_error})
 
             backup_timezone = str(data.get('app_timezone') or get_app_timezone()).strip()
             backup_timezone = normalize_app_timezone_name(backup_timezone, get_app_timezone())
@@ -884,6 +956,12 @@ def api_update_settings():
     if 'login_password' in data:
         new_password = _setting_text(data.get('login_password'), '登录密码', errors)
         if new_password:
+            allowed, remaining_time = check_rate_limit(client_ip)
+            if not allowed:
+                return jsonify({
+                    'success': False,
+                    'error': f'密码验证失败次数过多，请在 {remaining_time} 秒后重试',
+                }), 429
             password_error = validate_login_password_input(new_password)
             if password_error:
                 return jsonify({'success': False, 'error': password_error})
@@ -891,19 +969,24 @@ def api_update_settings():
             if not current_password:
                 return jsonify({'success': False, 'error': '修改登录密码需要验证当前密码'})
             if not verify_login_password(current_password):
+                record_login_failure(client_ip)
                 return jsonify({'success': False, 'error': '当前登录密码错误'})
+            reset_login_attempts(client_ip)
             hashed_password = hash_password(new_password)
             stage_plain('login_password', hashed_password)
             pending_new_session_version = secrets.token_hex(16)
             stage_plain(LOGIN_SESSION_VERSION_SETTING_KEY, pending_new_session_version)
             updated.append('登录密码')
 
-    # 更新 GPTMail API Key（允许留空清空）
-    if 'gptmail_api_key' in data:
+    # 更新 GPTMail API Key（留空保留原值，显式传 clear_gptmail_api_key 清空）
+    if _is_truthy_clear_flag(data.get('clear_gptmail_api_key')):
+        stage_encrypted('gptmail_api_key', '')
+        updated.append('GPTMail API Key（已清空）')
+    elif 'gptmail_api_key' in data:
         new_api_key = _setting_text(data['gptmail_api_key'], 'GPTMail API Key', errors)
-        if new_api_key is not None:
-            stage_plain('gptmail_api_key', new_api_key)
-            updated.append('GPTMail API Key' if new_api_key else 'GPTMail API Key（已清空）')
+        if new_api_key:
+            stage_encrypted('gptmail_api_key', new_api_key)
+            updated.append('GPTMail API Key')
 
     # 更新刷新周期
     if 'refresh_interval_days' in data:
@@ -1055,14 +1138,17 @@ def api_update_settings():
                 pending_skin_id = candidate_skin_id
                 updated.append('当前皮肤')
 
-    # 更新对外 API Key
-    if 'external_api_key' in data:
+    # 更新对外 API Key（留空保留原值，显式传 clear_external_api_key 清空；落盘加密）
+    if _is_truthy_clear_flag(data.get('clear_external_api_key')):
+        stage_encrypted('external_api_key', '')
+        updated.append('对外 API Key（已清空）')
+    elif 'external_api_key' in data:
         new_ext_key = _setting_text(data['external_api_key'], '对外 API Key', errors)
-        if new_ext_key is not None:
-            if new_ext_key and external_api_key_exists_in_multi_table(new_ext_key):
+        if new_ext_key:
+            if external_api_key_exists_in_multi_table(new_ext_key):
                 return jsonify({'success': False, 'error': '默认对外 API Key 不能与多 API Key 列表中的已有 Key 重复'}), 400
-            stage_plain('external_api_key', new_ext_key)
-            updated.append('对外 API Key' if new_ext_key else '对外 API Key（已清空）')
+            stage_encrypted('external_api_key', new_ext_key)
+            updated.append('对外 API Key')
 
     # 更新对外 API Key 权限
     if 'external_api_key_permission' in data:
@@ -1115,13 +1201,24 @@ def api_update_settings():
     if 'duckmail_base_url' in data:
         new_url = _setting_text(data['duckmail_base_url'], 'DuckMail API 地址', errors)
         if new_url is not None:
-            stage_plain('duckmail_base_url', new_url)
-            updated.append('DuckMail API 地址')
+            if new_url:
+                duck_url_err = _validate_http_ssrf_url(new_url, 'DuckMail API 地址')
+                if duck_url_err:
+                    errors.append(duck_url_err)
+                else:
+                    stage_plain('duckmail_base_url', new_url)
+                    updated.append('DuckMail API 地址')
+            else:
+                stage_plain('duckmail_base_url', '')
+                updated.append('DuckMail API 地址')
 
-    if 'duckmail_api_key' in data:
+    if _is_truthy_clear_flag(data.get('clear_duckmail_api_key')):
+        stage_encrypted('duckmail_api_key', '')
+        updated.append('DuckMail API Key（已清空）')
+    elif 'duckmail_api_key' in data:
         new_dk_key = _setting_text(data['duckmail_api_key'], 'DuckMail API Key', errors)
-        if new_dk_key is not None:
-            stage_plain('duckmail_api_key', new_dk_key)
+        if new_dk_key:
+            stage_encrypted('duckmail_api_key', new_dk_key)
             updated.append('DuckMail API Key')
 
     if 'cloudflare_worker_domain' in data:
@@ -1144,10 +1241,13 @@ def api_update_settings():
             stage_plain('cloudflare_email_domains', new_domains)
             updated.append('Cloudflare 邮箱域名')
 
-    if 'cloudflare_admin_password' in data:
+    if _is_truthy_clear_flag(data.get('clear_cloudflare_admin_password')):
+        stage_encrypted('cloudflare_admin_password', '')
+        updated.append('Cloudflare 管理密码（已清空）')
+    elif 'cloudflare_admin_password' in data:
         new_password = _setting_text(data['cloudflare_admin_password'], 'Cloudflare 管理密码', errors)
-        if new_password is not None:
-            stage_plain('cloudflare_admin_password', new_password)
+        if new_password:
+            stage_encrypted('cloudflare_admin_password', new_password)
             updated.append('Cloudflare 管理密码')
 
     if 'cloudflare_ai_username_enabled' in data:
@@ -1327,9 +1427,17 @@ def api_update_settings():
         ('telegram_bot_token', 'Telegram Bot Token'),
         ('wecom_webhook_url', '企业微信 Webhook'),
     ):
-        if enc_key in data:
+        if _is_truthy_clear_flag(data.get(f'clear_{enc_key}')):
+            stage_encrypted(enc_key, '')
+            updated.append(f'{enc_label}（已清空）')
+        elif enc_key in data:
             val_text = _setting_text(data[enc_key], enc_label, errors)
-            if val_text is not None:
+            if val_text:
+                if enc_key == 'wecom_webhook_url':
+                    wecom_err = _validate_wecom_webhook_url(val_text)
+                    if wecom_err:
+                        errors.append(wecom_err)
+                        continue
                 stage_encrypted(enc_key, val_text)
                 updated.append(enc_label)
 
@@ -1366,8 +1474,16 @@ def api_update_settings():
     if 'webdav_backup_url' in data:
         webdav_url = _setting_text(data['webdav_backup_url'], 'WebDAV 目录 URL', errors)
         if webdav_url is not None:
-            stage_plain('webdav_backup_url', webdav_url)
-            updated.append('WebDAV 目录 URL')
+            if webdav_url:
+                webdav_err = _validate_http_ssrf_url(webdav_url, 'WebDAV 目录 URL')
+                if webdav_err:
+                    errors.append(webdav_err)
+                else:
+                    stage_plain('webdav_backup_url', webdav_url)
+                    updated.append('WebDAV 目录 URL')
+            else:
+                stage_plain('webdav_backup_url', '')
+                updated.append('WebDAV 目录 URL')
 
     if 'webdav_backup_username' in data:
         webdav_user = _setting_text(data['webdav_backup_username'], 'WebDAV 用户名', errors)
@@ -1428,7 +1544,10 @@ def api_update_settings():
         session.permanent = True
         bind_login_session_version(pending_new_session_version)
 
-    forwarding_keys = {'forward_channels', 'forward_keywords', 'feishu_clear_sign_secret', 'feishu_clear_webhook'} | {
+    forwarding_keys = {
+        'forward_channels', 'forward_keywords', 'feishu_clear_sign_secret', 'feishu_clear_webhook',
+        'clear_smtp_password', 'clear_telegram_bot_token', 'clear_wecom_webhook_url',
+    } | {
         key for mapping in forwarding_store.LEGACY_FIELDS.values() for key in mapping.values()
     }
     if forwarding_keys.intersection(data):
@@ -1768,6 +1887,12 @@ def api_external_upload_outlook():
         return jsonify({'success': False, 'error': '请求体需包含 email/password 或非空 accounts 数组'}), 400
 
     policy = get_external_api_scope_policy()
+    if policy.get('restrict_groups') and not is_group_allowed_for_external_api(DEFAULT_GROUP_ID, policy):
+        return jsonify({
+            'success': False,
+            'error': f'分组 {DEFAULT_GROUP_ID} 未授权给对外 API 上传调用',
+            'code': 'EXTERNAL_API_SCOPE_DENIED',
+        }), 403
     if policy.get('allowed_suffixes'):
         blocked_emails = [
             str(item.get('email') or '').strip()
@@ -1922,21 +2047,14 @@ def api_export_selected_upload_accounts():
     if not isinstance(data, dict):
         return jsonify({'success': False, 'error': '请求体必须为 JSON 对象'}), 400
     account_ids = normalize_account_ids(data.get('account_ids') or [])
-    verify_token = str(data.get('verify_token') or '').strip()
+    verify_token = str(
+        data.get('verify_token') or request.headers.get('X-Export-Verify-Token') or ''
+    ).strip()
 
-    # 检查二次验证token（加锁原子消费）
-    now = time.time()
-    with export_verify_tokens_lock:
-        expired_keys = [k for k, v in export_verify_tokens.items() if v.get('expires', 0) < now]
-        for expired_key in expired_keys:
-            export_verify_tokens.pop(expired_key, None)
-        token_data = export_verify_tokens.pop(verify_token, None) if verify_token else None
-
-    if not token_data:
-        return jsonify({'success': False, 'error': '需要二次验证', 'need_verify': True}), 401
-
-    if token_data['expires'] < now:
-        return jsonify({'success': False, 'error': '验证已过期，请重新验证', 'need_verify': True}), 401
+    # 检查二次验证token（加锁原子消费并校验 IP 与会话绑定）
+    _token_data, verify_error = _consume_export_verify_token(verify_token)
+    if verify_error:
+        return verify_error
 
     if not account_ids:
         return jsonify({'success': False, 'error': '请选择要导出的账号'}), 400

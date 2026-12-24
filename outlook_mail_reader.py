@@ -21,10 +21,10 @@ import requests
 EMAIL = ""
 # 邮箱密码（通常不需要，OAuth2 认证时使用 refresh_token）
 PASSWORD = ""
-# OAuth2 refresh_token
-CLIENT_ID = ""
 # OAuth2 client_id
-REFRESH_TOKEN= ""
+CLIENT_ID = ""
+# OAuth2 refresh_token
+REFRESH_TOKEN = ""
 # 代理地址（可选，格式: host:port 或 http://host:port）
 PROXY = None  # 例如: "127.0.0.1:7890"
 # ================================================
@@ -177,7 +177,7 @@ def read_emails_imap_old(account: str, client_id: str, refresh_token: str, top: 
         connection = imaplib.IMAP4_SSL(IMAP_SERVER_OLD, IMAP_PORT, timeout=IMAP_TIMEOUT)
 
         # 3. XOAUTH2 认证
-        auth_string = f"user={account}\1auth=Bearer {access_token}\1\1"
+        auth_string = f"user={account}\1auth=Bearer {access_token}\1\1".encode('utf-8')
         connection.authenticate('XOAUTH2', lambda x: auth_string)
         print("  ✅ IMAP 认证成功")
 
@@ -219,6 +219,11 @@ def read_emails_imap_old(account: str, client_id: str, refresh_token: str, top: 
                 connection.logout()
             except Exception:
                 pass
+            finally:
+                try:
+                    connection.shutdown()
+                except Exception:
+                    pass
 
 
 # ==================== 方式2: 新版 IMAP 方式 ====================
@@ -323,6 +328,11 @@ def read_emails_imap_new(account: str, client_id: str, refresh_token: str, top: 
                 connection.logout()
             except Exception:
                 pass
+            finally:
+                try:
+                    connection.shutdown()
+                except Exception:
+                    pass
 
 
 # ==================== 方式3: Graph API 方式 ====================

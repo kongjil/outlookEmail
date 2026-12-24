@@ -72,6 +72,7 @@ class FakeFreemailClient:
         return {'success': True, 'success_count': len(addresses), 'fail_count': 0, 'results': []}
 
     def list_emails(self, mailbox, *, limit=50):
+        FakeFreemailClient.state['last_mailbox'] = mailbox
         return [{
             'id': '901',
             'sender': 'noreply@service.test',
@@ -84,10 +85,11 @@ class FakeFreemailClient:
         }]
 
     def get_email_detail(self, message_id):
+        owner = FakeFreemailClient.state.get('detail_owner_override') or FakeFreemailClient.state.get('last_mailbox') or 'alice@iseeu.asia'
         return {
             'id': str(message_id),
             'sender': 'noreply@service.test',
-            'to_addrs': 'alice@iseeu.asia',
+            'to_addrs': owner,
             'subject': 'Your verification code',
             'content': 'Your code is 654321',
             'html_content': '<p>Your code is <b>654321</b></p>',
@@ -191,6 +193,12 @@ def fm_env(tmp_path, monkeypatch):
     monkeypatch.setattr(web, 'icloud_wake', lambda _: None)
     monkeypatch.setattr(web.icloud_manager, 'schedule', lambda _: False)
     monkeypatch.setattr(web, 'FreemailClient', FakeFreemailClient)
+    # 避免本机代理 Fake-IP DNS (如 198.18.x.x) 干扰测试域名解析，仍保留 IP/localhost SSRF 校验
+    monkeypatch.setattr(
+        web.socket,
+        'getaddrinfo',
+        lambda host, port, *a, **kw: [(web.socket.AF_INET, web.socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))],
+    )
     monkeypatch.setitem(web.app.config, 'TESTING', True)
     monkeypatch.setitem(web.app.config, 'WTF_CSRF_ENABLED', False)
 
@@ -296,6 +304,13 @@ def test_freemail_instance_crud_sync_generate_mail_domains_and_send(fm_env):
     r_detail = fm_env.get('/api/email/never_synced_999@s1.959298.xyz/901')
     assert r_detail.status_code == 200
     assert '654321' in r_detail.get_json()['email']['body']
+
+    # Cross-mailbox detail / raw / delete must be rejected when to_addrs does not match
+    FakeFreemailClient.state['detail_owner_override'] = 'alice@iseeu.asia'
+    r_cross = fm_env.get('/api/email/never_synced_999@s1.959298.xyz/901')
+    assert r_cross.get_json()['success'] is False
+    FakeFreemailClient.state.pop('detail_owner_override', None)
+    FakeFreemailClient.state['last_mailbox'] = 'alice@iseeu.asia'
 
     r_raw = fm_env.get('/api/email/alice@iseeu.asia/901/raw')
     assert r_raw.status_code == 200

@@ -1321,13 +1321,14 @@ def api_refresh_selected_accounts():
         try:
             acquire_token_refresh_run_lock()
             lock_acquired = True
+            clear_token_refresh_stop_request()
             with contextlib.closing(_iter_refresh_execution(
                 refreshable_accounts,
                 'manual',
                 conn=db,
                 delay_seconds=0,
                 parallel_workers=effective_workers,
-                allow_stop=False,
+                allow_stop=True,
             )) as steps:
                 for step in steps:
                     if step['_kind'] != 'after_account':
@@ -1354,6 +1355,8 @@ def api_refresh_selected_accounts():
         except TokenRefreshInProgressError as exc:
             return jsonify({'success': False, 'error': str(exc)}), 409
         finally:
+            if lock_acquired:
+                clear_token_refresh_stop_request()
             release_token_refresh_run_lock(lock_acquired)
 
     requested_count = len(account_ids)
@@ -1588,6 +1591,7 @@ def _iter_refresh_execution(
     delay_seconds: int = 0,
     parallel_workers: int = REFRESH_PARALLEL_WORKERS_DEFAULT,
     allow_stop: bool = True,
+    on_inflight_result=None,
 ):
     """按配置串行或使用 ThreadPoolExecutor 并发执行批量账号令牌刷新。"""
     total = len(accounts)
@@ -1653,6 +1657,21 @@ def _iter_refresh_execution(
             yield {'_kind': 'stopped'}
     except GeneratorExit:
         request_token_refresh_stop()
+        # 等待已在途并发工作线程完成并回传结果，确保刷新快照计数与实际落库一致
+        for future, (_dispatch_index, pending_account) in list(in_flight.items()):
+            try:
+                pending_result = future.result()
+            except Exception as exc:
+                pending_result = {
+                    'success': False,
+                    'error_message': sanitize_error_details(str(exc)) or '未知错误',
+                }
+            if callable(on_inflight_result):
+                try:
+                    on_inflight_result(pending_account, pending_result)
+                except Exception:
+                    pass
+        in_flight.clear()
         executor.shutdown(wait=True, cancel_futures=True)
         raise
     finally:
@@ -1926,6 +1945,22 @@ def stream_full_refresh_events(snapshot_trigger_type: str, log_refresh_type: str
         conn.commit()
         yield f"data: {json.dumps({'type': 'start', 'total': total, 'delay_seconds': effective_delay_seconds, 'parallel_workers': effective_workers, 'refresh_type': snapshot_trigger_type, 'due_only': due_only, 'unknown_anchor_count': unknown_anchor_count})}\n\n"
 
+        def _record_full_refresh_result(account, result):
+            nonlocal success_count, failed_count, warning_count
+            if result.get('success'):
+                success_count += 1
+            else:
+                failed_count += 1
+                failed_list.append({
+                    'id': account['id'],
+                    'email': account['email'],
+                    'error': result.get('error_message') or '未知错误',
+                })
+            if result.get('warning'):
+                warning_count += 1
+                if len(warnings) < 50:
+                    warnings.append({'email': account['email'], 'warning': result['warning']})
+
         with contextlib.closing(_iter_refresh_execution(
             accounts,
             log_refresh_type,
@@ -1933,6 +1968,7 @@ def stream_full_refresh_events(snapshot_trigger_type: str, log_refresh_type: str
             delay_seconds=effective_delay_seconds,
             parallel_workers=effective_workers,
             allow_stop=True,
+            on_inflight_result=_record_full_refresh_result,
         )) as steps:
             for step in steps:
                 kind = step['_kind']
@@ -1950,19 +1986,7 @@ def stream_full_refresh_events(snapshot_trigger_type: str, log_refresh_type: str
                 if kind == 'after_account':
                     account = step['account']
                     result = step['result']
-                    if result.get('success'):
-                        success_count += 1
-                    else:
-                        failed_count += 1
-                        failed_list.append({
-                            'id': account['id'],
-                            'email': account['email'],
-                            'error': result.get('error_message') or '未知错误',
-                        })
-                    if result.get('warning'):
-                        warning_count += 1
-                        if len(warnings) < 50:
-                            warnings.append({'email': account['email'], 'warning': result['warning']})
+                    _record_full_refresh_result(account, result)
                     current_account_counted = True
                     event = build_refresh_account_result_event(
                         account, result, step['current'], total, success_count, failed_count,
@@ -2393,14 +2417,95 @@ def stream_selected_refresh_events(account_ids: List[int], *, parallel_workers: 
         release_token_refresh_run_lock(lock_acquired)
 
 
+SSE_REFRESH_TASKS: Dict[str, Dict[str, Any]] = {}
+SSE_REFRESH_TASKS_LOCK = threading.Lock()
+SSE_REFRESH_TASK_TTL_SECONDS = 300
+SSE_REFRESH_TASKS_MAX_ENTRIES = 500
+
+
+def _prune_expired_sse_refresh_tasks(now: float) -> None:
+    expired_before = now - SSE_REFRESH_TASK_TTL_SECONDS
+    expired_keys = [
+        key for key, item in SSE_REFRESH_TASKS.items()
+        if float(item.get('created_at') or 0) < expired_before
+    ]
+    for key in expired_keys:
+        SSE_REFRESH_TASKS.pop(key, None)
+    if len(SSE_REFRESH_TASKS) >= SSE_REFRESH_TASKS_MAX_ENTRIES:
+        oldest_keys = sorted(
+            SSE_REFRESH_TASKS.keys(),
+            key=lambda key: float(SSE_REFRESH_TASKS[key].get('created_at') or 0),
+        )[: max(1, len(SSE_REFRESH_TASKS) - SSE_REFRESH_TASKS_MAX_ENTRIES + 1)]
+        for key in oldest_keys:
+            SSE_REFRESH_TASKS.pop(key, None)
+
+
+def create_sse_refresh_task(kind: str, *, parallel_workers: Optional[int] = None,
+                            force: bool = False) -> str:
+    task_id = uuid.uuid4().hex
+    now = time.time()
+    with SSE_REFRESH_TASKS_LOCK:
+        _prune_expired_sse_refresh_tasks(now)
+        SSE_REFRESH_TASKS[task_id] = {
+            'kind': kind,
+            'parallel_workers': parallel_workers,
+            'force': bool(force),
+            'created_at': now,
+        }
+    return task_id
+
+
+def consume_sse_refresh_task(task_id: str, expected_kind: str) -> Optional[Dict[str, Any]]:
+    clean_id = str(task_id or '').strip()
+    if not clean_id:
+        return None
+    now = time.time()
+    with SSE_REFRESH_TASKS_LOCK:
+        _prune_expired_sse_refresh_tasks(now)
+        item = SSE_REFRESH_TASKS.get(clean_id)
+        if not item or item.get('kind') != expected_kind:
+            return None
+        return SSE_REFRESH_TASKS.pop(clean_id, None)
+
+
+def _extract_task_request_payload() -> Dict[str, Any]:
+    raw_data = request.get_json(silent=True)
+    return raw_data if isinstance(raw_data, dict) else {}
+
+
+@app.route('/api/accounts/refresh-all-task', methods=['POST'])
+@login_required
+def api_create_refresh_all_task():
+    """初始化全量刷新 SSE 任务票据（受 CSRF 保护）。"""
+    data = _extract_task_request_payload()
+    raw_workers = data.get('parallel_workers') if 'parallel_workers' in data else request.args.get('parallel_workers')
+    try:
+        requested_workers = _parse_optional_refresh_parallel_workers(raw_workers)
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    task_id = create_sse_refresh_task('refresh_all', parallel_workers=requested_workers)
+    return jsonify({
+        'success': True,
+        'task_id': task_id,
+        'stream_url': f'/api/accounts/refresh-all?task_id={task_id}',
+    })
+
+
 @app.route('/api/accounts/refresh-all', methods=['GET'])
 @login_required
 def api_refresh_all_accounts():
-    """刷新所有账号的 token（流式响应，实时返回进度）"""
+    """刷新所有账号的 token（流式响应，需先通过 POST 建票获取一次性 task_id）"""
     try:
-        requested_workers = _parse_optional_refresh_parallel_workers(request.args.get('parallel_workers'))
+        query_workers = _parse_optional_refresh_parallel_workers(request.args.get('parallel_workers'))
     except ValueError as exc:
         return jsonify({'success': False, 'error': str(exc)}), 400
+    task = consume_sse_refresh_task(request.args.get('task_id', ''), 'refresh_all')
+    if not task:
+        return jsonify({
+            'success': False,
+            'error': '缺少或无效的刷新任务票据 task_id，请先通过 POST /api/accounts/refresh-all-task 创建任务',
+        }), 400
+    requested_workers = query_workers if query_workers is not None else task.get('parallel_workers')
     return Response(
         stream_full_refresh_events(
             'manual_all',
@@ -2419,14 +2524,39 @@ def api_retry_refresh_account(account_id):
     return api_refresh_account(account_id)
 
 
+@app.route('/api/accounts/refresh-failed-task', methods=['POST'])
+@login_required
+def api_create_refresh_failed_task():
+    """初始化失败账号重试 SSE 任务票据（受 CSRF 保护）。"""
+    data = _extract_task_request_payload()
+    raw_workers = data.get('parallel_workers') if 'parallel_workers' in data else request.args.get('parallel_workers')
+    try:
+        requested_workers = _parse_optional_refresh_parallel_workers(raw_workers)
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    task_id = create_sse_refresh_task('refresh_failed', parallel_workers=requested_workers)
+    return jsonify({
+        'success': True,
+        'task_id': task_id,
+        'stream_url': f'/api/accounts/refresh-failed-stream?task_id={task_id}',
+    })
+
+
 @app.route('/api/accounts/refresh-failed-stream', methods=['GET'])
 @login_required
 def api_refresh_failed_accounts_stream():
-    """流式重试所有失败账号"""
+    """流式重试所有失败账号（需先通过 POST 建票获取一次性 task_id）"""
     try:
-        requested_workers = _parse_optional_refresh_parallel_workers(request.args.get('parallel_workers'))
+        query_workers = _parse_optional_refresh_parallel_workers(request.args.get('parallel_workers'))
     except ValueError as exc:
         return jsonify({'success': False, 'error': str(exc)}), 400
+    task = consume_sse_refresh_task(request.args.get('task_id', ''), 'refresh_failed')
+    if not task:
+        return jsonify({
+            'success': False,
+            'error': '缺少或无效的刷新任务票据 task_id，请先通过 POST /api/accounts/refresh-failed-task 创建任务',
+        }), 400
+    requested_workers = query_workers if query_workers is not None else task.get('parallel_workers')
     return Response(
         stream_failed_refresh_events(parallel_workers=requested_workers),
         mimetype='text/event-stream',
@@ -2504,13 +2634,14 @@ def api_refresh_failed_accounts():
         try:
             acquire_token_refresh_run_lock()
             lock_acquired = True
+            clear_token_refresh_stop_request()
             with contextlib.closing(_iter_refresh_execution(
                 accounts,
                 'retry',
                 conn=db,
                 delay_seconds=0,
                 parallel_workers=effective_workers,
-                allow_stop=False,
+                allow_stop=True,
             )) as steps:
                 for step in steps:
                     if step['_kind'] != 'after_account':
@@ -2529,6 +2660,8 @@ def api_refresh_failed_accounts():
         except TokenRefreshInProgressError as exc:
             return jsonify({'success': False, 'error': str(exc)}), 409
         finally:
+            if lock_acquired:
+                clear_token_refresh_stop_request()
             release_token_refresh_run_lock(lock_acquired)
 
     return jsonify({
@@ -2541,16 +2674,46 @@ def api_refresh_failed_accounts():
     })
 
 
+@app.route('/api/accounts/trigger-scheduled-refresh-task', methods=['POST'])
+@login_required
+def api_create_trigger_scheduled_refresh_task():
+    """初始化定时刷新手动触发 SSE 任务票据（受 CSRF 保护）。"""
+    data = _extract_task_request_payload()
+    raw_workers = data.get('parallel_workers') if 'parallel_workers' in data else request.args.get('parallel_workers')
+    try:
+        requested_workers = _parse_optional_refresh_parallel_workers(raw_workers)
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    raw_force = data.get('force') if 'force' in data else request.args.get('force', 'false')
+    force = raw_force if isinstance(raw_force, bool) else str(raw_force or '').strip().lower() in ('true', '1', 'yes', 'on')
+    task_id = create_sse_refresh_task('trigger_scheduled', parallel_workers=requested_workers, force=force)
+    return jsonify({
+        'success': True,
+        'task_id': task_id,
+        'stream_url': f'/api/accounts/trigger-scheduled-refresh?task_id={task_id}',
+    })
+
+
 @app.route('/api/accounts/trigger-scheduled-refresh', methods=['GET'])
 @login_required
 def api_trigger_scheduled_refresh():
-    """手动触发定时刷新（支持强制刷新）"""
+    """手动触发定时刷新（需先通过 POST 建票获取一次性 task_id）"""
     try:
-        requested_workers = _parse_optional_refresh_parallel_workers(request.args.get('parallel_workers'))
+        query_workers = _parse_optional_refresh_parallel_workers(request.args.get('parallel_workers'))
     except ValueError as exc:
         return jsonify({'success': False, 'error': str(exc)}), 400
+    task = consume_sse_refresh_task(request.args.get('task_id', ''), 'trigger_scheduled')
+    if not task:
+        return jsonify({
+            'success': False,
+            'error': '缺少或无效的刷新任务票据 task_id，请先通过 POST /api/accounts/trigger-scheduled-refresh-task 创建任务',
+        }), 400
 
-    force = request.args.get('force', 'false').lower() == 'true'
+    requested_workers = query_workers if query_workers is not None else task.get('parallel_workers')
+    if 'force' in request.args:
+        force = request.args.get('force', 'false').lower() == 'true'
+    else:
+        force = bool(task.get('force'))
 
     snapshot_type = 'manual_all' if force else 'scheduled'
     log_type = 'manual' if force else 'scheduled'
@@ -3677,7 +3840,24 @@ def move_account_emails_to_folder(account: Dict[str, Any], items: List[Dict[str,
     """按账号类型 / id_mode 选择 Graph 或 IMAP 通道把邮件搬到目标文件夹。"""
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
+    if account.get('account_type') == 'freemail':
+        return {
+            'success': False,
+            'success_count': 0,
+            'failed_count': len(items or []),
+            'moved_ids': [],
+            'new_message_ids': [],
+            'error': build_error_payload(
+                'FREEMAIL_ACTION_UNSUPPORTED',
+                'Freemail 域名邮箱暂不支持移动邮件文件夹操作',
+                'UnsupportedAccountTypeError',
+                400,
+                '',
+            ),
+        }
     if account.get('account_type') == 'imap':
+        cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+        imap_kwargs = {'fallback_proxy_urls': cleaned_fallbacks} if cleaned_fallbacks else {}
         return move_emails_imap_generic_result(
             account['email'],
             account.get('imap_password', ''),
@@ -3687,6 +3867,7 @@ def move_account_emails_to_folder(account: Dict[str, Any], items: List[Dict[str,
             imap_port=account.get('imap_port', 993),
             provider=account.get('provider', 'custom'),
             proxy_url=proxy_url,
+            **imap_kwargs,
         )
 
     preferred_method = 'imap' if get_account_authorization_type(account) == 'imap' else 'graph'
@@ -3807,6 +3988,8 @@ def api_mark_emails_not_junk():
     account = get_account_by_email(email_addr)
     if not account:
         return jsonify({'success': False, 'error': '账号不存在'}), 404
+    if account.get('account_type') == 'freemail':
+        return jsonify({'success': False, 'error': 'Freemail 域名邮箱暂不支持标记非垃圾邮件'}), 400
     hme_error = _verify_icloud_hme_action_items(account, items, fallback_method=str(data.get('method') or 'graph'))
     if hme_error:
         return jsonify(hme_error), 403
@@ -3817,7 +4000,7 @@ def api_mark_emails_not_junk():
     if not result.get('success'):
         first_error = result.get('error')
         upstream_status = first_error.get('status') if isinstance(first_error, dict) else None
-        status_code = int(upstream_status) if upstream_status in (401, 403, 404) else 502
+        status_code = int(upstream_status) if upstream_status in (400, 401, 403, 404) else 502
     return jsonify(result), status_code
 
 
@@ -4672,6 +4855,8 @@ def fetch_retained_body_response(account: Dict[str, Any], item: Dict[str, str],
     message_id = item['id']
     folder = normalize_folder_name(item.get('folder', 'inbox'))
     id_mode = str(item.get('id_mode') or '').strip().lower()
+    if account.get('account_type') == 'freemail':
+        return fetch_freemail_account_email_detail(account, message_id)
     if account.get('account_type') == 'imap':
         return fetch_imap_account_detail_response(account, folder, message_id, method, id_mode, proxy_url)
     if method == 'graph':
@@ -4783,8 +4968,8 @@ def build_retained_mail_filter_sql(subject_contains: str = '',
         if postgres:
             stripped_body = "COALESCE(body, '')"
             for pattern, flags in (
-                ('<script.*?>.*?</script>', 'gis'), ('<style.*?>.*?</style>', 'gis'),
-                ('<[^>]+>', 'gs'), ('[[:space:]]+', 'g'),
+                ('<script.*?>.*?</script>', 'gi'), ('<style.*?>.*?</style>', 'gi'),
+                ('<[^>]+>', 'g'), ('[[:space:]]+', 'g'),
             ):
                 stripped_body = f"regexp_replace({stripped_body}, '{pattern}', ' ', '{flags}')"
             stripped_body = f'btrim({stripped_body})'
@@ -4817,6 +5002,16 @@ def fetch_retained_normal_mail_list(account: Dict[str, Any], folder: str,
         return {
             'success': False,
             'error': f'folder 参数无效，支持: {", ".join(sorted(VALID_MAIL_FOLDERS))}'
+        }
+
+    if account.get('id') is None:
+        return {
+            'success': True,
+            'emails': [],
+            'method': 'Local Retention',
+            'has_more': False,
+            'source': 'local',
+            'local_retention_enabled': True,
         }
 
     params: List[Any] = [int(account['id'])]
@@ -5108,8 +5303,20 @@ def fetch_account_folder_emails(account: Dict[str, Any], folder: str, skip: int,
             'error': f'folder 参数无效，支持: {", ".join(sorted(VALID_MAIL_FOLDERS - {"all"} | {"all"}))}'
         }
 
+    if account.get('account_type') == 'freemail':
+        result = fetch_freemail_account_emails(account, folder_name, skip, top)
+        if result.get('success'):
+            return {
+                **result,
+                'request_method': str(result.get('request_method') or 'freemail'),
+            }
+        return result
+
     if account.get('account_type') == 'imap':
         recipient_options = {'recipient_address': account['_icloud_scan_address']} if account.get('_icloud_scan_address') else {}
+        cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+        if cleaned_fallbacks:
+            recipient_options['fallback_proxy_urls'] = cleaned_fallbacks
         result = get_emails_imap_generic(
             account['email'],
             account.get('imap_password', ''),
@@ -5218,14 +5425,35 @@ def fetch_account_folder_emails(account: Dict[str, Any], folder: str, skip: int,
     }
 
 
+MAIL_ALL_FOLDER_MAX_WINDOW = 500
+MAIL_SINGLE_FOLDER_MAX_SKIP = 5000
+
+
 def fetch_account_emails(account: Dict[str, Any], folder: str, skip: int, top: int) -> Dict[str, Any]:
+    folder_name = normalize_folder_name(folder)
+    safe_skip = max(0, int(skip or 0))
+    safe_top = max(1, int(top or 20))
+    if folder_name == 'all' and safe_skip + safe_top > MAIL_ALL_FOLDER_MAX_WINDOW:
+        return {
+            'success': False,
+            'error': f'全部文件夹查询范围过大（skip + top 不能超过 {MAIL_ALL_FOLDER_MAX_WINDOW}）',
+            'code': 'PAGINATION_LIMIT_EXCEEDED',
+        }
+    if folder_name != 'all' and safe_skip > MAIL_SINGLE_FOLDER_MAX_SKIP:
+        return {
+            'success': False,
+            'error': f'分页偏移量 skip 不能超过 {MAIL_SINGLE_FOLDER_MAX_SKIP}',
+            'code': 'PAGINATION_LIMIT_EXCEEDED',
+        }
     if account.get('icloud_address'):
-        return fetch_icloud_isolated_emails(account, folder, skip, top)
+        return fetch_icloud_isolated_emails(account, folder, safe_skip, safe_top)
     if account.get('account_type') == 'freemail':
-        return fetch_freemail_account_emails(account, folder, skip, top)
+        result = fetch_freemail_account_emails(account, folder, safe_skip, safe_top)
+        if result.get('success') and not result.get('request_method'):
+            result = dict(result, request_method='freemail')
+        return result
     proxy_url = get_account_proxy_url(account)
     fallback_proxy_urls = get_account_proxy_failover_urls(account)
-    folder_name = normalize_folder_name(folder)
     if folder_name not in VALID_MAIL_FOLDERS:
         return {
             'success': False,
@@ -5233,8 +5461,6 @@ def fetch_account_emails(account: Dict[str, Any], folder: str, skip: int, top: i
         }
 
     if folder_name == 'all':
-        safe_skip = max(0, int(skip or 0))
-        safe_top = max(1, int(top or 20))
         per_folder_top = safe_skip + safe_top
         folder_jobs = ('inbox', 'junkemail')
         results = {}
@@ -5341,6 +5567,8 @@ def api_get_emails(email_addr):
     skip = parse_non_negative_int(request.args.get('skip', 0), 0)
     top = min(parse_non_negative_int(request.args.get('top', 20), 20), 50)
     result = fetch_account_emails(account, folder, skip, top)
+    if not result.get('success') and result.get('code') == 'PAGINATION_LIMIT_EXCEEDED':
+        return jsonify(result), 400
     return jsonify(result)
 
 
@@ -5792,11 +6020,24 @@ def api_get_email_detail(email_addr, message_id):
 
 
 def download_email_attachment_for_account(account, method, message_id, attachment_id, folder, proxy_url, fallback_proxy_urls, id_mode=''):
+    if account.get('account_type') == 'freemail':
+        return {
+            'success': False,
+            'error': build_error_payload(
+                'FREEMAIL_ATTACHMENT_UNSUPPORTED',
+                'Freemail 域名邮箱暂不支持下载附件',
+                'UnsupportedAccountTypeError',
+                400,
+                '',
+            ),
+        }
     if account.get('icloud_address'):
         checked = fetch_email_detail_for_account(account, message_id, method, folder, id_mode)
         if not checked.get('success'):
             return checked
     if account.get('account_type') == 'imap':
+        cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+        imap_kwargs = {'fallback_proxy_urls': cleaned_fallbacks} if cleaned_fallbacks else {}
         return download_email_attachment_imap_generic_result(
             account['email'],
             account.get('imap_password', ''),
@@ -5808,6 +6049,7 @@ def download_email_attachment_for_account(account, method, message_id, attachmen
             account.get('provider', 'custom'),
             proxy_url,
             preferred_id_mode=id_mode or 'uid',
+            **imap_kwargs,
         )
 
     if method == 'graph':
@@ -5836,11 +6078,19 @@ def download_email_attachment_for_account(account, method, message_id, attachmen
 
 
 def get_email_attachment_metadata_for_download(account, method, message_id, folder, proxy_url, fallback_proxy_urls, id_mode=''):
+    if account.get('account_type') == 'freemail':
+        return {
+            'success': False,
+            'error': 'Freemail 域名邮箱暂不支持下载附件',
+            'status_code': 400,
+        }
     if account.get('icloud_address'):
         checked = fetch_email_detail_for_account(account, message_id, method, folder, id_mode)
         if not checked.get('success'):
             return checked
     if account.get('account_type') == 'imap':
+        cleaned_fallbacks = _normalize_non_empty_fallback_proxies(fallback_proxy_urls)
+        imap_kwargs = {'fallback_proxy_urls': cleaned_fallbacks} if cleaned_fallbacks else {}
         detail_result = get_email_detail_imap_generic_result(
             account['email'],
             account.get('imap_password', ''),
@@ -5851,6 +6101,7 @@ def get_email_attachment_metadata_for_download(account, method, message_id, fold
             account.get('provider', 'custom'),
             proxy_url,
             preferred_id_mode=id_mode or 'uid',
+            **imap_kwargs,
         )
         if detail_result.get('success'):
             return {'success': True, 'attachments': detail_result.get('email', {}).get('attachments', [])}
@@ -6015,6 +6266,8 @@ def api_download_all_email_attachments(email_addr, message_id):
     account = get_account_by_email(email_addr)
     if not account:
         return jsonify({'success': False, 'error': '账号不存在'})
+    if account.get('account_type') == 'freemail':
+        return jsonify({'success': False, 'error': 'Freemail 域名邮箱暂不支持下载附件'}), 400
 
     method = request.args.get('method', 'graph')
     folder = normalize_folder_name(request.args.get('folder', 'inbox'))
@@ -6062,6 +6315,8 @@ def api_download_email_attachment(email_addr, message_id, attachment_id):
     account = get_account_by_email(email_addr)
     if not account:
         return jsonify({'success': False, 'error': '账号不存在'})
+    if account.get('account_type') == 'freemail':
+        return jsonify({'success': False, 'error': 'Freemail 域名邮箱暂不支持下载附件'}), 400
 
     method = request.args.get('method', 'graph')
     folder = normalize_folder_name(request.args.get('folder', 'inbox'))

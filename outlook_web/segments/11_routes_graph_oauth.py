@@ -44,6 +44,9 @@ GRAPH_OAUTH_TASKS: Dict[str, Dict[str, Any]] = {}
 GRAPH_OAUTH_TASKS_LOCK = threading.Lock()
 GRAPH_OAUTH_TASK_TTL_SECONDS = 300
 GRAPH_OAUTH_TASKS_MAX_ENTRIES = 500
+GRAPH_OAUTH_MAX_REDIRECT_HOPS = 15
+GRAPH_OAUTH_STREAM_HEARTBEAT_SECONDS = 15
+GRAPH_OAUTH_STREAM_MAX_SECONDS = 180
 GRAPH_OAUTH_DONE = object()
 
 
@@ -332,6 +335,8 @@ def extract_graph_refresh_token(
 
         auth_code = None
         for _ in range(15):
+            redirect_hops = 0
+            visited_redirects = set()
             while resp2.status_code in redirect_statuses:
                 raw_loc = resp2.headers.get("Location", "")
                 if not raw_loc:
@@ -341,6 +346,14 @@ def extract_graph_refresh_token(
                 if _is_oauth_redirect_target(loc, redirect_uri):
                     resp2 = make_light_response(loc)
                     break
+                redirect_hops += 1
+                if redirect_hops > GRAPH_OAUTH_MAX_REDIRECT_HOPS or loc in visited_redirects:
+                    return make_graph_oauth_response(
+                        False,
+                        "OAuth 重定向异常",
+                        f"重定向超过 {GRAPH_OAUTH_MAX_REDIRECT_HOPS} 跳或检测到循环跳转",
+                    )
+                visited_redirects.add(loc)
                 resp2 = session.get(loc, timeout=30, allow_redirects=False)
 
             current_url = getattr(resp2, "url", "") or ""
@@ -410,6 +423,8 @@ def extract_graph_refresh_token(
                     form_data["ucaccept"] = "Yes"
 
                 resp2 = session.post(form_action, data=form_data, timeout=30, allow_redirects=False)
+                form_redirect_hops = 0
+                form_visited_redirects = set()
                 while resp2.status_code in redirect_statuses:
                     raw_loc = resp2.headers.get("Location", "")
                     if not raw_loc:
@@ -418,6 +433,14 @@ def extract_graph_refresh_token(
                     if _is_oauth_redirect_target(loc, redirect_uri):
                         resp2 = make_light_response(loc)
                         break
+                    form_redirect_hops += 1
+                    if form_redirect_hops > GRAPH_OAUTH_MAX_REDIRECT_HOPS or loc in form_visited_redirects:
+                        return make_graph_oauth_response(
+                            False,
+                            "OAuth 重定向异常",
+                            f"表单提交后重定向超过 {GRAPH_OAUTH_MAX_REDIRECT_HOPS} 跳或检测到循环跳转",
+                        )
+                    form_visited_redirects.add(loc)
                     resp2 = session.get(loc, timeout=30, allow_redirects=False)
                 continue
 
@@ -712,40 +735,50 @@ def run_graph_oauth_task(account_id: int, output_queue: "queue.Queue[Dict[str, A
 
             client_id = str(result.get("client_id") or "").strip()
             refresh_token = str(result.get("refresh_token") or "").strip()
-            log(f"验证 {mode_label} refresh_token")
-            refresh_result = test_refresh_token(
-                client_id,
-                refresh_token,
-                proxy_url=auth_proxy_url,
-                authorization_type=mode,
+            existing_formal = get_db().execute(
+                'SELECT id FROM accounts WHERE LOWER(email) = LOWER(?) LIMIT 1',
+                (email,),
+            ).fetchone()
+            token_lock_cm = (
+                get_outlook_account_token_lock(int(existing_formal['id']))
+                if existing_formal is not None
+                else contextlib.nullcontext()
             )
-            try:
-                ok, error_msg, rotated_refresh_token, actual_channel = refresh_result[:4]
-                refresh_token_expires_in = refresh_result[4] if len(refresh_result) > 4 else result.get('refresh_token_expires_in')
-            except (TypeError, ValueError):
-                ok, error_msg, rotated_refresh_token = refresh_result
-                actual_channel = mode
-                refresh_token_expires_in = result.get('refresh_token_expires_in')
-            actual_channel = normalize_outlook_authorization_type(actual_channel)
-            if not ok:
-                emit({
-                    "type": "error",
-                    "success": False,
-                    "mode": mode,
-                    "message": f"{mode_label} refresh_token 验证失败",
-                    "details": graph_oauth_safe_details(error_msg),
-                })
-                emit({"type": "complete", "success": False})
-                return
+            with token_lock_cm:
+                log(f"验证 {mode_label} refresh_token")
+                refresh_result = test_refresh_token(
+                    client_id,
+                    refresh_token,
+                    proxy_url=auth_proxy_url,
+                    authorization_type=mode,
+                )
+                try:
+                    ok, error_msg, rotated_refresh_token, actual_channel = refresh_result[:4]
+                    refresh_token_expires_in = refresh_result[4] if len(refresh_result) > 4 else result.get('refresh_token_expires_in')
+                except (TypeError, ValueError):
+                    ok, error_msg, rotated_refresh_token = refresh_result
+                    actual_channel = mode
+                    refresh_token_expires_in = result.get('refresh_token_expires_in')
+                actual_channel = normalize_outlook_authorization_type(actual_channel)
+                if not ok:
+                    emit({
+                        "type": "error",
+                        "success": False,
+                        "mode": mode,
+                        "message": f"{mode_label} refresh_token 验证失败",
+                        "details": graph_oauth_safe_details(error_msg),
+                    })
+                    emit({"type": "complete", "success": False})
+                    return
 
-            token_to_save = rotated_refresh_token or refresh_token
-            save_result = save_graph_authorization_result(
-                upload_row,
-                client_id,
-                token_to_save,
-                refresh_token_expires_in=refresh_token_expires_in,
-                authorization_type=actual_channel or mode,
-            )
+                token_to_save = rotated_refresh_token or refresh_token
+                save_result = save_graph_authorization_result(
+                    upload_row,
+                    client_id,
+                    token_to_save,
+                    refresh_token_expires_in=refresh_token_expires_in,
+                    authorization_type=actual_channel or mode,
+                )
             emit({
                 "type": "success",
                 "success": True,
@@ -844,8 +877,25 @@ def api_graph_extract_token_stream(task_id: str):
         )
         worker.start()
 
+        started_at = time.monotonic()
         while True:
-            payload = output_queue.get()
+            elapsed = time.monotonic() - started_at
+            remaining = GRAPH_OAUTH_STREAM_MAX_SECONDS - elapsed
+            if remaining <= 0:
+                yield graph_oauth_sse({
+                    'type': 'error',
+                    'success': False,
+                    'message': '授权任务执行超时，请稍后重试',
+                })
+                yield graph_oauth_sse({'type': 'complete', 'success': False})
+                break
+            try:
+                payload = output_queue.get(timeout=min(GRAPH_OAUTH_STREAM_HEARTBEAT_SECONDS, remaining))
+            except queue.Empty:
+                if not worker.is_alive():
+                    break
+                yield ': keepalive\n\n'
+                continue
             if payload is GRAPH_OAUTH_DONE:
                 break
             yield graph_oauth_sse(payload)

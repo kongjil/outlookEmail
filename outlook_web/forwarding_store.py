@@ -4,7 +4,7 @@ import json
 import re
 import sqlite3
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from outlook_web.database import insert_id, is_postgres, table_info
 
@@ -85,6 +85,31 @@ def normalize_address(value):
     if not local or re.search(r'[\s<>,;*?\x00-\x1f]', local):
         raise ValueError('请输入单个完整邮箱地址，不支持通配符')
     return local + '@' + normalize_domain(domain)
+
+
+def normalize_wecom_url(value):
+    try:
+        parsed = urlparse(value)
+        query_params = parse_qs(parsed.query, keep_blank_values=True)
+        keys = query_params.get('key', [])
+        valid = (
+            parsed.scheme == 'https'
+            and parsed.hostname == 'qyapi.weixin.qq.com'
+            and parsed.port in (None, 443)
+            and not parsed.username
+            and not parsed.password
+            and not parsed.fragment
+            and parsed.path == '/cgi-bin/webhook/send'
+            and len(keys) == 1
+            and bool(re.fullmatch(r'[A-Za-z0-9_-]{1,128}', keys[0]))
+            and set(query_params.keys()) == {'key'}
+            and not re.search(r'\s', value)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError('企业微信 Webhook 必须是有效的 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=... 地址')
+    return f'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={keys[0]}'
 
 
 def normalize_feishu_url(value):
@@ -169,9 +194,7 @@ def merge_config(kind, draft, saved=None, validate=True):
     if kind == 'feishu':
         config['webhook_url'] = normalize_feishu_url(config['webhook_url'])
     if kind == 'wecom':
-        parsed = urlparse(config['webhook_url'])
-        if parsed.scheme != 'https' or not parsed.hostname:
-            raise ValueError('企业微信 Webhook 必须为有效 HTTPS 地址')
+        config['webhook_url'] = normalize_wecom_url(config['webhook_url'])
     return config
 
 
@@ -241,12 +264,14 @@ def init_schema(db, encrypt, decrypt):
             WHEN OLD.parent_id IS NOT NEW.parent_id BEGIN
             INSERT OR REPLACE INTO forwarding_account_boundaries
                 SELECT id, (julianday('now')-2440587.5)*86400.0 FROM accounts WHERE group_id IN
-                (WITH RECURSIVE tree(id) AS (SELECT NEW.id UNION ALL
+                (WITH RECURSIVE tree(id) AS (SELECT NEW.id UNION
                     SELECT g.id FROM groups g JOIN tree t ON g.parent_id=t.id) SELECT id FROM tree);
         END''',
     ]
     db.execute('SAVEPOINT forwarding_schema')
     try:
+        if not is_postgres(db):
+            db.execute('DROP TRIGGER IF EXISTS forwarding_group_moved')
         for statement in statements:
             db.execute(statement)
         if is_postgres(db):
@@ -550,7 +575,9 @@ def resolve_policy(db, *, account_id=None, worker_id=None, address=''):
         replay_requested_at = replay[0] if replay else 0
         scopes = [('account', int(account_id), '')]
         group_id = account['group_id']
-        while group_id:
+        visited_groups = set()
+        while group_id and group_id not in visited_groups:
+            visited_groups.add(group_id)
             group = db.execute('SELECT * FROM groups WHERE id=?', (group_id,)).fetchone()
             if not group:
                 break

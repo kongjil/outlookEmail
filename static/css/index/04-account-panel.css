@@ -233,10 +233,10 @@
             padding: 5px 10px;
             font-size: 12px;
             line-height: 1.2;
-            background-color: #ffffff;
-            border: 1px solid #d9dce3;
+            background-color: var(--skin-surface, #ffffff);
+            border: 1px solid var(--skin-border-strong, #d9dce3);
             border-radius: 999px;
-            color: #4b5563;
+            color: var(--skin-text-muted, #4b5563);
             cursor: pointer;
             transition: all 0.15s;
         }
@@ -244,17 +244,17 @@
         .toolbar-chip:hover,
         .sort-btn:hover,
         .provider-filter-btn:hover {
-            background-color: #f9fafb !important;
-            border-color: #c4c9d4 !important;
-            color: #111827 !important;
+            background-color: var(--skin-surface-hover, #f9fafb);
+            border-color: var(--skin-border-strong, #c4c9d4);
+            color: var(--skin-text, #111827);
         }
 
         .sort-btn.active,
         .provider-filter-btn.active {
-            background-color: #1a1a1a !important;
-            color: #ffffff !important;
-            border-color: #1a1a1a !important;
-            box-shadow: 0 6px 16px rgba(26, 26, 26, 0.16);
+            background-color: var(--skin-primary, #1a1a1a);
+            color: var(--skin-primary-text, #ffffff);
+            border-color: var(--skin-primary, #1a1a1a);
+            box-shadow: 0 6px 16px var(--skin-shadow, rgba(26, 26, 26, 0.16));
         }
 
         .account-list-options-row {

@@ -1,7 +1,13 @@
 """Native Freemail (Cloudflare domain email) management, mail adapter, domain rotation, and send routes."""
 
+from email.utils import getaddresses as _freemail_getaddresses
+
 from outlook_web.freemail_client import FreemailApiError, FreemailClient
-from outlook_web.freemail_store import FreemailStore, normalize_domain_list
+from outlook_web.freemail_store import FreemailStore, normalize_domain_list, normalize_root_zone, normalize_single_domain
+
+FREEMAIL_DELETE_BATCH_MAX = 500
+FREEMAIL_RANDOM_LENGTH_MIN = 4
+FREEMAIL_RANDOM_LENGTH_MAX = 32
 
 
 def freemail_store() -> FreemailStore:
@@ -24,9 +30,57 @@ def _freemail_payload() -> Dict[str, Any]:
     return data
 
 
+def _freemail_extract_recipient_addresses(raw_value: Any) -> set[str]:
+    addresses: set[str] = set()
+    if not raw_value:
+        return addresses
+    raw_items: List[str] = []
+    if isinstance(raw_value, str):
+        for part in re.split(r'[;\n]+', raw_value):
+            if part.strip():
+                raw_items.append(part.strip())
+    elif isinstance(raw_value, (list, tuple, set)):
+        for entry in raw_value:
+            if isinstance(entry, dict):
+                val = entry.get('address') or entry.get('email') or ''
+                if val:
+                    raw_items.append(str(val))
+            elif entry:
+                raw_items.append(str(entry))
+    if not raw_items:
+        return addresses
+    for _, parsed_addr in _freemail_getaddresses(raw_items):
+        cleaned = str(parsed_addr or '').strip().lower()
+        if '@' in cleaned:
+            addresses.add(cleaned)
+    return addresses
+
+
+def _freemail_detail_belongs_to_mailbox(detail: Dict[str, Any], mailbox_addr: str) -> bool:
+    target = str(mailbox_addr or '').strip().lower()
+    if not target or not isinstance(detail, dict):
+        return False
+    recipients: set[str] = set()
+    for field in ('to_addrs', 'to', 'mailbox', 'recipient', 'recipients'):
+        recipients.update(_freemail_extract_recipient_addresses(detail.get(field)))
+    return target in recipients
+
+
+def _freemail_parse_target_group_id(store: FreemailStore, raw_group_id: Any, fallback_group_id: Any) -> int:
+    if raw_group_id not in (None, ''):
+        validated = store._validate_group_id(raw_group_id)
+        if validated is None:
+            raise ValueError('绑定分组无效')
+        return validated
+    validated_fallback = store._validate_group_id(fallback_group_id or 1)
+    return validated_fallback if validated_fallback is not None else 1
+
+
 def _freemail_resolve_instance_for_address(email_addr: str, instance_id: Any = None) -> Dict[str, Any]:
     store = freemail_store()
     if instance_id not in (None, ''):
+        if isinstance(instance_id, bool):
+            raise ValueError('instance_id 无效')
         try:
             iid = int(instance_id)
         except (TypeError, ValueError):
@@ -43,17 +97,16 @@ def _freemail_resolve_instance_for_address(email_addr: str, instance_id: Any = N
             (normalized,),
         ).fetchone()
         if row and row['freemail_instance_id']:
-            inst = store.get_instance(int(row['freemail_instance_id']), include_secret=True)
-            if inst and inst.get('enabled'):
-                return inst
+            inst = store.get_instance(int(row['freemail_instance_id']), include_secret=False)
+            if inst is not None:
+                if not inst.get('enabled'):
+                    raise ValueError('该邮箱所属的 Freemail 实例已停用')
+                return store.require_instance(int(row['freemail_instance_id']), include_secret=True)
         inst = store.find_instance_for_email(normalized, include_catchall=False)
         if inst:
             return inst
 
-    instances = store.list_instances(include_disabled=False, include_secret=True)
-    if len(instances) == 1:
-        return instances[0]
-    raise ValueError('未找到匹配的已启用 Freemail 实例，请先在「域名邮箱」中配置实例')
+    raise ValueError('未找到匹配的已启用 Freemail 实例，请先在「域名邮箱」中配置实例或显式指定实例')
 
 
 def _format_freemail_list_item(item: Dict[str, Any], mailbox_addr: str) -> Dict[str, Any]:
@@ -95,11 +148,15 @@ def fetch_freemail_account_emails(account: Dict[str, Any], folder: str, skip: in
             'count': 0,
             'has_more': False,
             'method': 'Freemail API',
+            'request_method': 'freemail',
             'folder': 'junkemail',
         }
 
     store = freemail_store()
-    instance = store.resolve_instance_for_account(account)
+    try:
+        instance = store.resolve_instance_for_account(account)
+    except ValueError as exc:
+        return {'success': False, 'error': str(exc), 'method': 'Freemail API'}
     if not instance:
         return {'success': False, 'error': '未找到可用的 Freemail 实例或实例已停用'}
 
@@ -122,6 +179,7 @@ def fetch_freemail_account_emails(account: Dict[str, Any], folder: str, skip: in
         'count': len(sliced),
         'has_more': len(formatted_all) > safe_skip + safe_top,
         'method': 'Freemail API',
+        'request_method': 'freemail',
         'folder': folder_name,
     }
 
@@ -129,7 +187,10 @@ def fetch_freemail_account_emails(account: Dict[str, Any], folder: str, skip: in
 def fetch_freemail_account_email_detail(account: Dict[str, Any], message_id: Any) -> Dict[str, Any]:
     """Unified mail detail fetcher for Freemail accounts."""
     store = freemail_store()
-    instance = store.resolve_instance_for_account(account)
+    try:
+        instance = store.resolve_instance_for_account(account)
+    except ValueError as exc:
+        return {'success': False, 'error': str(exc), 'method': 'Freemail API'}
     if not instance:
         return {'success': False, 'error': '未找到可用的 Freemail 实例或实例已停用'}
 
@@ -139,6 +200,9 @@ def fetch_freemail_account_email_detail(account: Dict[str, Any], message_id: Any
         detail = client.get_email_detail(message_id)
     except FreemailApiError as exc:
         return {'success': False, 'error': str(exc), 'method': 'Freemail API'}
+
+    if not _freemail_detail_belongs_to_mailbox(detail, mailbox_addr):
+        return {'success': False, 'error': '邮件不存在或无权访问', 'method': 'Freemail API'}
 
     html_body = str(detail.get('html_content') or '')
     text_body = str(detail.get('content') or '')
@@ -166,10 +230,14 @@ def fetch_freemail_account_email_detail(account: Dict[str, Any], message_id: Any
 def delete_freemail_account_emails(account: Dict[str, Any], items: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Delete one or more Freemail messages via remote API."""
     store = freemail_store()
-    instance = store.resolve_instance_for_account(account)
+    try:
+        instance = store.resolve_instance_for_account(account)
+    except ValueError as exc:
+        return {'success': False, 'error': str(exc), 'success_count': 0, 'failed_count': len(items)}
     if not instance:
         return {'success': False, 'error': '未找到可用的 Freemail 实例或实例已停用', 'success_count': 0, 'failed_count': len(items)}
 
+    mailbox_addr = str(account.get('email') or '').strip().lower()
     client = freemail_client_for_instance(instance)
     success_count = 0
     failed_ids: List[str] = []
@@ -179,6 +247,11 @@ def delete_freemail_account_emails(account: Dict[str, Any], items: List[Dict[str
         if not msg_id:
             continue
         try:
+            detail = client.get_email_detail(msg_id)
+            if not _freemail_detail_belongs_to_mailbox(detail, mailbox_addr):
+                failed_ids.append(msg_id)
+                errors.append('邮件不存在或无权删除非当前邮箱邮件')
+                continue
             client.delete_email(msg_id)
             success_count += 1
         except FreemailApiError as exc:
@@ -196,11 +269,19 @@ def delete_freemail_account_emails(account: Dict[str, Any], items: List[Dict[str
 
 def fetch_freemail_raw_email(account: Dict[str, Any], message_id: Any) -> Optional[str]:
     store = freemail_store()
-    instance = store.resolve_instance_for_account(account)
+    try:
+        instance = store.resolve_instance_for_account(account)
+    except ValueError:
+        return None
     if not instance:
         return None
+    mailbox_addr = str(account.get('email') or '').strip().lower()
     try:
-        return freemail_client_for_instance(instance).download_raw_email(message_id)
+        client = freemail_client_for_instance(instance)
+        detail = client.get_email_detail(message_id)
+        if not _freemail_detail_belongs_to_mailbox(detail, mailbox_addr):
+            return None
+        return client.download_raw_email(message_id)
     except FreemailApiError:
         return None
 
@@ -292,6 +373,8 @@ def api_freemail_test_instance(instance_id):
     store = freemail_store()
     try:
         inst = store.require_instance(instance_id, include_secret=True)
+        if not inst.get('enabled'):
+            return jsonify({'success': False, 'error': '该 Freemail 实例已停用'}), 400
         client = freemail_client_for_instance(inst)
         session_info = client.get_session()
         domains = client.get_domains()
@@ -333,6 +416,8 @@ def api_freemail_instance_domains(instance_id):
     store = freemail_store()
     try:
         inst = store.require_instance(instance_id, include_secret=True)
+        if not inst.get('enabled'):
+            return jsonify({'success': False, 'error': '该 Freemail 实例已停用'}), 400
         client = freemail_client_for_instance(inst)
         updated_inst = _refresh_instance_domains_quietly(store, instance_id, client)
         return jsonify({
@@ -364,13 +449,14 @@ def api_freemail_sync_instance(instance_id):
         inst = store.require_instance(instance_id, include_secret=True)
         if not inst.get('enabled'):
             return jsonify({'success': False, 'error': '该 Freemail 实例已停用'}), 400
+        target_group_id = _freemail_parse_target_group_id(store, data.get('group_id'), inst.get('group_id'))
         client = freemail_client_for_instance(inst)
 
         domains = client.get_domains()
         root_zone = inst.get('root_zone', '')
         try:
             md = client.list_mail_domains()
-            root_zone = str(md.get('rootZone') or root_zone).strip().lower()
+            root_zone = normalize_root_zone(md.get('rootZone') or root_zone, strict=False)
         except FreemailApiError:
             pass
 
@@ -388,8 +474,7 @@ def api_freemail_sync_instance(instance_id):
             if len(items) < page_size or (remote_total and len(collected) >= remote_total):
                 break
 
-        target_group_id = data.get('group_id') or inst.get('group_id') or 1
-        summary = store.upsert_synced_mailboxes(inst, collected, group_id=int(target_group_id))
+        summary = store.upsert_synced_mailboxes(inst, collected, group_id=target_group_id)
         msg = (
             f"同步完成（{pages_fetched} 页，拉取 {len(collected)} / 远端 {remote_total}）："
             f"新增 {summary['added']}，更新 {summary['updated']}，跳过 {summary['skipped']}"
@@ -432,6 +517,7 @@ def api_freemail_create_mailbox(instance_id):
         inst = store.require_instance(instance_id, include_secret=True)
         if not inst.get('enabled'):
             return jsonify({'success': False, 'error': '该 Freemail 实例已停用'}), 400
+        target_group_id = _freemail_parse_target_group_id(store, data.get('group_id'), inst.get('group_id'))
         client = freemail_client_for_instance(inst)
 
         domains = client.get_domains()
@@ -449,14 +535,18 @@ def api_freemail_create_mailbox(instance_id):
         if local_part:
             created = client.create_custom_mailbox(local_part, domain_index=domain_index)
         else:
-            length = int(data.get('length') or 0)
+            raw_len = data.get('length') or 0
+            if isinstance(raw_len, bool):
+                raise ValueError('length 参数无效')
+            length = int(raw_len)
+            if length != 0 and not (FREEMAIL_RANDOM_LENGTH_MIN <= length <= FREEMAIL_RANDOM_LENGTH_MAX):
+                raise ValueError(f'随机前缀长度须为 0 或 {FREEMAIL_RANDOM_LENGTH_MIN}-{FREEMAIL_RANDOM_LENGTH_MAX}')
             created = client.generate_random_mailbox(domain_index=domain_index, length=length)
 
         email_addr = str(created.get('email') or '').strip().lower()
         if not email_addr or '@' not in email_addr:
             return jsonify({'success': False, 'error': 'Freemail 未返回有效邮箱地址'}), 502
 
-        target_group_id = int(data.get('group_id') or inst.get('group_id') or 1)
         remark = sanitize_input(str(data.get('remark') or '').strip(), max_length=300)
         summary = store.upsert_synced_mailboxes(
             inst,
@@ -491,13 +581,14 @@ def api_freemail_generate_batch(instance_id):
         client = freemail_client_for_instance(inst)
 
         mode = str(data.get('mode') or 'single').strip().lower()
-        target_group_id = int(data.get('group_id') or inst.get('group_id') or 1)
+        target_group_id = _freemail_parse_target_group_id(store, data.get('group_id'), inst.get('group_id'))
         remark = sanitize_input(str(data.get('remark') or '').strip(), max_length=300)
         domains = client.get_domains()
         if not domains:
             return jsonify({'success': False, 'error': 'Freemail 实例没有可用域名'}), 400
 
         created_emails: List[str] = []
+        partial_error: Optional[FreemailApiError] = None
         if mode == 'all':
             count_per_domain = max(1, min(20, int(data.get('count_per_domain') or data.get('count') or 3)))
             res = client.generate_batch_all_domains(count_per_domain=count_per_domain)
@@ -509,7 +600,12 @@ def api_freemail_generate_batch(instance_id):
             ]
         else:
             count = max(1, min(50, int(data.get('count') or 5)))
-            length = int(data.get('length') or 0)
+            raw_len = data.get('length') or 0
+            if isinstance(raw_len, bool):
+                raise ValueError('length 参数无效')
+            length = int(raw_len)
+            if length != 0 and not (FREEMAIL_RANDOM_LENGTH_MIN <= length <= FREEMAIL_RANDOM_LENGTH_MAX):
+                raise ValueError(f'随机前缀长度须为 0 或 {FREEMAIL_RANDOM_LENGTH_MIN}-{FREEMAIL_RANDOM_LENGTH_MAX}')
             requested_domain = str(data.get('domain') or '').strip().lower()
             if requested_domain:
                 if requested_domain not in domains:
@@ -517,11 +613,32 @@ def api_freemail_generate_batch(instance_id):
                 domain_index = domains.index(requested_domain)
             else:
                 domain_index = 0
-            for _ in range(count):
-                item = client.generate_random_mailbox(domain_index=domain_index, length=length)
-                addr = str(item.get('email') or '').strip().lower()
-                if addr and '@' in addr:
-                    created_emails.append(addr)
+            try:
+                for _ in range(count):
+                    item = client.generate_random_mailbox(domain_index=domain_index, length=length)
+                    addr = str(item.get('email') or '').strip().lower()
+                    if addr and '@' in addr:
+                        created_emails.append(addr)
+            except FreemailApiError as exc:
+                partial_error = exc
+            finally:
+                if partial_error is not None and created_emails:
+                    store.upsert_synced_mailboxes(
+                        inst,
+                        [{'address': addr, 'remark': remark} for addr in created_emails],
+                        group_id=target_group_id,
+                    )
+                    store.update_instance_metadata(instance_id, domains=domains)
+
+        if partial_error is not None:
+            status_code = partial_error.status_code if 400 <= partial_error.status_code < 600 else 502
+            return jsonify({
+                'success': False,
+                'error': str(partial_error),
+                'emails': created_emails,
+                'total': len(created_emails),
+                'group_id': target_group_id,
+            }), status_code
 
         summary = store.upsert_synced_mailboxes(
             inst,
@@ -557,20 +674,46 @@ def api_freemail_delete_mailboxes(instance_id):
     try:
         data = _freemail_payload()
         inst = store.require_instance(instance_id, include_secret=True)
+        if not inst.get('enabled'):
+            return jsonify({'success': False, 'error': '该 Freemail 实例已停用'}), 400
         raw_addresses = data.get('addresses') or []
         if isinstance(raw_addresses, str):
             raw_addresses = [line.strip() for line in raw_addresses.splitlines() if line.strip()]
         if not isinstance(raw_addresses, list) or not raw_addresses:
             return jsonify({'success': False, 'error': '请提供要删除的邮箱地址列表'}), 400
-        addresses = [str(a or '').strip().lower() for a in raw_addresses if str(a or '').strip()]
+        addresses = list(dict.fromkeys(str(a or '').strip().lower() for a in raw_addresses if str(a or '').strip()))
+        if not addresses:
+            return jsonify({'success': False, 'error': '请提供有效的邮箱地址列表'}), 400
+        if len(addresses) > FREEMAIL_DELETE_BATCH_MAX:
+            return jsonify({'success': False, 'error': f'单次最多删除 {FREEMAIL_DELETE_BATCH_MAX} 个邮箱地址'}), 400
         delete_remote = bool(data.get('delete_remote', False))
 
-        remote_result = {'success_count': 0, 'fail_count': 0}
+        remote_result = {'success_count': 0, 'fail_count': 0, 'results': []}
+        local_delete_targets = list(addresses)
         if delete_remote:
             client = freemail_client_for_instance(inst)
             remote_result = client.batch_delete_mailboxes(addresses)
+            remote_fail_count = int(remote_result.get('fail_count') or 0)
+            if remote_fail_count > 0:
+                confirmed_targets: List[str] = []
+                for entry in remote_result.get('results') or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    addr_item = str(entry.get('address') or entry.get('email') or '').strip().lower()
+                    if not addr_item:
+                        continue
+                    err_text = str(entry.get('error') or entry.get('message') or '').lower()
+                    status_val = entry.get('status') or entry.get('status_code') or entry.get('code')
+                    if (
+                        entry.get('success') is True
+                        or status_val == 404
+                        or 'not found' in err_text
+                        or '不存在' in err_text
+                    ):
+                        confirmed_targets.append(addr_item)
+                local_delete_targets = confirmed_targets
 
-        local_removed = store.remove_local_mailboxes(instance_id, addresses)
+        local_removed = store.remove_local_mailboxes(instance_id, local_delete_targets)
         updated_inst = store.require_instance(instance_id)
         log_audit(
             'delete',
@@ -600,14 +743,27 @@ def api_freemail_list_mail_domains(instance_id):
     store = freemail_store()
     try:
         inst = store.require_instance(instance_id, include_secret=True)
+        if not inst.get('enabled'):
+            return jsonify({'success': False, 'error': '该 Freemail 实例已停用'}), 400
         client = freemail_client_for_instance(inst)
         data = client.list_mail_domains()
-        root_zone = str(data.get('rootZone') or '').strip().lower()
+        root_zone = normalize_root_zone(data.get('rootZone') or '', strict=False)
+        raw_items = data.get('items') if isinstance(data.get('items'), list) else []
+        safe_items: List[Dict[str, Any]] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            safe_dom = normalize_single_domain(entry.get('domain'), allow_wildcard=False)
+            if not safe_dom:
+                continue
+            safe_entry = dict(entry)
+            safe_entry['domain'] = safe_dom
+            safe_items.append(safe_entry)
         updated_inst = store.update_instance_metadata(instance_id, root_zone=root_zone)
         return jsonify({
             'success': True,
             'root_zone': root_zone,
-            'items': data.get('items') or [],
+            'items': safe_items,
             'instance': updated_inst,
         })
     except ValueError as exc:
@@ -629,6 +785,8 @@ def api_freemail_mail_domain_action(instance_id, action):
         if not isinstance(data, dict):
             raise ValueError('请求体必须为 JSON 对象')
         inst = store.require_instance(instance_id, include_secret=True)
+        if not inst.get('enabled'):
+            return jsonify({'success': False, 'error': '该 Freemail 实例已停用'}), 400
         client = freemail_client_for_instance(inst)
 
         if action == 'manual':
@@ -774,14 +932,26 @@ def api_external_freemail_generate():
     store = freemail_store()
     raw_instance_id = data.get('instance_id')
     if raw_instance_id not in (None, ''):
+        if isinstance(raw_instance_id, bool):
+            return jsonify({'success': False, 'error': 'instance_id 无效'}), 400
         try:
-            inst = store.get_instance(int(raw_instance_id), include_secret=True)
+            inst_meta = store.get_instance(int(raw_instance_id), include_secret=False)
         except (TypeError, ValueError):
             return jsonify({'success': False, 'error': 'instance_id 无效'}), 400
-        if not inst or not inst.get('enabled'):
+        if not inst_meta or not inst_meta.get('enabled'):
             return jsonify({'success': False, 'error': 'Freemail 实例不存在或已停用'}), 404
+        if not is_group_allowed_for_external_api(inst_meta.get('group_id') or 1, policy):
+            return jsonify({
+                'success': False,
+                'error': '该 Freemail 实例所属分组未授权给当前 API Key',
+                'code': 'EXTERNAL_API_SCOPE_DENIED',
+            }), 403
+        try:
+            inst = store.require_instance(int(inst_meta['id']), include_secret=True)
+        except ValueError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 502
     else:
-        enabled_instances = store.list_instances(include_disabled=False, include_secret=True)
+        enabled_instances = store.list_instances(include_disabled=False, include_secret=False)
         allowed_instances = [
             item for item in enabled_instances
             if is_group_allowed_for_external_api(item.get('group_id') or 1, policy)
@@ -792,9 +962,15 @@ def api_external_freemail_generate():
                 'error': '没有对该 API Key 授权的可用 Freemail 实例',
                 'code': 'EXTERNAL_API_SCOPE_DENIED',
             }), 403
-        inst = allowed_instances[0]
+        try:
+            inst = store.require_instance(int(allowed_instances[0]['id']), include_secret=True)
+        except ValueError as exc:
+            return jsonify({'success': False, 'error': str(exc)}), 502
 
-    target_group_id = int(data.get('group_id') or inst.get('group_id') or 1)
+    try:
+        target_group_id = _freemail_parse_target_group_id(store, data.get('group_id'), inst.get('group_id'))
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
     if not is_group_allowed_for_external_api(target_group_id, policy):
         return jsonify({
             'success': False,
@@ -802,11 +978,20 @@ def api_external_freemail_generate():
             'code': 'EXTERNAL_API_SCOPE_DENIED',
         }), 403
 
+    raw_count = data.get('count')
+    raw_length = data.get('length')
+    if isinstance(raw_count, bool) or isinstance(raw_length, bool):
+        return jsonify({'success': False, 'error': 'count 或 length 参数无效'}), 400
     try:
-        count = max(1, min(20, int(data.get('count') or 1)))
-        length = int(data.get('length') or 0)
+        count = max(1, min(20, int(raw_count or 1)))
+        length = int(raw_length or 0)
     except (TypeError, ValueError):
         return jsonify({'success': False, 'error': 'count 或 length 参数无效'}), 400
+    if length != 0 and not (FREEMAIL_RANDOM_LENGTH_MIN <= length <= FREEMAIL_RANDOM_LENGTH_MAX):
+        return jsonify({
+            'success': False,
+            'error': f'length 必须为 0 或在 {FREEMAIL_RANDOM_LENGTH_MIN}-{FREEMAIL_RANDOM_LENGTH_MAX} 之间',
+        }), 400
 
     requested_domain = str(data.get('domain') or '').strip().lower()
     local_part = str(data.get('local') or '').strip().lower()
@@ -843,22 +1028,58 @@ def api_external_freemail_generate():
             chosen_domain = allowed_domains[0]
 
         domain_index = domains.index(chosen_domain)
+        remark = sanitize_input(str(data.get('remark') or '').strip(), max_length=300)
         created_emails: List[str] = []
-        if local_part:
-            res = client.create_custom_mailbox(local_part, domain_index=domain_index)
-            addr = str(res.get('email') or '').strip().lower()
-            if addr:
-                created_emails.append(addr)
-        else:
-            for _ in range(count):
-                res = client.generate_random_mailbox(domain_index=domain_index, length=length)
+        partial_error: Optional[FreemailApiError] = None
+        disallowed_addr: Optional[str] = None
+        try:
+            if local_part:
+                res = client.create_custom_mailbox(local_part, domain_index=domain_index)
                 addr = str(res.get('email') or '').strip().lower()
                 if addr:
+                    if not is_email_suffix_allowed_for_external_api(addr, policy):
+                        disallowed_addr = addr
+                    else:
+                        created_emails.append(addr)
+            else:
+                for _ in range(count):
+                    res = client.generate_random_mailbox(domain_index=domain_index, length=length)
+                    addr = str(res.get('email') or '').strip().lower()
+                    if not addr:
+                        continue
+                    if not is_email_suffix_allowed_for_external_api(addr, policy):
+                        disallowed_addr = addr
+                        break
                     created_emails.append(addr)
+        except FreemailApiError as exc:
+            partial_error = exc
+        finally:
+            if created_emails:
+                store.upsert_synced_mailboxes(
+                    inst,
+                    [{'address': a, 'remark': remark} for a in created_emails],
+                    group_id=target_group_id,
+                )
+            store.update_instance_metadata(inst['id'], domains=domains)
 
-        remark = sanitize_input(str(data.get('remark') or '').strip(), max_length=300)
-        store.upsert_synced_mailboxes(inst, [{'address': a, 'remark': remark} for a in created_emails], group_id=target_group_id)
-        store.update_instance_metadata(inst['id'], domains=domains)
+        if disallowed_addr is not None:
+            return jsonify({
+                'success': False,
+                'error': f'远端返回的邮箱地址 {disallowed_addr} 不符合当前 API Key 允许调用的后缀白名单',
+                'code': 'EXTERNAL_API_SCOPE_DENIED',
+                'emails': created_emails,
+                'total': len(created_emails),
+            }), 403
+        if partial_error is not None:
+            status_code = partial_error.status_code if 400 <= partial_error.status_code < 600 else 502
+            return jsonify({
+                'success': False,
+                'error': str(partial_error),
+                'emails': created_emails,
+                'total': len(created_emails),
+                'domain': chosen_domain,
+                'group_id': target_group_id,
+            }), status_code
         return jsonify({
             'success': True,
             'emails': created_emails,

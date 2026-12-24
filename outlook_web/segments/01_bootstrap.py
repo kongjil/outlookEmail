@@ -1353,7 +1353,7 @@ def get_db():
     """获取数据库连接"""
     db = getattr(g, '_database', None)
     if db is None:
-        db = g._database = connect_database(DATABASE, timeout=30, busy_timeout=10000)
+        db = g._database = connect_database(DATABASE, timeout=30, busy_timeout=15000)
         if not is_postgres(db):
             db.create_function('PY_CASEFOLD', 1, lambda s: str(s).casefold() if s is not None else '')
     return db
@@ -1449,7 +1449,7 @@ def normalize_group_sort_orders_on_startup(cursor) -> None:
 
 def init_db():
     """初始化数据库"""
-    conn = connect_database(DATABASE, timeout=30, busy_timeout=10000, rows=False)
+    conn = connect_database(DATABASE, timeout=30, busy_timeout=15000, rows=False)
     try:
         if is_postgres(conn):
             conn.execute('BEGIN IMMEDIATE')
@@ -1812,6 +1812,7 @@ def init_db_schema(conn):
         CREATE TABLE IF NOT EXISTS email_share_links (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             account_id INTEGER NOT NULL,
+            target_email TEXT NOT NULL DEFAULT '',
             token_hash TEXT UNIQUE NOT NULL,
             token_encrypted TEXT NOT NULL,
             access_code_hash TEXT,
@@ -1821,6 +1822,8 @@ def init_db_schema(conn):
             max_email_count INTEGER CHECK (
                 max_email_count IS NULL OR (max_email_count BETWEEN 1 AND 50)
             ),
+            junk_floor_at TEXT,
+            junk_floor_ids TEXT NOT NULL DEFAULT '[]',
             revoked_at TIMESTAMP,
             last_accessed_at TIMESTAMP,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -1843,6 +1846,12 @@ def init_db_schema(conn):
         cursor.execute('ALTER TABLE email_share_links ADD COLUMN access_code_hash TEXT')
     if 'allow_actions' not in email_share_columns:
         cursor.execute('ALTER TABLE email_share_links ADD COLUMN allow_actions INTEGER NOT NULL DEFAULT 0')
+    if 'target_email' not in email_share_columns:
+        cursor.execute("ALTER TABLE email_share_links ADD COLUMN target_email TEXT NOT NULL DEFAULT ''")
+    if 'junk_floor_at' not in email_share_columns:
+        cursor.execute('ALTER TABLE email_share_links ADD COLUMN junk_floor_at TEXT')
+    if 'junk_floor_ids' not in email_share_columns:
+        cursor.execute("ALTER TABLE email_share_links ADD COLUMN junk_floor_ids TEXT NOT NULL DEFAULT '[]'")
 
     # 创建审计日志表
     cursor.execute('''
@@ -2834,19 +2843,45 @@ def backfill_retained_normal_mail_received_at_sort(conn) -> int:
     )
     return len(updates)
 
+ENCRYPTED_SETTING_KEYS = (
+    'external_api_key',
+    'gptmail_api_key',
+    'duckmail_api_key',
+    'cloudflare_admin_password',
+    'smtp_password',
+    'telegram_bot_token',
+    'wecom_webhook_url',
+    'webdav_backup_password',
+    'cloudflare_ai_username_api_key',
+    'feishu_webhook_url',
+    'feishu_sign_secret',
+)
+
+
 def migrate_sensitive_data(conn):
     """迁移现有明文敏感数据为加密数据"""
     cursor = conn.cursor()
 
-    # 获取所有账号
-    cursor.execute('SELECT id, password, refresh_token FROM accounts')
+    # 获取所有账号（包含 imap_password）
+    account_columns = [col[1] for col in table_info(cursor, 'accounts')]
+    has_imap_password = 'imap_password' in account_columns
+    if has_imap_password:
+        cursor.execute('SELECT id, password, refresh_token, imap_password FROM accounts')
+    else:
+        cursor.execute('SELECT id, password, refresh_token FROM accounts')
     accounts = cursor.fetchall()
 
     migrated_count = 0
-    for account_id, password, refresh_token in accounts:
+    for row in accounts:
+        if has_imap_password:
+            account_id, password, refresh_token, imap_password = row
+        else:
+            account_id, password, refresh_token = row
+            imap_password = ''
         needs_update = False
         new_password = password
         new_refresh_token = refresh_token
+        new_imap_password = imap_password
 
         # 检查并加密 password
         if password and not is_encrypted(password):
@@ -2858,17 +2893,55 @@ def migrate_sensitive_data(conn):
             new_refresh_token = encrypt_data(refresh_token)
             needs_update = True
 
+        # 检查并加密 imap_password
+        if has_imap_password and imap_password and not is_encrypted(imap_password):
+            new_imap_password = encrypt_data(imap_password)
+            needs_update = True
+
         # 更新数据库
         if needs_update:
-            cursor.execute('''
-                UPDATE accounts
-                SET password = ?, refresh_token = ?
-                WHERE id = ?
-            ''', (new_password, new_refresh_token, account_id))
+            if has_imap_password:
+                cursor.execute('''
+                    UPDATE accounts
+                    SET password = ?, refresh_token = ?, imap_password = ?
+                    WHERE id = ?
+                ''', (new_password, new_refresh_token, new_imap_password, account_id))
+            else:
+                cursor.execute('''
+                    UPDATE accounts
+                    SET password = ?, refresh_token = ?
+                    WHERE id = ?
+                ''', (new_password, new_refresh_token, account_id))
             migrated_count += 1
 
-    if migrated_count > 0:
-        print(f"已迁移 {migrated_count} 个账号的敏感数据为加密存储")
+    # 迁移敏感 settings 明文为加密存储
+    placeholders = ','.join(['?'] * len(ENCRYPTED_SETTING_KEYS))
+    cursor.execute(f'SELECT key, value FROM settings WHERE key IN ({placeholders})', ENCRYPTED_SETTING_KEYS)
+    migrated_settings = 0
+    for setting_key, setting_val in cursor.fetchall():
+        if setting_val and isinstance(setting_val, str) and not is_encrypted(setting_val):
+            cursor.execute(
+                'UPDATE settings SET value = ?, updated_at = CURRENT_TIMESTAMP WHERE key = ?',
+                (encrypt_data(setting_val), setting_key),
+            )
+            migrated_settings += 1
+
+    # 迁移 external_api_keys 明文为加密存储
+    migrated_keys = 0
+    if table_info(cursor, 'external_api_keys'):
+        cursor.execute('SELECT id, api_key FROM external_api_keys')
+        for key_id, raw_key in cursor.fetchall():
+            if raw_key and isinstance(raw_key, str) and not is_encrypted(raw_key):
+                cursor.execute(
+                    'UPDATE external_api_keys SET api_key = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                    (encrypt_data(raw_key), key_id),
+                )
+                migrated_keys += 1
+
+    if migrated_count > 0 or migrated_settings > 0 or migrated_keys > 0:
+        print(
+            f"已迁移敏感数据为加密存储：账号 {migrated_count} 条，系统设置 {migrated_settings} 项，多 API Key {migrated_keys} 条"
+        )
 
 
 # ==================== 应用初始化 ====================
@@ -2935,14 +3008,20 @@ def set_setting_encrypted(key: str, value: str) -> bool:
     return set_setting(key, normalized)
 
 
-def get_setting_decrypted(key: str, default: str = '') -> str:
+def get_setting_decrypted(key: str, default: Any = '') -> Any:
     value = get_setting(key, default)
-    if not value:
+    if not value or not isinstance(value, str):
+        return value
+    if not is_encrypted(value):
         return value
     try:
         return decrypt_data(value)
-    except Exception:
-        return value
+    except Exception as exc:
+        try:
+            app.logger.warning('解密系统设置 %s 失败: %s', key, sanitize_error_details(str(exc)))
+        except Exception:
+            pass
+        return ''
 
 
 def is_valid_app_timezone_name(value: str) -> bool:
@@ -3631,15 +3710,19 @@ def install_uploaded_skin_file(uploaded_file) -> Dict[str, Any]:
         return install_skin_from_directory(package_dir, SKIN_SOURCE_UPLOAD)
 
 
-def is_disallowed_ssrf_host(hostname: str) -> bool:
-    host = str(hostname or '').strip().lower().rstrip('.')
-    if not host:
-        return True
-    if host in {'localhost', 'localhost.localdomain'} or host.endswith('.localhost') or host.endswith('.local'):
-        return True
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
+def _allow_private_ssrf_urls() -> bool:
+    return str(os.getenv('OUTLOOK_ALLOW_PRIVATE_URLS', '') or '').strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+_FAKE_IP_BENCHMARK_NET = ipaddress.ip_network('198.18.0.0/15')
+
+
+def _is_non_public_ip(ip_obj, *, allow_fake_ip_range: bool = False) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if allow_fake_ip_range and isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _FAKE_IP_BENCHMARK_NET:
+        # Clash / Mihomo / sing-box 等透明代理 TUN Fake-IP 模式将公网域名解析到 RFC 2544 198.18.0.0/15；
+        # 仅在域名 DNS 解析结果中豁免该段，字面量 IP 仍禁止，所有真实内网/回环/元数据/CGNAT 段仍严格拦截。
         return False
     return (
         ip_obj.is_loopback
@@ -3648,7 +3731,93 @@ def is_disallowed_ssrf_host(hostname: str) -> bool:
         or ip_obj.is_unspecified
         or ip_obj.is_multicast
         or ip_obj.is_reserved
+        or not ip_obj.is_global
     )
+
+
+def _parse_nonstandard_ipv4(host: str):
+    """识别 127.1、0177.0.0.1、2130706433、0x7f000001 等非标准 IPv4 字面量。"""
+    parts = host.split('.')
+    if not (1 <= len(parts) <= 4):
+        return None
+    nums: List[int] = []
+    for part in parts:
+        if not part:
+            return None
+        if re.fullmatch(r'0x[0-9a-f]+', part, re.IGNORECASE):
+            val = int(part, 16)
+        elif re.fullmatch(r'0[0-7]+', part):
+            val = int(part, 8)
+        elif re.fullmatch(r'[0-9]+', part):
+            val = int(part, 10)
+        else:
+            return None
+        if val < 0:
+            return None
+        nums.append(val)
+
+    try:
+        if len(nums) == 1:
+            if nums[0] > 0xFFFFFFFF:
+                return None
+            return ipaddress.IPv4Address(nums[0])
+        if len(nums) == 2:
+            if nums[0] > 0xFF or nums[1] > 0xFFFFFF:
+                return None
+            return ipaddress.IPv4Address((nums[0] << 24) | nums[1])
+        if len(nums) == 3:
+            if nums[0] > 0xFF or nums[1] > 0xFF or nums[2] > 0xFFFF:
+                return None
+            return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | nums[2])
+        if any(n > 0xFF for n in nums):
+            return None
+        return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3])
+    except ValueError:
+        return None
+
+
+def is_disallowed_ssrf_host(hostname: str) -> bool:
+    if _allow_private_ssrf_urls():
+        return False
+    host = str(hostname or '').strip().lower().rstrip('.')
+    if host.startswith('[') and host.endswith(']'):
+        host = host[1:-1].strip()
+    if '%' in host:
+        host = host.split('%', 1)[0].strip()
+    if not host:
+        return True
+    if host in {'localhost', 'localhost.localdomain'} or host.endswith('.localhost') or host.endswith('.local'):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        return _is_non_public_ip(ip_obj)
+    except ValueError:
+        pass
+
+    nonstandard_ip = _parse_nonstandard_ipv4(host)
+    if nonstandard_ip is not None:
+        return _is_non_public_ip(nonstandard_ip)
+
+    try:
+        addr_infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, OSError):
+        # 离线或测试虚拟域名（如 freemail.test）解析失败时不误拦截
+        return False
+
+    for info in addr_infos:
+        sockaddr = info[4] if len(info) > 4 else None
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0] or '').split('%', 1)[0].strip()
+        if not raw_ip:
+            continue
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_non_public_ip(resolved_ip, allow_fake_ip_range=True):
+            return True
+    return False
 
 
 def normalize_git_skin_url(value: str) -> str:
@@ -3685,7 +3854,7 @@ def install_git_skin_package(git_url: str, git_ref: str = '', expected_skin_id: 
 
     with tempfile.TemporaryDirectory(prefix='outlook-skin-git-') as temp_root:
         repo_dir = Path(temp_root) / 'repo'
-        command = ['git', '-c', 'protocol.file.allow=never', 'clone', '--depth', '1']
+        command = ['git', '-c', 'protocol.file.allow=never', '-c', 'http.followRedirects=false', 'clone', '--depth', '1']
         if normalized_ref:
             command.extend(['--branch', normalized_ref])
         command.extend(['--', normalized_url, str(repo_dir)])
@@ -3834,6 +4003,7 @@ def establish_web_login_session(duration_days: Optional[Union[int, str]] = None)
     if normalized_duration is None:
         raise ValueError('登录有效期无效')
 
+    session.clear()
     session['logged_in'] = True
     session.permanent = True
     if normalized_duration == LOGIN_SESSION_PERMANENT_OPTION:
@@ -3843,13 +4013,12 @@ def establish_web_login_session(duration_days: Optional[Union[int, str]] = None)
             get_login_session_now() + normalized_duration * 24 * 60 * 60
         )
     bind_login_session_version()
+    session.modified = True
 
 
 def clear_web_login_session() -> None:
-    """清除 Web 登录状态。"""
-    session.pop('logged_in', None)
-    session.pop('login_session_version', None)
-    session.pop(LOGIN_SESSION_EXPIRATION_KEY, None)
+    """清除 Web 登录状态及全部关联会话键。"""
+    session.clear()
     session.modified = True
 
 
@@ -3884,14 +4053,14 @@ def is_web_login_session_valid() -> bool:
 
 
 def get_gptmail_api_key() -> str:
-    """获取 GPTMail API Key（优先从数据库读取）"""
-    api_key = get_setting('gptmail_api_key')
+    """获取 GPTMail API Key（优先从数据库读取并自动解密）"""
+    api_key = get_setting_decrypted('gptmail_api_key', '')
     return api_key if api_key else GPTMAIL_API_KEY
 
 
 def get_external_api_key() -> str:
-    """获取对外 API Key（从数据库读取，明文存储）"""
-    return get_setting('external_api_key', '')
+    """获取对外 API Key（从数据库读取并自动解密）"""
+    return get_setting_decrypted('external_api_key', '')
 
 
 EXTERNAL_API_KEY_PERMISSIONS = ('readonly', 'readwrite')
@@ -4101,6 +4270,22 @@ def validate_external_api_key_value(raw_key: Any) -> str:
     return key
 
 
+def _decrypt_external_api_key_value(raw_value: Any) -> str:
+    text = str(raw_value or '').strip()
+    if not text:
+        return ''
+    if not is_encrypted(text):
+        return text
+    try:
+        return decrypt_data(text).strip()
+    except Exception as exc:
+        try:
+            app.logger.warning('解密对外 API Key 失败: %s', sanitize_error_details(str(exc)))
+        except Exception:
+            pass
+        return ''
+
+
 def serialize_external_api_key_row(row: Any) -> Dict[str, Any]:
     """将 external_api_keys 数据行序列化为前后端统一字典。"""
     permission = str(row['permission'] or 'readonly').strip().lower()
@@ -4111,7 +4296,7 @@ def serialize_external_api_key_row(row: Any) -> Dict[str, Any]:
     return {
         'id': int(row['id']),
         'name': str(row['name'] or '').strip(),
-        'api_key': str(row['api_key'] or '').strip(),
+        'api_key': _decrypt_external_api_key_value(row['api_key']),
         'permission': permission,
         'enabled': bool(int(row['enabled'] if row['enabled'] is not None else 1)),
         'restrict_groups': bool(int(row['restrict_groups'] or 0)),
@@ -4155,22 +4340,23 @@ def get_external_api_key_record_by_id(key_id: int, db=None) -> Optional[Dict[str
 
 
 def external_api_key_exists_in_multi_table(api_key: str, *, exclude_id: Optional[int] = None, db=None) -> bool:
-    """检查给定 API Key 是否已存在于 external_api_keys 表中。"""
+    """检查给定 API Key 是否已存在于 external_api_keys 表中（兼容明文与加密存储）。"""
     candidate = str(api_key or '').strip()
     if not candidate:
         return False
     database = db or get_db()
     if exclude_id is not None:
-        row = database.execute(
-            'SELECT 1 FROM external_api_keys WHERE api_key = ? AND id != ? LIMIT 1',
-            (candidate, int(exclude_id)),
-        ).fetchone()
+        rows = database.execute(
+            'SELECT api_key FROM external_api_keys WHERE id != ?',
+            (int(exclude_id),),
+        ).fetchall()
     else:
-        row = database.execute(
-            'SELECT 1 FROM external_api_keys WHERE api_key = ? LIMIT 1',
-            (candidate,),
-        ).fetchone()
-    return row is not None
+        rows = database.execute('SELECT api_key FROM external_api_keys').fetchall()
+    for row in rows:
+        stored = _decrypt_external_api_key_value(row['api_key'])
+        if stored and secrets.compare_digest(candidate, stored):
+            return True
+    return False
 
 
 def create_external_api_key(data: Dict[str, Any], db=None) -> Dict[str, Any]:
@@ -4225,7 +4411,7 @@ def create_external_api_key(data: Dict[str, Any], db=None) -> Dict[str, Any]:
             ''',
             (
                 name,
-                api_key,
+                encrypt_data(api_key),
                 permission,
                 1 if enabled else 0,
                 1 if restrict_groups else 0,
@@ -4311,7 +4497,7 @@ def update_external_api_key(key_id: int, data: Dict[str, Any], db=None) -> Optio
             ''',
             (
                 name,
-                api_key,
+                encrypt_data(api_key),
                 permission,
                 1 if enabled else 0,
                 1 if restrict_groups else 0,
@@ -4354,7 +4540,7 @@ def resolve_external_api_key_context(provided_key: str) -> tuple[Optional[Dict[s
 
     matched_row = None
     for row in rows:
-        stored = str(row['api_key'] or '').strip()
+        stored = _decrypt_external_api_key_value(row['api_key'])
         if stored and secrets.compare_digest(candidate, stored):
             matched_row = row
 
@@ -4460,6 +4646,18 @@ def check_external_api_account_access(
         if not is_email_suffix_allowed_for_external_api(target_email, effective):
             domain = extract_email_domain(target_email) or '未知'
             return False, f'邮箱后缀 @{domain} 未在对外 API 允许调用的后缀白名单中'
+        if isinstance(account, dict) and account.get('fallback_used'):
+            resolved_candidates = []
+            for candidate_email in (
+                str(account.get('resolved_query_email') or '').strip(),
+                str(account.get('email') or '').strip(),
+            ):
+                if candidate_email and candidate_email not in resolved_candidates:
+                    resolved_candidates.append(candidate_email)
+            for candidate_email in resolved_candidates:
+                if not is_email_suffix_allowed_for_external_api(candidate_email, effective):
+                    domain = extract_email_domain(candidate_email) or '未知'
+                    return False, f'邮箱后缀 @{domain} 未在对外 API 允许调用的后缀白名单中'
     return True, ''
 
 
@@ -4470,8 +4668,8 @@ def get_duckmail_base_url() -> str:
 
 
 def get_duckmail_api_key() -> str:
-    """获取 DuckMail API Key（优先从数据库读取）"""
-    api_key = get_setting('duckmail_api_key')
+    """获取 DuckMail API Key（优先从数据库读取并自动解密）"""
+    api_key = get_setting_decrypted('duckmail_api_key', '')
     return api_key if api_key else DUCKMAIL_API_KEY
 
 

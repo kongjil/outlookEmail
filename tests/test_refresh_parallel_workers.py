@@ -96,9 +96,12 @@ class ParallelTokenRefreshTests(unittest.TestCase):
             suffix = refresh_token.rsplit('_', 1)[-1]
             return (True, None, f'0.AXEA_rotated_{suffix}', 'graph', 7200)
 
+        task_all_resp = self.client.post('/api/accounts/refresh-all-task', json={})
+        self.assertEqual(task_all_resp.status_code, 200)
+        refresh_all_stream_url = task_all_resp.get_json()['stream_url']
         with patch.object(web_outlook_app, 'open_refresh_db_connection', side_effect=tracked_open), \
              patch.object(web_outlook_app, 'test_refresh_token', side_effect=fake_test_refresh):
-            response = self.client.get('/api/accounts/refresh-all')
+            response = self.client.get(refresh_all_stream_url)
             body = response.get_data(as_text=True)
 
         self.assertEqual(response.status_code, 200)
@@ -168,8 +171,11 @@ class ParallelTokenRefreshTests(unittest.TestCase):
             failed_barrier.wait()
             return (True, None, f'{refresh_token}_retry', 'imap', 3600)
 
+        failed_task_resp = self.client.post('/api/accounts/refresh-failed-task', json={'parallel_workers': 4})
+        self.assertEqual(failed_task_resp.status_code, 200)
+        failed_stream_url = failed_task_resp.get_json()['stream_url']
         with patch.object(web_outlook_app, 'test_refresh_token', side_effect=fake_retry_refresh):
-            failed_stream_resp = self.client.get('/api/accounts/refresh-failed-stream?parallel_workers=4')
+            failed_stream_resp = self.client.get(failed_stream_url)
             failed_events = [
                 json.loads(line.removeprefix('data: ').strip())
                 for line in failed_stream_resp.get_data(as_text=True).splitlines()

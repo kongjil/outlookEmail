@@ -75,3 +75,40 @@ def test_code_freshness_and_semantic_json_plaintext():
     assert codes.fresh_code('{"smsCode":"654321","received_at":900}', '', 1000, 1010) is None
     assert codes.fresh_code('{"smsCode":"654321","received_at":2000}', '', 1000, 1010) is None
     assert codes.fresh_code('验证码:654321', '', 1000, 1010) == '654321'
+
+
+def test_fetch_code_response_handles_http11_connection_close_with_content_length(monkeypatch):
+    """Real stdlib HTTPResponse sets connection.sock=None and response.fp=None after reading Content-Length."""
+    import http.server
+    import threading
+
+    body = '{"otp":"654321"}'.encode('utf-8')
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+    try:
+        def local_connect(_host, _port, timeout):
+            return socket.create_connection(('127.0.0.1', port), timeout=timeout)
+
+        monkeypatch.setattr(codes, '_public_connect', local_connect)
+        result = codes.fetch_code_response(f'http://code.example:{port}/otp')
+        assert result == '{"otp":"654321"}'
+    finally:
+        thread.join(timeout=3)
+        server.server_close()

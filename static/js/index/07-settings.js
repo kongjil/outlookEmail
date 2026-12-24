@@ -291,8 +291,13 @@
 
         // 隐藏设置模态框
         function hideSettingsModal() {
+            stopNormalMailRetentionStatusPoll();
             hideModal('settingsModal');
             // 清空密码输入框
+            const currentPasswordInput = document.getElementById('settingsCurrentPassword');
+            if (currentPasswordInput) {
+                currentPasswordInput.value = '';
+            }
             const passwordInput = document.getElementById('settingsPassword');
             if (passwordInput) {
                 passwordInput.value = '';
@@ -359,12 +364,12 @@
                 const invalidPill = isInvalid ? '<span class="skin-pill skin-pill--invalid">不可用</span>' : '';
                 const activateButton = isActive || isInvalid
                     ? ''
-                    : `<button class="btn btn-sm btn-secondary" type="button" onclick="activateSkin('${skinId}')">启用</button>`;
+                    : `<button class="btn btn-sm btn-secondary" type="button" data-skin-action="activate" data-skin-id="${escapedId}">启用</button>`;
                 const updateButton = sourceType === 'git'
-                    ? `<button class="btn btn-sm btn-secondary" type="button" onclick="updateGitSkin('${skinId}')">更新</button>`
+                    ? `<button class="btn btn-sm btn-secondary" type="button" data-skin-action="update" data-skin-id="${escapedId}">更新</button>`
                     : '';
                 const deleteButton = !skin.builtin && !isActive
-                    ? `<button class="btn btn-sm btn-danger" type="button" onclick="deleteSkin('${skinId}')">删除</button>`
+                    ? `<button class="btn btn-sm btn-danger" type="button" data-skin-action="delete" data-skin-id="${escapedId}">删除</button>`
                     : '';
 
                 return `
@@ -392,6 +397,23 @@
                     </article>
                 `;
             }).join('');
+
+            if (listEl.dataset && !listEl.dataset.skinActionsBound && typeof listEl.addEventListener === 'function') {
+                listEl.dataset.skinActionsBound = 'true';
+                listEl.addEventListener('click', event => {
+                    const btn = event.target?.closest?.('[data-skin-action]');
+                    if (!btn) return;
+                    const targetSkinId = btn.dataset.skinId || '';
+                    const action = btn.dataset.skinAction;
+                    if (action === 'activate') {
+                        activateSkin(targetSkinId);
+                    } else if (action === 'update') {
+                        updateGitSkin(targetSkinId);
+                    } else if (action === 'delete') {
+                        deleteSkin(targetSkinId);
+                    }
+                });
+            }
         }
 
         async function loadSkinSettings() {
@@ -663,6 +685,8 @@
 
         function generateExternalApiKey() {
             document.getElementById('settingsExternalApiKey').value = generateRandomHexApiKey();
+            const clearEl = document.getElementById('settingsClearExternalApiKey');
+            if (clearEl) clearEl.checked = false;
             showToast('已生成随机 API Key，请保存设置', 'success');
         }
 
@@ -812,9 +836,16 @@
             const container = document.getElementById('settingsExternalApiSuffixPresets');
             if (!container) return;
             container.innerHTML = getExternalApiSuffixPresetsList().map(suffix => `
-                <button type="button" class="external-api-suffix-chip" data-suffix="${escapeHtml(suffix)}"
-                        onclick="toggleExternalApiSuffixPreset('${escapeHtml(suffix)}')">${escapeHtml(suffix)}</button>
+                <button type="button" class="external-api-suffix-chip" data-suffix="${escapeHtml(suffix)}">${escapeHtml(suffix)}</button>
             `).join('');
+            if (container.dataset && !container.dataset.suffixBound && typeof container.addEventListener === 'function') {
+                container.dataset.suffixBound = 'true';
+                container.addEventListener('click', event => {
+                    const btn = event.target?.closest?.('.external-api-suffix-chip[data-suffix]');
+                    if (!btn) return;
+                    toggleExternalApiSuffixPreset(btn.dataset.suffix);
+                });
+            }
         }
 
         function syncExternalApiSuffixPresetsUI() {
@@ -896,9 +927,16 @@
             const container = document.getElementById('extKeySuffixPresets');
             if (!container) return;
             container.innerHTML = getExternalApiSuffixPresetsList().map(suffix => `
-                <button type="button" class="external-api-suffix-chip" data-suffix="${escapeHtml(suffix)}"
-                        onclick="toggleExternalApiKeyEditorSuffixPreset('${escapeHtml(suffix)}')">${escapeHtml(suffix)}</button>
+                <button type="button" class="external-api-suffix-chip" data-suffix="${escapeHtml(suffix)}">${escapeHtml(suffix)}</button>
             `).join('');
+            if (container.dataset && !container.dataset.suffixBound && typeof container.addEventListener === 'function') {
+                container.dataset.suffixBound = 'true';
+                container.addEventListener('click', event => {
+                    const btn = event.target?.closest?.('.external-api-suffix-chip[data-suffix]');
+                    if (!btn) return;
+                    toggleExternalApiKeyEditorSuffixPreset(btn.dataset.suffix);
+                });
+            }
         }
 
         function syncExternalApiKeyEditorSuffixPresetsUI() {
@@ -1838,8 +1876,11 @@
                                     showToast(lastData.message, 'success');
                                     hideAddAccountModal();
                                     delete accountsCache[groupId];
+                                    delete accountsCache.temp;
                                     await loadGroups();
-                                    if (currentGroupId === groupId) await loadAccountsByGroup(groupId);
+                                    if (isTempEmailGroup) {
+                                        await loadTempEmails(true);
+                                    }
                                 } else {
                                     handleApiError(lastData, '导入临时邮箱失败');
                                 }
@@ -1878,9 +1919,14 @@
                     showToast(data.message, 'success');
                     hideAddAccountModal();
                     delete accountsCache[groupId];
+                    if (isTempGroup) {
+                        delete accountsCache.temp;
+                    }
                     await loadGroups();
                     if (isTempGroup) {
-                        await loadTempEmails(true);
+                        if (isTempEmailGroup) {
+                            await loadTempEmails(true);
+                        }
                     } else {
                         await loadAccountsByGroup(groupId, true);
                     }
@@ -1927,8 +1973,13 @@
                     document.getElementById('editManagedAliases').textContent = managedAliases.size
                         ? `iCloud 托管别名（只读，请前往 iCloud 管理）：${[...managedAliases].join('、')}` : '';
                     document.getElementById('editStatus').value = acc.status || 'active';
-                    if (document.getElementById('editProviderSelect')) {
-                        document.getElementById('editProviderSelect').value = acc.provider || (acc.account_type === 'imap' ? 'custom' : 'outlook');
+                    const providerSelect = document.getElementById('editProviderSelect');
+                    if (providerSelect) {
+                        const isFreemail = String(acc.account_type || '').toLowerCase() === 'freemail';
+                        providerSelect.value = isFreemail
+                            ? 'freemail'
+                            : (acc.provider || (acc.account_type === 'imap' ? 'custom' : 'outlook'));
+                        providerSelect.disabled = isFreemail;
                     }
                     updateEditAccountFields();
                     const accTags = Array.isArray(acc.tags) ? acc.tags.map(t => t.id) : [];
@@ -1946,6 +1997,7 @@
             const newGroupId = parseInt(document.getElementById('editGroupSelect').value);
             const provider = document.getElementById('editProviderSelect')?.value || 'outlook';
             const isOutlook = provider === 'outlook';
+            const isFreemail = provider === 'freemail';
             const imapPort = parseInt(document.getElementById('editImapPort')?.value || '993', 10);
             const sortOrder = parseInt(document.getElementById('editSortOrder')?.value || '0', 10);
             const passwordInput = document.getElementById('editPassword');
@@ -1964,7 +2016,7 @@
                 graph_token_scope: isOutlook
                     ? resolveGraphScopeFieldValue('editGraphScopeSelect', 'editGraphScopeCustom')
                     : '',
-                account_type: isOutlook ? 'outlook' : 'imap',
+                account_type: isOutlook ? 'outlook' : (isFreemail ? 'freemail' : 'imap'),
                 provider,
                 imap_host: document.getElementById('editImapHost')?.value.trim() || '',
                 imap_port: Number.isFinite(imapPort) ? imapPort : 993,
@@ -1991,6 +2043,11 @@
             if (isOutlook) {
                 if (!data.email || !data.client_id || !data.refresh_token) {
                     showToast('邮箱、Client ID 和 Refresh Token 不能为空', 'error');
+                    return;
+                }
+            } else if (isFreemail) {
+                if (!data.email) {
+                    showToast('邮箱不能为空', 'error');
                     return;
                 }
             } else {
@@ -2226,7 +2283,7 @@
                 delete accountsCache.cloudflareChannels;
                 delete accountsCache.temp;
                 await loadCloudflareChannelsForSettings();
-                if (currentGroupId) loadTempEmails(true);
+                if (isTempEmailGroup) loadTempEmails(true);
             } catch (error) {
                 showToast('保存 Cloudflare 渠道失败', 'error');
             }
@@ -2249,7 +2306,7 @@
                 delete accountsCache.cloudflareChannels;
                 delete accountsCache.temp;
                 await loadCloudflareChannelsForSettings();
-                if (currentGroupId) loadTempEmails(true);
+                if (isTempEmailGroup) loadTempEmails(true);
             } catch (error) {
                 showToast('删除 Cloudflare 渠道失败', 'error');
             }
@@ -2307,6 +2364,39 @@
             }
         }
 
+        function applyMaskedSettingInput(inputId, settingsObj, key, defaultPlaceholder, clearCheckboxId = '') {
+            const input = document.getElementById(inputId);
+            if (!input) return;
+            const rawVal = settingsObj?.[key] || '';
+            const hasConfiguredFlag = Object.prototype.hasOwnProperty.call(settingsObj || {}, `${key}_configured`);
+            const configured = hasConfiguredFlag ? !!settingsObj[`${key}_configured`] : !!rawVal;
+            input.value = hasConfiguredFlag ? '' : rawVal;
+            if (input.dataset) {
+                input.dataset.configured = String(configured);
+            }
+            input.placeholder = configured ? '已配置，留空保持不变' : defaultPlaceholder;
+            if (clearCheckboxId) {
+                const clearEl = document.getElementById(clearCheckboxId);
+                if (clearEl) clearEl.checked = false;
+            }
+        }
+
+        function applySecretSettingPayload(payload, inputId, key, clearCheckboxId = '', { trim = true } = {}) {
+            const input = document.getElementById(inputId);
+            const raw = input?.value || '';
+            const val = trim ? raw.trim() : raw;
+            const clearChecked = !!(clearCheckboxId && document.getElementById(clearCheckboxId)?.checked);
+            const wasConfigured = input?.dataset?.configured === 'true';
+            if (clearChecked) {
+                payload[`clear_${key}`] = true;
+                payload[key] = '';
+            } else if (val) {
+                payload[key] = val;
+            } else if (!wasConfigured) {
+                payload[key] = '';
+            }
+        }
+
         async function loadSettings() {
             ensureForwardingSettingsUI();
             try {
@@ -2317,8 +2407,8 @@
                     const appTimeZone = data.settings.app_timezone || getAppTimeZone();
                     setAppTimeZone(appTimeZone);
                     populateTimeZoneOptions(appTimeZone);
-                    document.getElementById('settingsApiKey').value = data.settings.gptmail_api_key || '';
-                    document.getElementById('settingsExternalApiKey').value = data.settings.external_api_key || '';
+                    applyMaskedSettingInput('settingsApiKey', data.settings, 'gptmail_api_key', '输入 GPTMail API Key', 'settingsClearGptmailApiKey');
+                    applyMaskedSettingInput('settingsExternalApiKey', data.settings, 'external_api_key', '输入或生成对外 API Key', 'settingsClearExternalApiKey');
                     document.getElementById('settingsExternalApiKeyPermission').value =
                         data.settings.external_api_key_permission === 'readwrite' ? 'readwrite' : 'readonly';
                     const extRestrictEl = document.getElementById('settingsExternalApiRestrictGroups');
@@ -2337,7 +2427,7 @@
                     renderExternalApiSuffixPresets();
                     syncExternalApiSuffixPresetsUI();
                     document.getElementById('settingsDuckmailBaseUrl').value = data.settings.duckmail_base_url || '';
-                    document.getElementById('settingsDuckmailApiKey').value = data.settings.duckmail_api_key || '';
+                    applyMaskedSettingInput('settingsDuckmailApiKey', data.settings, 'duckmail_api_key', 'dk_ 前缀的 API Key', 'settingsClearDuckmailApiKey');
                     document.getElementById('settingsCloudflareAiEnabled').checked = String(data.settings.cloudflare_ai_username_enabled) === 'true';
                     document.getElementById('settingsCloudflareAiApiUrl').value = data.settings.cloudflare_ai_username_api_url || '';
                     document.getElementById('settingsCloudflareAiModel').value = data.settings.cloudflare_ai_username_model || '';
@@ -2390,16 +2480,16 @@
                     document.getElementById('settingsSmtpHost').value = data.settings.smtp_host || '';
                     document.getElementById('settingsSmtpPort').value = data.settings.smtp_port || '465';
                     document.getElementById('settingsSmtpUsername').value = data.settings.smtp_username || '';
-                    document.getElementById('settingsSmtpPassword').value = data.settings.smtp_password || '';
+                    applyMaskedSettingInput('settingsSmtpPassword', data.settings, 'smtp_password', '密码或授权码');
                     document.getElementById('settingsSmtpProvider').value = normalizeSmtpForwardProvider(data.settings.smtp_provider || 'custom');
                     document.getElementById('settingsSmtpFromEmail').value = data.settings.smtp_from_email || '';
                     document.getElementById('settingsSmtpUseTls').checked = String(data.settings.smtp_use_tls) === 'true';
                     document.getElementById('settingsSmtpUseSsl').checked = String(data.settings.smtp_use_ssl) !== 'false';
-                    document.getElementById('settingsTelegramBotToken').value = data.settings.telegram_bot_token || '';
+                    applyMaskedSettingInput('settingsTelegramBotToken', data.settings, 'telegram_bot_token', '123456:ABCDEF...');
                     document.getElementById('settingsTelegramChatId').value = data.settings.telegram_chat_id || '';
                     document.getElementById('settingsTelegramTopicId').value = data.settings.telegram_topic_id || '';
                     document.getElementById('settingsTelegramProxyUrl').value = data.settings.telegram_proxy_url || '';
-                    document.getElementById('settingsWecomWebhookUrl').value = data.settings.wecom_webhook_url || '';
+                    applyMaskedSettingInput('settingsWecomWebhookUrl', data.settings, 'wecom_webhook_url', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...');
                     setFeishuForwardingSettings(data.settings);
                     document.getElementById('webdavBackupEnabled').checked = String(data.settings.webdav_backup_enabled) === 'true';
                     document.getElementById('webdavBackupUrl').value = data.settings.webdav_backup_url || '';
@@ -2477,14 +2567,14 @@
                 settings.current_login_password = currentPassword;
             }
 
-            settings.gptmail_api_key = apiKey;
-            settings.external_api_key = externalApiKey;
+            applySecretSettingPayload(settings, 'settingsApiKey', 'gptmail_api_key', 'settingsClearGptmailApiKey');
+            applySecretSettingPayload(settings, 'settingsExternalApiKey', 'external_api_key', 'settingsClearExternalApiKey');
             settings.external_api_key_permission = document.getElementById('settingsExternalApiKeyPermission')?.value || 'readonly';
             settings.external_api_restrict_groups = !!document.getElementById('settingsExternalApiRestrictGroups')?.checked;
             settings.external_api_allowed_group_ids = getSelectedExternalApiGroupIds();
             settings.external_api_allowed_suffixes = document.getElementById('settingsExternalApiAllowedSuffixes')?.value.trim() || '';
             settings.duckmail_base_url = document.getElementById('settingsDuckmailBaseUrl').value.trim();
-            settings.duckmail_api_key = document.getElementById('settingsDuckmailApiKey').value.trim();
+            applySecretSettingPayload(settings, 'settingsDuckmailApiKey', 'duckmail_api_key', 'settingsClearDuckmailApiKey');
             settings.cloudflare_ai_username_enabled = !!document.getElementById('settingsCloudflareAiEnabled')?.checked;
             settings.cloudflare_ai_username_api_url = document.getElementById('settingsCloudflareAiApiUrl')?.value.trim() || '';
             settings.cloudflare_ai_username_model = document.getElementById('settingsCloudflareAiModel')?.value.trim() || '';
@@ -2602,7 +2692,11 @@
                 showToast('SMTP 端口无效', 'error');
                 return;
             }
-            if (forwardChannels.includes('telegram') && !telegramBotToken) {
+            const hasTelegramToken = !!telegramBotToken
+                || document.getElementById('settingsTelegramBotToken')?.dataset?.configured === 'true';
+            const hasWecomWebhook = !!wecomWebhookUrl
+                || document.getElementById('settingsWecomWebhookUrl')?.dataset?.configured === 'true';
+            if (forwardChannels.includes('telegram') && !hasTelegramToken) {
                 showToast('启用 TG 转发时必须填写 Telegram Bot Token', 'error');
                 return;
             }
@@ -2614,7 +2708,7 @@
                 showToast('Telegram Topic ID 必须是纯数字', 'error');
                 return;
             }
-            if (forwardChannels.includes('wecom') && !wecomWebhookUrl) {
+            if (forwardChannels.includes('wecom') && !hasWecomWebhook) {
                 showToast('启用企业微信转发时必须填写 Webhook 地址', 'error');
                 return;
             }
@@ -2674,16 +2768,16 @@
             settings.smtp_host = smtpHost;
             settings.smtp_port = Number.isNaN(smtpPort) ? 465 : smtpPort;
             settings.smtp_username = smtpUsername;
-            settings.smtp_password = document.getElementById('settingsSmtpPassword').value;
+            applySecretSettingPayload(settings, 'settingsSmtpPassword', 'smtp_password', '', { trim: false });
             settings.smtp_provider = smtpProvider;
             settings.smtp_from_email = smtpFromEmail;
             settings.smtp_use_tls = document.getElementById('settingsSmtpUseTls').checked;
             settings.smtp_use_ssl = document.getElementById('settingsSmtpUseSsl').checked;
-            settings.telegram_bot_token = telegramBotToken;
+            applySecretSettingPayload(settings, 'settingsTelegramBotToken', 'telegram_bot_token');
             settings.telegram_chat_id = telegramChatId;
             settings.telegram_topic_id = telegramTopicId;
             settings.telegram_proxy_url = telegramProxyUrl;
-            settings.wecom_webhook_url = wecomWebhookUrl;
+            applySecretSettingPayload(settings, 'settingsWecomWebhookUrl', 'wecom_webhook_url');
             settings.feishu_webhook_url = feishuDraft.webhook_url;
             settings.feishu_sign_secret = feishuDraft.sign_secret;
             settings.feishu_clear_sign_secret = feishuDraft.clear_sign_secret;
@@ -2884,7 +2978,9 @@
                     return;
                 }
             } else if (channel === 'telegram') {
-                if (!draft.telegram.bot_token) {
+                const hasTelegramToken = !!draft.telegram.bot_token
+                    || document.getElementById('settingsTelegramBotToken')?.dataset?.configured === 'true';
+                if (!hasTelegramToken) {
                     showToast('请先填写 Telegram Bot Token', 'error');
                     return;
                 }
@@ -2897,7 +2993,9 @@
                     return;
                 }
             } else if (channel === 'wecom') {
-                if (!draft.wecom.webhook_url) {
+                const hasWecomWebhook = !!draft.wecom.webhook_url
+                    || document.getElementById('settingsWecomWebhookUrl')?.dataset?.configured === 'true';
+                if (!hasWecomWebhook) {
                     showToast('请先填写企业微信 Webhook 地址', 'error');
                     return;
                 }

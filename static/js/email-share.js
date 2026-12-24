@@ -100,16 +100,35 @@
         hint.textContent = isLimited ? `收件箱和垃圾邮件分别仅显示各自最新 ${count} 封邮件` : '';
     }
 
+    const REQUEST_TIMEOUT_MS = 30000;
+
     async function requestJson(url, options = {}) {
-        const response = await fetch(url, { ...options, cache: 'no-store' });
-        const data = await response.json();
-        if (!response.ok || data.success === false) {
-            if (data.status === 'access_code_required') showAccessCodePrompt();
-            const error = new Error(data.error || '请求失败');
-            error.status = data.status;
-            throw error;
+        const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : REQUEST_TIMEOUT_MS;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+        const fetchOptions = { ...options, cache: 'no-store' };
+        delete fetchOptions.timeoutMs;
+        if (controller && !fetchOptions.signal) {
+            fetchOptions.signal = controller.signal;
         }
-        return data;
+        try {
+            const response = await fetch(url, fetchOptions);
+            const data = await response.json();
+            if (!response.ok || data.success === false) {
+                if (data.status === 'access_code_required') showAccessCodePrompt();
+                const error = new Error(data.error || '请求失败');
+                error.status = data.status;
+                throw error;
+            }
+            return data;
+        } catch (error) {
+            if (error && error.name === 'AbortError') {
+                throw new Error('请求超时，请稍后重试');
+            }
+            throw error;
+        } finally {
+            if (timer !== null) window.clearTimeout(timer);
+        }
     }
 
     // --- Initials and HSL Colors for Avatars ---

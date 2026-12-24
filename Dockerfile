@@ -22,11 +22,14 @@ RUN pip install --upgrade pip && \
     pip install -r requirements.txt -r requirements-postgres.txt && \
     pip install gunicorn
 
-# 复制应用代码
+# 复制应用代码并创建非特权运行用户
 COPY . .
 
-# 创建数据目录
-RUN mkdir -p /app/data
+RUN useradd --create-home --shell /usr/sbin/nologin appuser && \
+    mkdir -p /app/data && \
+    chown -R appuser:appuser /app
+
+USER appuser
 
 # 暴露端口
 EXPOSE 5000

@@ -26,6 +26,8 @@
     cloudflareOffset: 0,
     cloudflareHasMore: false,
     cloudflareEmails: [],
+    cloudflareChannels: [],
+    selectedCloudflareChannelId: '',
     oauthPreview: null,
     lastLoadedSettings: null,
     refreshStrategy: null,
@@ -43,13 +45,26 @@
 
   const normalProviders = [
     ['outlook', 'Outlook / Hotmail'],
+    ['icloud', 'iCloud'],
     ['gmail', 'Gmail'],
     ['qq', 'QQ'],
     ['163', '163'],
     ['126', '126'],
     ['yahoo', 'Yahoo'],
     ['aliyun', '阿里邮箱'],
+    ['2925', '2925邮箱'],
     ['custom', '自定义 IMAP'],
+    ['freemail', '域名邮箱（Freemail）'],
+  ];
+
+  const smtpForwardProviders = [
+    ['outlook', 'Outlook'],
+    ['qq', 'QQ邮箱'],
+    ['163', '163邮箱'],
+    ['126', '126邮箱'],
+    ['yahoo', 'Yahoo'],
+    ['aliyun', '阿里邮箱'],
+    ['custom', '自定义'],
   ];
 
   const tempProviders = [
@@ -232,7 +247,68 @@
   async function saveConfig() {
     const config = readConfig();
     await Storage.setConfig(config);
+    if (Api.isInsecureRemoteHttpUrl?.(config.serverUrl)) {
+      showMessage('警告：当前使用明文 HTTP 连接远程地址，登录密码可能被窃听，建议改用 HTTPS', 'error');
+    }
     return config;
+  }
+
+  async function loadCloudflareChannels(config) {
+    try {
+      const payload = await Api.apiRequest(config, '/api/cloudflare/channels');
+      const channels = Array.isArray(payload?.channels)
+        ? payload.channels.filter((ch) => ch && ch.enabled !== false)
+        : [];
+      mailState.cloudflareChannels = channels;
+      const existing = channels.some((ch) => String(ch.id) === String(mailState.selectedCloudflareChannelId));
+      if (!existing) {
+        const def = channels.find((ch) => ch.is_default) || channels[0] || null;
+        mailState.selectedCloudflareChannelId = def ? String(def.id) : '';
+      }
+      return channels;
+    } catch {
+      mailState.cloudflareChannels = [];
+      return [];
+    }
+  }
+
+  function renderCloudflareChannelOptions(channels, selectedId) {
+    if (!Array.isArray(channels) || !channels.length) {
+      return '<option value="">默认渠道</option>';
+    }
+    return channels.map((ch) => {
+      const id = String(ch.id);
+      const label = `${ch.name || `#${id}`}${ch.is_default ? '（默认）' : ''}`;
+      const selected = id === String(selectedId) ? ' selected' : '';
+      return `<option value="${escapeHtml(id)}"${selected}>${escapeHtml(label)}</option>`;
+    }).join('');
+  }
+
+  function getSecretFieldDisplay(settings, key, fallbackPlaceholder = '') {
+    const hasFlag = Object.prototype.hasOwnProperty.call(settings || {}, `${key}_configured`);
+    const rawValue = settings?.[key] || '';
+    const configured = hasFlag ? Boolean(settings[`${key}_configured`]) : Boolean(rawValue);
+    return {
+      value: hasFlag ? '' : rawValue,
+      placeholder: configured ? '已配置，留空保持不变' : fallbackPlaceholder,
+      configured,
+    };
+  }
+
+  function applyMaskedSecretField(payload, settings, inputId, key, options = {}) {
+    const { clearCheckboxId = '', clearPayloadKey = `clear_${key}`, trim = true } = options;
+    const raw = getEl(inputId)?.value ?? '';
+    const val = trim ? raw.trim() : raw;
+    const clearFlag = Boolean(clearCheckboxId && checked(clearCheckboxId));
+    const wasConfigured = Boolean(settings?.[`${key}_configured`]);
+    if (clearFlag) {
+      payload[clearPayloadKey] = true;
+      payload[key] = '';
+    } else if (val) {
+      payload[key] = val;
+    } else if (!wasConfigured) {
+      payload[key] = '';
+    }
   }
 
   function showMessage(message, type) {
@@ -714,19 +790,26 @@
         loadGroups(config),
       ]);
       const account = accountPayload.account || {};
-      const provider = account.provider || account.account_type || 'outlook';
-      const aliases = Array.isArray(account.aliases) ? account.aliases.join('\n') : '';
+      const isFreemailAccount = String(account.account_type || '').toLowerCase() === 'freemail';
+      const provider = isFreemailAccount ? 'freemail' : (account.provider || account.account_type || 'outlook');
+      const managedAliases = Array.isArray(account.managed_aliases) ? account.managed_aliases : [];
+      const managedAliasSet = new Set(managedAliases);
+      const editableAliases = (Array.isArray(account.aliases) ? account.aliases : [])
+        .filter((alias) => !managedAliasSet.has(alias))
+        .join('\n');
       getEl('mailEmails').innerHTML = `
         <div class="card">
           <div class="item-title">编辑账号</div>
           <label><span>邮箱</span><input id="editEmail" value="${escapeHtml(account.email || '')}"></label>
-          <label><span>账号密码</span><input id="editPassword" type="password" value="${escapeHtml(account.password || '')}" placeholder="可选"></label>
           <div class="row">
-            <label><span>类型</span><select id="editProvider">${renderOptions(normalProviders, provider)}</select></label>
+            <label><span>类型</span><select id="editProvider" ${isFreemailAccount ? 'disabled' : ''}>${renderOptions(normalProviders, provider)}</select></label>
             <label><span>分组</span><select id="editGroup">${groupOptions(groups, account.group_id, false)}</select></label>
           </div>
-          <label><span>Client ID</span><input id="editClientId" value="${escapeHtml(account.client_id || '')}"></label>
-          <label><span>Refresh Token</span><textarea id="editRefreshToken">${escapeHtml(account.refresh_token || '')}</textarea></label>
+          <div id="editOutlookFields">
+            <label><span>账号密码</span><input id="editPassword" type="password" value="${escapeHtml(account.password || '')}" placeholder="可选"></label>
+            <label><span>Client ID</span><input id="editClientId" value="${escapeHtml(account.client_id || '')}"></label>
+            <label><span>Refresh Token</span><textarea id="editRefreshToken">${escapeHtml(account.refresh_token || '')}</textarea></label>
+          </div>
           <div id="editImapFields">
             <div class="row">
               <label><span>IMAP 主机</span><input id="editImapHost" value="${escapeHtml(account.imap_host || '')}"></label>
@@ -739,7 +822,8 @@
             <label><span>排序值</span><input id="editSortOrder" type="number" value="${escapeHtml(account.sort_order ?? '')}"></label>
           </div>
           <label><span>备注</span><input id="editRemark" value="${escapeHtml(account.remark || '')}"></label>
-          <label><span>别名</span><textarea id="editAliases" placeholder="每行一个别名">${escapeHtml(aliases)}</textarea></label>
+          <label><span>别名</span><textarea id="editAliases" placeholder="每行一个别名">${escapeHtml(editableAliases)}</textarea></label>
+          ${managedAliases.length ? `<div id="editManagedAliases" class="item-meta">iCloud 托管别名（只读，请前往 iCloud 管理）：${escapeHtml(managedAliases.join('、'))}</div>` : ''}
           <label class="check-row"><input id="editForwardEnabled" type="checkbox" ${account.forward_enabled ? 'checked' : ''}><span>开启转发</span></label>
           <div class="toolbar wrap">
             <button id="btnSaveAccount" class="primary-btn" type="button">保存账号</button>
@@ -752,23 +836,27 @@
       `;
       revealMailPanel();
       function updateImapVisibility() {
-        const selectedProvider = valueOf('editProvider');
-        getEl('editImapFields').classList.toggle('hidden', selectedProvider === 'outlook');
+        const selectedProvider = isFreemailAccount ? 'freemail' : valueOf('editProvider');
+        const isOutlook = selectedProvider === 'outlook';
+        const isFreemail = selectedProvider === 'freemail';
+        getEl('editOutlookFields')?.classList.toggle('hidden', !isOutlook);
+        getEl('editImapFields')?.classList.toggle('hidden', isOutlook || isFreemail);
       }
       getEl('editProvider').addEventListener('change', updateImapVisibility);
       updateImapVisibility();
       getEl('btnSaveAccount').addEventListener('click', () => runAction(config, async () => {
-        const selectedProvider = valueOf('editProvider');
+        const selectedProvider = isFreemailAccount ? 'freemail' : valueOf('editProvider');
         const isOutlook = selectedProvider === 'outlook';
+        const isFreemail = selectedProvider === 'freemail';
         const passwordValue = valueOf('editPassword');
         const imapPasswordValue = valueOf('editImapPassword');
         const body = {
           email: valueOf('editEmail'),
-          client_id: valueOf('editClientId'),
-          refresh_token: valueOf('editRefreshToken'),
-          account_type: isOutlook ? 'outlook' : 'imap',
+          client_id: isOutlook ? valueOf('editClientId') : '',
+          refresh_token: isOutlook ? valueOf('editRefreshToken') : '',
+          account_type: isOutlook ? 'outlook' : (isFreemail ? 'freemail' : 'imap'),
           provider: selectedProvider,
-          imap_host: valueOf('editImapHost'),
+          imap_host: isOutlook || isFreemail ? '' : valueOf('editImapHost'),
           imap_port: toInt(valueOf('editImapPort'), 993),
           group_id: Number(valueOf('editGroup')),
           sort_order: valueOf('editSortOrder'),
@@ -777,10 +865,10 @@
           forward_enabled: checked('editForwardEnabled'),
           aliases: valueOf('editAliases').split(/\r?\n|,/).map((item) => item.trim()).filter(Boolean),
         };
-        if (passwordValue || !account.has_password) {
+        if (isOutlook && (passwordValue || !account.has_password)) {
           body.password = passwordValue;
         }
-        if (imapPasswordValue || !account.has_imap_password) {
+        if (!isOutlook && !isFreemail && (imapPasswordValue || !account.has_imap_password)) {
           body.imap_password = imapPasswordValue;
         }
         const payload = await Api.apiRequest(config, `/api/accounts/${accountId}`, {
@@ -843,7 +931,10 @@
 
   async function loadTempEmailAccounts(config, target) {
     target.innerHTML = '<div class="card muted">正在加载临时邮箱...</div>';
-    const payload = await Api.apiRequest(config, '/api/temp-emails');
+    const [payload, cloudflareChannels] = await Promise.all([
+      Api.apiRequest(config, '/api/temp-emails'),
+      loadCloudflareChannels(config),
+    ]);
     const emails = Array.isArray(payload.emails) ? payload.emails : [];
     mailState.tempEmails = emails;
     const filter = getEl('tempProviderFilter')?.value || 'all';
@@ -874,7 +965,8 @@
       ${showCloudflareGlobal ? `
         <div class="item cloudflare-entry">
           <div class="item-title">Cloudflare所有邮件</div>
-          <div class="item-meta">查看当前 Worker 中的全部邮件，可按收件地址过滤。</div>
+          <div class="item-meta">查看当前 Worker 中的全部邮件，可按渠道和收件地址过滤。</div>
+          ${cloudflareChannels.length ? `<label><span>Cloudflare 渠道</span><select id="tempCloudflareChannelSelect">${renderCloudflareChannelOptions(cloudflareChannels, mailState.selectedCloudflareChannelId)}</select></label>` : ''}
           <div class="item-actions">
             <button class="small-btn" type="button" data-temp-action="cloudflare-global">查看全部</button>
           </div>
@@ -898,6 +990,9 @@
         `;
       }).join('') : (!showCloudflareGlobal ? '<div class="card muted">暂无临时邮箱。</div>' : '')}
     `;
+    getEl('tempCloudflareChannelSelect')?.addEventListener('change', (event) => {
+      mailState.selectedCloudflareChannelId = event.target.value || '';
+    });
     getEl('tempProviderFilter').addEventListener('change', () => {
       runAction(config, () => loadTempEmailAccounts(config, target), '正在筛选临时邮箱...');
     });
@@ -1149,6 +1244,13 @@
 
   async function loadCloudflareGlobalMessages(config, append) {
     const target = getEl('mailEmails');
+    const selectedChannel = getEl('cloudflareGlobalChannelSelect')?.value
+      || getEl('tempCloudflareChannelSelect')?.value
+      || mailState.selectedCloudflareChannelId
+      || '';
+    if (selectedChannel) {
+      mailState.selectedCloudflareChannelId = selectedChannel;
+    }
     if (!append) {
       mailState.cloudflareFilter = valueOf('cloudflareAddressFilter') || mailState.cloudflareFilter || '';
       mailState.cloudflareOffset = 0;
@@ -1162,6 +1264,7 @@
       limit: 50,
       offset: mailState.cloudflareOffset,
       address: mailState.cloudflareFilter,
+      channel_id: mailState.selectedCloudflareChannelId,
     }), { timeoutMs: 70000 });
 
     const emails = Array.isArray(payload.emails) ? payload.emails : [];
@@ -1175,10 +1278,12 @@
     const target = getEl('mailEmails');
     const emails = mailState.cloudflareEmails;
     const queried = payload.queried_email && payload.fallback_used ? ` · 实际查询 ${payload.queried_email}` : '';
+    const channels = Array.isArray(mailState.cloudflareChannels) ? mailState.cloudflareChannels : [];
     target.innerHTML = `
       <div class="card">
         <div class="item-title">Cloudflare所有邮件</div>
         <div class="item-meta">已加载 ${escapeHtml(emails.length)} / ${escapeHtml(payload.total_count ?? emails.length)}${escapeHtml(queried)}</div>
+        ${channels.length ? `<label><span>Cloudflare 渠道</span><select id="cloudflareGlobalChannelSelect">${renderCloudflareChannelOptions(channels, mailState.selectedCloudflareChannelId)}</select></label>` : ''}
         <label><span>收件地址过滤</span><input id="cloudflareAddressFilter" value="${escapeHtml(mailState.cloudflareFilter)}" placeholder="user@example.com"></label>
         <div class="toolbar wrap">
           <button id="btnApplyCloudflareFilter" class="secondary-btn" type="button">查询</button>
@@ -1202,6 +1307,10 @@
       </div>
       <div id="cloudflareMailDetail"></div>
     `;
+    getEl('cloudflareGlobalChannelSelect')?.addEventListener('change', (event) => {
+      mailState.selectedCloudflareChannelId = event.target.value || '';
+      runAction(config, () => loadCloudflareGlobalMessages(config, false), '正在切换 Cloudflare 渠道...');
+    });
     getEl('btnApplyCloudflareFilter').addEventListener('click', () => {
       mailState.cloudflareFilter = valueOf('cloudflareAddressFilter');
       runAction(config, () => loadCloudflareGlobalMessages(config, false), '正在加载 Cloudflare 所有邮件...');
@@ -1334,15 +1443,20 @@
   async function renderImportView() {
     setContent('<div class="card muted">正在加载导入工具...</div>');
     await withSession(async (config) => {
-      const [groups, tags] = await Promise.all([loadGroups(config), loadTags(config)]);
+      const [groups, tags, cloudflareChannels] = await Promise.all([
+        loadGroups(config),
+        loadTags(config),
+        loadCloudflareChannels(config),
+      ]);
       const defaultGroupId = groups.find((group) => !isTempEmailGroup(group))?.id || groups[0]?.id || '';
+      const importableNormalProviders = normalProviders.filter(([key]) => key !== 'freemail');
       setContent(`
         <div class="card">
           <label><span>导入对象</span><select id="importMode">${renderOptions([['normal', '普通邮箱'], ['temp', '临时邮箱']], 'normal')}</select></label>
           <div id="normalImportFields">
             <label><span>目标分组</span><select id="importGroup">${groupOptions(groups, defaultGroupId, false)}</select></label>
             <div class="row">
-              <label><span>邮箱类型</span><select id="importProvider">${renderOptions(normalProviders, 'outlook')}</select></label>
+              <label><span>邮箱类型</span><select id="importProvider">${renderOptions(importableNormalProviders, 'outlook')}</select></label>
               <label><span>Outlook 格式</span><select id="importFormat">${renderOptions([
         ['client_id_refresh_token', 'ClientID 在前'],
         ['refresh_token_client_id', 'RefreshToken 在前'],
@@ -1366,6 +1480,9 @@
           </div>
           <div id="tempImportFields" class="hidden">
             <label><span>临时邮箱渠道</span><select id="tempImportProvider">${renderOptions(tempProviders, 'gptmail')}</select></label>
+            <div id="tempImportCloudflareChannelWrap" class="hidden">
+              <label><span>Cloudflare 渠道</span><select id="tempImportCloudflareChannel">${renderCloudflareChannelOptions(cloudflareChannels, mailState.selectedCloudflareChannelId)}</select></label>
+            </div>
           </div>
           <label><span>账号内容</span><textarea id="importText" placeholder="每行一个账号"></textarea></label>
           <button id="btnImportSubmit" class="primary-btn" type="button">导入</button>
@@ -1375,6 +1492,9 @@
           <div class="row">
             <label><span>渠道</span><select id="generateProvider">${renderOptions(tempProviders, 'gptmail')}</select></label>
             <label><span>域名</span><select id="generateDomain"></select></label>
+          </div>
+          <div id="generateCloudflareChannelWrap" class="hidden">
+            <label><span>Cloudflare 渠道</span><select id="generateCloudflareChannel">${renderCloudflareChannelOptions(cloudflareChannels, mailState.selectedCloudflareChannelId)}</select></label>
           </div>
           <div class="row">
             <label><span>用户名 / 前缀</span><input id="generateUsername"></label>
@@ -1395,12 +1515,25 @@
       function updateProviderFields() {
         getEl('customImapImportFields').classList.toggle('hidden', valueOf('importProvider') !== 'custom');
       }
+      function updateTempCloudflareFields() {
+        getEl('tempImportCloudflareChannelWrap')?.classList.toggle('hidden', valueOf('tempImportProvider') !== 'cloudflare');
+        getEl('generateCloudflareChannelWrap')?.classList.toggle('hidden', valueOf('generateProvider') !== 'cloudflare');
+      }
       getEl('importMode').addEventListener('change', updateImportMode);
       getEl('importProvider').addEventListener('change', updateProviderFields);
+      getEl('tempImportProvider').addEventListener('change', updateTempCloudflareFields);
+      getEl('generateCloudflareChannel')?.addEventListener('change', () => {
+        mailState.selectedCloudflareChannelId = valueOf('generateCloudflareChannel');
+        loadTempDomains(config);
+      });
       updateImportMode();
       updateProviderFields();
+      updateTempCloudflareFields();
       getEl('btnImportSubmit').addEventListener('click', () => submitImport(config));
-      getEl('generateProvider').addEventListener('change', () => loadTempDomains(config));
+      getEl('generateProvider').addEventListener('change', () => {
+        updateTempCloudflareFields();
+        loadTempDomains(config);
+      });
       getEl('btnLoadTempDomains').addEventListener('click', () => loadTempDomains(config));
       getEl('btnGenerateTempEmail').addEventListener('click', () => generateTempEmail(config));
       await loadTempDomains(config);
@@ -1413,12 +1546,18 @@
       const result = getEl('importResult');
       result.innerHTML = '<div class="card muted">正在导入...</div>';
       if (mode === 'temp') {
+        const tempProvider = valueOf('tempImportProvider');
+        const tempBody = {
+          provider: tempProvider,
+          account_string: valueOf('importText'),
+        };
+        if (tempProvider === 'cloudflare') {
+          const cfChannelId = valueOf('tempImportCloudflareChannel') || mailState.selectedCloudflareChannelId;
+          if (cfChannelId) tempBody.cloudflare_channel_id = cfChannelId;
+        }
         const payload = await Api.apiRequest(config, '/api/temp-emails/import', {
           method: 'POST',
-          body: {
-            provider: valueOf('tempImportProvider'),
-            account_string: valueOf('importText'),
-          },
+          body: tempBody,
           timeoutMs: 70000,
         });
         result.innerHTML = renderResult(payload);
@@ -1452,7 +1591,12 @@
     select.innerHTML = '<option value="">默认</option>';
     if (provider === 'gptmail') return;
     await runAction(config, async () => {
-      const endpoint = provider === 'duckmail' ? '/api/duckmail/domains' : '/api/cloudflare/domains';
+      const channelId = provider === 'cloudflare'
+        ? (valueOf('generateCloudflareChannel') || mailState.selectedCloudflareChannelId || '')
+        : '';
+      const endpoint = provider === 'duckmail'
+        ? '/api/duckmail/domains'
+        : pathWithQuery('/api/cloudflare/domains', { channel_id: channelId });
       const payload = await Api.apiRequest(config, endpoint, { timeoutMs: 70000 });
       const domains = Array.isArray(payload.domains) ? payload.domains : [];
       select.innerHTML = '<option value="">默认</option>' + domains.map((item) => {
@@ -1478,6 +1622,8 @@
       } else if (provider === 'cloudflare') {
         body.username = username;
         body.domain = domain;
+        const channelId = valueOf('generateCloudflareChannel') || mailState.selectedCloudflareChannelId;
+        if (channelId) body.channel_id = channelId;
       }
       const payload = await Api.apiRequest(config, '/api/temp-emails/generate', {
         method: 'POST',
@@ -1559,11 +1705,28 @@
     }, '正在加载刷新...');
   }
 
+  const REFRESH_STREAM_TICKET_ENDPOINTS = {
+    '/api/accounts/refresh-all': '/api/accounts/refresh-all-task',
+    '/api/accounts/refresh-failed-stream': '/api/accounts/refresh-failed-task',
+  };
+
   async function startRefreshStream(config, path) {
     await runAction(config, async () => {
       const log = getEl('refreshStreamLog');
       log.textContent = '';
-      await Api.apiStreamRequest(config, path, (event) => {
+      let streamPath = path;
+      const ticketEndpoint = REFRESH_STREAM_TICKET_ENDPOINTS[path];
+      if (ticketEndpoint) {
+        const ticket = await Api.apiRequest(config, ticketEndpoint, {
+          method: 'POST',
+          body: {},
+        });
+        if (!ticket || !ticket.task_id) {
+          throw new Error((ticket && (ticket.error || ticket.message)) || '创建刷新任务失败');
+        }
+        streamPath = ticket.stream_url || pathWithQuery(path, { task_id: ticket.task_id });
+      }
+      await Api.apiStreamRequest(config, streamPath, (event) => {
         const type = event.type || 'message';
         const line = `[${type}] ${event.email || event.message || ''} ${event.current ? `${event.current}/${event.total}` : ''} 成功:${event.success_count ?? ''} 失败:${event.failed_count ?? ''}`;
         log.textContent += `${line}\n`;
@@ -1825,7 +1988,10 @@
 
       getEl('btnExportAll').addEventListener('click', () => runAction(config, async () => {
         const token = await getVerifyToken();
-        getEl('exportResult').value = await Api.apiTextRequest(config, `/api/accounts/export?verify_token=${encodeURIComponent(token)}`, {
+        getEl('exportResult').value = await Api.apiTextRequest(config, '/api/accounts/export', {
+          method: 'POST',
+          headers: { 'X-Export-Verify-Token': token },
+          body: { verify_token: token },
           timeoutMs: 70000,
         });
       }, '正在导出全部...'));
@@ -1940,6 +2106,14 @@
       const forwardAccountDelaySeconds = forwardExecutionMode === 'parallel'
         ? '0'
         : (settings.forward_account_delay_seconds || '0');
+      const gptmailKeyField = getSecretFieldDisplay(settings, 'gptmail_api_key');
+      const duckmailKeyField = getSecretFieldDisplay(settings, 'duckmail_api_key');
+      const smtpPasswordField = getSecretFieldDisplay(settings, 'smtp_password');
+      const telegramTokenField = getSecretFieldDisplay(settings, 'telegram_bot_token');
+      const wecomWebhookField = getSecretFieldDisplay(settings, 'wecom_webhook_url');
+      const feishuWebhookField = getSecretFieldDisplay(settings, 'feishu_webhook_url');
+      const feishuSignSecretField = getSecretFieldDisplay(settings, 'feishu_sign_secret', '可选，填写机器人签名校验密钥');
+      const externalKeyField = getSecretFieldDisplay(settings, 'external_api_key');
       const webdavPasswordPlaceholder = settings.webdav_backup_password_configured ? '已配置，留空保持不变' : '';
       setContent(`
         <div class="card">
@@ -1964,12 +2138,12 @@
         </div>
         <div class="card">
           <div class="item-title">临时邮箱服务</div>
-          <label><span>GPTMail API Key</span><input id="settingGptmailKey" value="${escapeHtml(settings.gptmail_api_key || '')}"></label>
+          <label><span>GPTMail API Key</span><input id="settingGptmailKey" value="${escapeHtml(gptmailKeyField.value)}" placeholder="${escapeHtml(gptmailKeyField.placeholder)}"></label>
+          <label class="check-row"><input id="settingClearGptmailKey" type="checkbox"><span>清空已保存的 GPTMail API Key</span></label>
           <label><span>DuckMail API 地址</span><input id="settingDuckmailBaseUrl" value="${escapeHtml(settings.duckmail_base_url || '')}"></label>
-          <label><span>DuckMail API Key</span><input id="settingDuckmailApiKey" value="${escapeHtml(settings.duckmail_api_key || '')}"></label>
-          <label><span>Cloudflare Worker 域名</span><input id="settingCloudflareWorkerDomain" value="${escapeHtml(settings.cloudflare_worker_domain || '')}"></label>
-          <label><span>Cloudflare 邮箱域名</span><input id="settingCloudflareEmailDomains" value="${escapeHtml(settings.cloudflare_email_domains || '')}"></label>
-          <label><span>Cloudflare 管理密码</span><input id="settingCloudflareAdminPassword" type="password" value="${escapeHtml(settings.cloudflare_admin_password || '')}"></label>
+          <label><span>DuckMail API Key</span><input id="settingDuckmailApiKey" value="${escapeHtml(duckmailKeyField.value)}" placeholder="${escapeHtml(duckmailKeyField.placeholder)}"></label>
+          <label class="check-row"><input id="settingClearDuckmailApiKey" type="checkbox"><span>清空已保存的 DuckMail API Key</span></label>
+          <div class="item-meta">Cloudflare 多渠道配置请在 Web 端「系统设置 → Cloudflare 临时邮箱」中管理。</div>
         </div>
         <div class="card">
           <div class="item-title">转发</div>
@@ -1989,7 +2163,7 @@
           </div>
           <div class="row">
             <label><span>邮件时间窗口（分钟）</span><input id="settingForwardWindow" type="number" value="${escapeHtml(settings.forward_email_window_minutes || '0')}"></label>
-            <label><span>SMTP 类型</span><select id="settingSmtpProvider">${renderOptions(normalProviders.filter(([key]) => key !== 'gmail'), settings.smtp_provider || 'custom')}</select></label>
+            <label><span>SMTP 类型</span><select id="settingSmtpProvider">${renderOptions(smtpForwardProviders, settings.smtp_provider || 'custom')}</select></label>
           </div>
           <label class="check-row"><input id="settingForwardJunk" type="checkbox" ${boolSetting(settings.forward_include_junkemail) ? 'checked' : ''}><span>转发垃圾箱邮件</span></label>
           <label><span>SMTP 收件人</span><input id="settingForwardRecipient" value="${escapeHtml(settings.email_forward_recipient || '')}"></label>
@@ -1998,18 +2172,21 @@
             <label><span>SMTP 端口</span><input id="settingSmtpPort" type="number" value="${escapeHtml(settings.smtp_port || '465')}"></label>
           </div>
           <label><span>SMTP 用户名</span><input id="settingSmtpUsername" value="${escapeHtml(settings.smtp_username || '')}"></label>
-          <label><span>SMTP 密码</span><input id="settingSmtpPassword" type="password" value="${escapeHtml(settings.smtp_password || '')}"></label>
+          <label><span>SMTP 密码</span><input id="settingSmtpPassword" type="password" value="${escapeHtml(smtpPasswordField.value)}" placeholder="${escapeHtml(smtpPasswordField.placeholder)}"></label>
           <label><span>SMTP 发件人</span><input id="settingSmtpFromEmail" value="${escapeHtml(settings.smtp_from_email || '')}"></label>
           <label class="check-row"><input id="settingSmtpTls" type="checkbox" ${boolSetting(settings.smtp_use_tls) ? 'checked' : ''}><span>SMTP TLS</span></label>
           <label class="check-row"><input id="settingSmtpSsl" type="checkbox" ${boolSetting(settings.smtp_use_ssl, true) ? 'checked' : ''}><span>SMTP SSL</span></label>
-          <label><span>Telegram Bot Token</span><input id="settingTelegramBotToken" type="password" value="${escapeHtml(settings.telegram_bot_token || '')}"></label>
+          <label><span>Telegram Bot Token</span><input id="settingTelegramBotToken" type="password" value="${escapeHtml(telegramTokenField.value)}" placeholder="${escapeHtml(telegramTokenField.placeholder)}"></label>
           <div class="row">
             <label><span>Telegram Chat ID</span><input id="settingTelegramChatId" value="${escapeHtml(settings.telegram_chat_id || '')}"></label>
             <label><span>Telegram Topic ID</span><input id="settingTelegramTopicId" value="${escapeHtml(settings.telegram_topic_id || '')}" placeholder="可选"></label>
           </div>
           <label><span>Telegram 代理</span><input id="settingTelegramProxyUrl" value="${escapeHtml(settings.telegram_proxy_url || '')}"></label>
-          <label><span>企业微信 Webhook</span><input id="settingWecomWebhookUrl" type="password" value="${escapeHtml(settings.wecom_webhook_url || '')}"></label>
-          <label><span>飞书 Webhook</span><input id="settingFeishuWebhookUrl" type="password" value="${escapeHtml(settings.feishu_webhook_url || '')}"></label>
+          <label><span>企业微信 Webhook</span><input id="settingWecomWebhookUrl" type="password" value="${escapeHtml(wecomWebhookField.value)}" placeholder="${escapeHtml(wecomWebhookField.placeholder)}"></label>
+          <label><span>飞书 Webhook</span><input id="settingFeishuWebhookUrl" type="password" value="${escapeHtml(feishuWebhookField.value)}" placeholder="${escapeHtml(feishuWebhookField.placeholder)}"></label>
+          <label class="check-row"><input id="settingFeishuClearWebhook" type="checkbox"><span>清空已保存的飞书 Webhook</span></label>
+          <label><span>飞书签名密钥</span><input id="settingFeishuSignSecret" type="password" value="${escapeHtml(feishuSignSecretField.value)}" placeholder="${escapeHtml(feishuSignSecretField.placeholder)}"></label>
+          <label class="check-row"><input id="settingFeishuClearSignSecret" type="checkbox"><span>清空已保存的飞书签名密钥</span></label>
         </div>
         <div class="card">
           <div class="item-title">WebDAV 备份</div>
@@ -2022,7 +2199,8 @@
           <div class="item-meta">上次：${escapeHtml(settings.webdav_backup_last_status || '')} ${escapeHtml(settings.webdav_backup_last_message || '')}</div>
         </div>
         <div class="card">
-          <label><span>对外 API Key</span><input id="settingExternalKey" value="${escapeHtml(settings.external_api_key || '')}"></label>
+          <label><span>对外 API Key</span><input id="settingExternalKey" value="${escapeHtml(externalKeyField.value)}" placeholder="${escapeHtml(externalKeyField.placeholder)}"></label>
+          <label class="check-row"><input id="settingClearExternalKey" type="checkbox"><span>清空已保存的对外 API Key</span></label>
           <div class="toolbar wrap">
             <button id="btnSaveSettings" class="primary-btn" type="button">保存设置</button>
             ${legacyRefreshRetired ? '' : '<button id="btnValidateRefreshCron" class="secondary-btn" type="button">校验刷新 Cron</button>'}
@@ -2060,23 +2238,18 @@
   }
 
   function collectSettingsPayload() {
+    const loadedSettings = mailState.lastLoadedSettings || {};
     const forwardCheckIntervalSeconds = toInt(valueOf('settingForwardCheckIntervalSeconds'), 300);
     const forwardExecutionMode = valueOf('settingForwardExecutionMode') === 'parallel' ? 'parallel' : 'serial';
     const forwardAccountDelaySeconds = forwardExecutionMode === 'parallel' ? 0 : toInt(valueOf('settingForwardAccountDelay'), 0);
     const legacyRefreshRetired = mailState.refreshStrategy?.legacy_retired === true;
     const payload = {
-      gptmail_api_key: valueOf('settingGptmailKey'),
       app_timezone: valueOf('settingTimezone'),
       refresh_delay_seconds: valueOf('settingRefreshDelay'),
       show_account_created_at: checked('settingShowCreated'),
       show_account_sort_order: checked('settingShowSort'),
       show_group_id: checked('settingShowGroupId'),
-      external_api_key: valueOf('settingExternalKey'),
       duckmail_base_url: valueOf('settingDuckmailBaseUrl'),
-      duckmail_api_key: valueOf('settingDuckmailApiKey'),
-      cloudflare_worker_domain: valueOf('settingCloudflareWorkerDomain'),
-      cloudflare_email_domains: valueOf('settingCloudflareEmailDomains'),
-      cloudflare_admin_password: valueOf('settingCloudflareAdminPassword'),
       forward_channels: Array.from(document.querySelectorAll('[name="settingForwardChannel"]:checked')).map((item) => item.value),
       forward_check_interval_seconds: forwardCheckIntervalSeconds,
       forward_check_interval_minutes: Math.max(1, Math.min(60, Math.ceil(forwardCheckIntervalSeconds / 60))),
@@ -2089,25 +2262,35 @@
       smtp_host: valueOf('settingSmtpHost'),
       smtp_port: valueOf('settingSmtpPort'),
       smtp_username: valueOf('settingSmtpUsername'),
-      smtp_password: valueOf('settingSmtpPassword'),
       smtp_from_email: valueOf('settingSmtpFromEmail'),
       smtp_provider: valueOf('settingSmtpProvider'),
       smtp_use_tls: checked('settingSmtpTls'),
       smtp_use_ssl: checked('settingSmtpSsl'),
-      telegram_bot_token: valueOf('settingTelegramBotToken'),
       telegram_chat_id: valueOf('settingTelegramChatId'),
       telegram_topic_id: valueOf('settingTelegramTopicId'),
       telegram_proxy_url: valueOf('settingTelegramProxyUrl'),
-      wecom_webhook_url: valueOf('settingWecomWebhookUrl'),
-      feishu_webhook_url: valueOf('settingFeishuWebhookUrl'),
       webdav_backup_enabled: checked('settingWebdavEnabled'),
       webdav_backup_url: valueOf('settingWebdavUrl'),
       webdav_backup_username: valueOf('settingWebdavUsername'),
       webdav_backup_cron: valueOf('settingWebdavCron'),
       webdav_backup_verify_password: valueOf('settingWebdavVerifyPassword'),
     };
+    applyMaskedSecretField(payload, loadedSettings, 'settingGptmailKey', 'gptmail_api_key', { clearCheckboxId: 'settingClearGptmailKey' });
+    applyMaskedSecretField(payload, loadedSettings, 'settingDuckmailApiKey', 'duckmail_api_key', { clearCheckboxId: 'settingClearDuckmailApiKey' });
+    applyMaskedSecretField(payload, loadedSettings, 'settingExternalKey', 'external_api_key', { clearCheckboxId: 'settingClearExternalKey' });
+    applyMaskedSecretField(payload, loadedSettings, 'settingSmtpPassword', 'smtp_password', { trim: false });
+    applyMaskedSecretField(payload, loadedSettings, 'settingTelegramBotToken', 'telegram_bot_token');
+    applyMaskedSecretField(payload, loadedSettings, 'settingWecomWebhookUrl', 'wecom_webhook_url');
+    applyMaskedSecretField(payload, loadedSettings, 'settingFeishuWebhookUrl', 'feishu_webhook_url', {
+      clearCheckboxId: 'settingFeishuClearWebhook',
+      clearPayloadKey: 'feishu_clear_webhook',
+    });
+    applyMaskedSecretField(payload, loadedSettings, 'settingFeishuSignSecret', 'feishu_sign_secret', {
+      clearCheckboxId: 'settingFeishuClearSignSecret',
+      clearPayloadKey: 'feishu_clear_sign_secret',
+    });
     const webdavPassword = getEl('settingWebdavPassword')?.value ?? '';
-    if (webdavPassword || !mailState.lastLoadedSettings?.webdav_backup_password_configured) {
+    if (webdavPassword || !loadedSettings.webdav_backup_password_configured) {
       payload.webdav_backup_password = webdavPassword;
     }
     if (!legacyRefreshRetired && getEl('settingScheduledRefresh')) {
@@ -2168,6 +2351,8 @@
       },
       feishu: {
         webhook_url: valueOf('settingFeishuWebhookUrl'),
+        sign_secret: valueOf('settingFeishuSignSecret'),
+        clear_sign_secret: checked('settingFeishuClearSignSecret'),
       },
     };
   }
