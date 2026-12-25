@@ -300,6 +300,20 @@ def active_skin_css():
     return response
 
 
+@app.after_request
+def apply_versioned_static_cache_headers(response):
+    """为带非空版本哈希参数（v）的 /static/ 资源设置长期不可变缓存，消除刷新时的 304 往返。"""
+    if (
+        request.method in ('GET', 'HEAD')
+        and request.path.startswith('/static/')
+        and response.status_code in (200, 304)
+        and (request.args.get('v') or '').strip()
+    ):
+        response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        response.headers.pop('Expires', None)
+    return response
+
+
 @app.route('/')
 @login_required
 def index():

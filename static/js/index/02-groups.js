@@ -247,18 +247,70 @@
         }
 
         // iCloud 托管隐私子邮箱集成辅助函数
-        async function loadICloudManagedMailboxes() {
-            try {
-                const response = await fetch('/api/icloud/managed-mailboxes');
-                const data = await response.json();
-                if (response.ok && data && data.success && Array.isArray(data.mailboxes)) {
-                    icloudManagedMailboxes = data.mailboxes;
-                    return icloudManagedMailboxes;
-                }
-            } catch (_error) {
-                // 不阻塞普通分组加载
+        let icloudManagedMailboxesLoaded = false;
+        let icloudManagedMailboxesInFlight = null;
+        let icloudManagedMailboxesRequestSeq = 0;
+        let icloudManagedMailboxesVersion = 0;
+        let freemailInstancesPrefetchInFlight = null;
+        let freemailInstancesPrefetchSeq = 0;
+        let groupListLoadSeq = 0;
+        let activeAccountListRequest = {
+            seq: 0,
+            mode: '',
+            groupId: null,
+            inFlight: false,
+        };
+
+        async function loadICloudManagedMailboxes({ force = false } = {}) {
+            if (!force && icloudManagedMailboxesInFlight) {
+                return icloudManagedMailboxesInFlight;
             }
-            return icloudManagedMailboxes || [];
+            const requestSeq = ++icloudManagedMailboxesRequestSeq;
+            const task = (async () => {
+                try {
+                    const response = await fetch('/api/icloud/managed-mailboxes');
+                    const data = await response.json();
+                    if (response.ok && data && data.success && Array.isArray(data.mailboxes)) {
+                        if (requestSeq === icloudManagedMailboxesRequestSeq) {
+                            icloudManagedMailboxes = data.mailboxes;
+                            icloudManagedMailboxesLoaded = true;
+                            icloudManagedMailboxesVersion += 1;
+                            invalidateStaleICloudAccountCaches();
+                        }
+                        return icloudManagedMailboxes;
+                    }
+                } catch (_error) {
+                    // 不阻塞普通分组加载
+                } finally {
+                    if (icloudManagedMailboxesInFlight === task) {
+                        icloudManagedMailboxesInFlight = null;
+                    }
+                }
+                return icloudManagedMailboxes || [];
+            })();
+            icloudManagedMailboxesInFlight = task;
+            return task;
+        }
+
+        function startBackgroundFreemailInstancesLoad({ force = false } = {}) {
+            if (typeof loadFreemailInstancesQuietly !== 'function') {
+                return Promise.resolve(false);
+            }
+            if (!force && freemailInstancesPrefetchInFlight) {
+                return freemailInstancesPrefetchInFlight;
+            }
+            const requestSeq = ++freemailInstancesPrefetchSeq;
+            const task = Promise.resolve()
+                .then(() => loadFreemailInstancesQuietly())
+                .then(() => requestSeq === freemailInstancesPrefetchSeq)
+                .catch(() => false)
+                .finally(() => {
+                    if (freemailInstancesPrefetchInFlight === task) {
+                        freemailInstancesPrefetchInFlight = null;
+                    }
+                });
+            freemailInstancesPrefetchInFlight = task;
+            return task;
         }
 
         function isICloudNamedGroup(group) {
@@ -316,6 +368,12 @@
 
         function getICloudManagedCountForGroupNode(node) {
             if (!node) return 0;
+            const hasLoadedList = icloudManagedMailboxesLoaded
+                || (Array.isArray(icloudManagedMailboxes) && icloudManagedMailboxes.length > 0);
+            if (!hasLoadedList) {
+                const fallbackCount = Number(node.icloud_managed_count);
+                return Number.isFinite(fallbackCount) && fallbackCount > 0 ? fallbackCount : 0;
+            }
             const seen = new Set();
             function collect(currentNode) {
                 getICloudManagedMailboxesForGroup(currentNode.id).forEach(item => {
@@ -329,7 +387,11 @@
 
         function isICloudTargetGroup(group) {
             if (!group || isSystemGroup(group)) return false;
-            return isICloudNamedGroup(group) || getICloudManagedMailboxesForGroup(group.id).length > 0;
+            const hasLoadedList = icloudManagedMailboxesLoaded
+                || (Array.isArray(icloudManagedMailboxes) && icloudManagedMailboxes.length > 0);
+            return isICloudNamedGroup(group)
+                || getICloudManagedMailboxesForGroup(group.id).length > 0
+                || (!hasLoadedList && Number(group.icloud_managed_count || 0) > 0);
         }
 
         function mergeICloudManagedAccounts(accounts, managedItems) {
@@ -345,10 +407,250 @@
             return base;
         }
 
+        function buildGroupICloudUiSnapshot(flatGroups = groups) {
+            const tree = buildGroupTree(Array.isArray(flatGroups) ? flatGroups : []);
+            const counts = new Map();
+            const targets = new Map();
+            function visit(nodes) {
+                (nodes || []).forEach(node => {
+                    const gid = Number(node.id);
+                    const isTemp = node.name === '临时邮箱';
+                    counts.set(gid, isTemp ? 0 : getICloudManagedCountForGroupNode(node));
+                    targets.set(gid, isICloudTargetGroup(node));
+                    if (node.children?.length) {
+                        visit(node.children);
+                    }
+                });
+            }
+            visit(tree);
+            return { counts, targets };
+        }
+
+        function hasGroupICloudCountChanged(beforeSnapshot, afterSnapshot) {
+            if (!beforeSnapshot || !afterSnapshot) return true;
+            if (beforeSnapshot.counts.size !== afterSnapshot.counts.size) return true;
+            for (const [gid, count] of afterSnapshot.counts.entries()) {
+                if (beforeSnapshot.counts.get(gid) !== count) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function getICloudManagedItemsSignature(items) {
+            if (!Array.isArray(items) || !items.length) return '';
+            return items
+                .map(item => {
+                    const meta = item?.icloud_meta || {};
+                    return [
+                        String(item?.email || '').trim().toLowerCase(),
+                        Number(meta.id) || 0,
+                        item?.status || '',
+                        meta.usable ? '1' : '0',
+                        String(meta.label || ''),
+                        String(meta.note || ''),
+                        String(meta.forward_to || ''),
+                        String(meta.conflict || ''),
+                        Number(meta.mailbox_group_id) || 0,
+                    ].join('\u001f');
+                })
+                .sort()
+                .join('\u001e');
+        }
+
+        function reconcileGroupListPreserveScroll() {
+            if (groupDragState.isDragging || !Array.isArray(groups) || !groups.length) {
+                return;
+            }
+            const container = document.getElementById('groupList');
+            const prevScrollTop = container ? container.scrollTop : 0;
+            renderGroupList(groups);
+            if (container) {
+                container.scrollTop = prevScrollTop;
+            }
+        }
+
+        function invalidateStaleICloudAccountCaches() {
+            if (typeof accountsCache !== 'object' || accountsCache === null) {
+                return;
+            }
+            Object.keys(accountsCache).forEach(cacheKey => {
+                if (cacheKey === 'temp') return;
+                const gid = Number(cacheKey);
+                if (!Number.isFinite(gid) || gid <= 0) return;
+                const cachedList = Array.isArray(accountsCache[cacheKey]) ? accountsCache[cacheKey] : [];
+                const existingManaged = cachedList.filter(item => item && item.is_icloud_managed);
+                const nextManaged = getICloudManagedMailboxesForGroup(gid);
+                if (getICloudManagedItemsSignature(existingManaged) !== getICloudManagedItemsSignature(nextManaged)) {
+                    delete accountsCache[cacheKey];
+                }
+            });
+        }
+
+        function reconcileCurrentGroupICloudView(beforeSnapshot) {
+            if (!Array.isArray(groups) || !groups.length) {
+                return;
+            }
+            const afterSnapshot = buildGroupICloudUiSnapshot(groups);
+
+            if (hasGroupICloudCountChanged(beforeSnapshot, afterSnapshot)) {
+                reconcileGroupListPreserveScroll();
+            }
+
+            invalidateStaleICloudAccountCaches();
+
+            if (isTempEmailGroup || !currentGroupId) {
+                return;
+            }
+            const normalizedCurrentGroupId = Number(currentGroupId);
+            const currentGroup = getGroupById(normalizedCurrentGroupId);
+            if (!currentGroup || isSystemGroup(currentGroup)) {
+                return;
+            }
+
+            const wasICloudTarget = !!(beforeSnapshot && beforeSnapshot.targets.get(normalizedCurrentGroupId));
+            const isNowICloudTarget = !!afterSnapshot.targets.get(normalizedCurrentGroupId);
+            if (wasICloudTarget !== isNowICloudTarget) {
+                updateAccountPanelActions();
+            }
+
+            const managedItems = getICloudManagedMailboxesForGroup(normalizedCurrentGroupId);
+            const existingManagedInView = (currentAccountListSource || []).filter(item => item && item.is_icloud_managed);
+            const isAllScopeSearch = accountPaginationState.mode === 'search' && getAccountSearchScope() === 'all';
+            const isRelevantICloudGroup = isICloudNamedGroup(currentGroup)
+                || Number(currentGroup.icloud_managed_count || 0) > 0
+                || managedItems.length > 0
+                || existingManagedInView.length > 0;
+
+            if (!isRelevantICloudGroup && !isAllScopeSearch) {
+                return;
+            }
+
+            if (
+                activeAccountListRequest.inFlight
+                && (
+                    activeAccountListRequest.mode === 'search'
+                    || Number(activeAccountListRequest.groupId) === normalizedCurrentGroupId
+                )
+            ) {
+                return;
+            }
+
+            if (hasAccountServerSideFilters()) {
+                return;
+            }
+
+            const accountListEl = document.getElementById('accountList');
+            const prevScrollTop = accountListEl ? accountListEl.scrollTop : 0;
+
+            if (
+                accountPaginationState.mode === 'group'
+                && Number(accountPaginationState.key) === normalizedCurrentGroupId
+            ) {
+                const realAccounts = (currentAccountListSource || []).filter(item => item && !item.is_icloud_managed);
+                const nextAccounts = mergeICloudManagedAccounts(realAccounts, managedItems);
+                const nextManagedInView = nextAccounts.filter(item => item && item.is_icloud_managed);
+                if (getICloudManagedItemsSignature(existingManagedInView) === getICloudManagedItemsSignature(nextManagedInView)) {
+                    return;
+                }
+                const baseTotal = Number.isFinite(Number(accountPaginationState.baseTotal))
+                    ? Number(accountPaginationState.baseTotal)
+                    : Math.max(0, (Number(accountPaginationState.total) || 0) - existingManagedInView.length);
+                const totalWithManaged = baseTotal + (nextAccounts.length - realAccounts.length);
+                if (!accountPaginationState.hasMore && nextAccounts.length <= getAccountPageSize()) {
+                    accountsCache[normalizedCurrentGroupId] = nextAccounts;
+                } else {
+                    delete accountsCache[normalizedCurrentGroupId];
+                }
+                accountPaginationState = {
+                    ...accountPaginationState,
+                    total: totalWithManaged,
+                    baseTotal,
+                    loaded: nextAccounts.length,
+                };
+                renderFilteredAccountList(nextAccounts);
+                if (accountListEl) {
+                    accountListEl.scrollTop = prevScrollTop;
+                }
+                return;
+            }
+
+            if (accountPaginationState.mode === 'search') {
+                const searchQuery = getAccountSearchQuery();
+                if (!searchQuery) return;
+                const expectedSearchKey = `${getAccountSearchScopeKey()}:${searchQuery}`;
+                if (accountPaginationState.key !== expectedSearchKey) {
+                    return;
+                }
+                const pool = (getAccountSearchScope() === 'group' && normalizedCurrentGroupId)
+                    ? managedItems
+                    : (Array.isArray(icloudManagedMailboxes) ? icloudManagedMailboxes : []).map(buildICloudManagedAccountItem);
+                const matchedManaged = pool.filter(item => matchesAccountSearchTerms([
+                    item.email,
+                    item.remark,
+                    item.icloud_meta?.label,
+                    item.icloud_meta?.note,
+                    item.icloud_meta?.forward_to,
+                ], searchQuery));
+                const realAccounts = (currentAccountListSource || []).filter(item => item && !item.is_icloud_managed);
+                const nextAccounts = mergeICloudManagedAccounts(realAccounts, matchedManaged);
+                const nextManagedInView = nextAccounts.filter(item => item && item.is_icloud_managed);
+                if (getICloudManagedItemsSignature(existingManagedInView) === getICloudManagedItemsSignature(nextManagedInView)) {
+                    return;
+                }
+                const baseTotal = Number.isFinite(Number(accountPaginationState.baseTotal))
+                    ? Number(accountPaginationState.baseTotal)
+                    : Math.max(0, (Number(accountPaginationState.total) || 0) - existingManagedInView.length);
+                const totalWithManaged = baseTotal + (nextAccounts.length - realAccounts.length);
+                accountPaginationState = {
+                    ...accountPaginationState,
+                    total: totalWithManaged,
+                    baseTotal,
+                    loaded: nextAccounts.length,
+                };
+                renderFilteredAccountList(nextAccounts);
+                if (accountListEl) {
+                    accountListEl.scrollTop = prevScrollTop;
+                }
+            }
+        }
+
+        function getFreemailBoundGroupIdsSnapshot(flatGroups = groups) {
+            if (typeof isFreemailBoundGroup !== 'function' || !Array.isArray(flatGroups)) {
+                return [];
+            }
+            return flatGroups
+                .filter(group => !isSystemGroup(group) && isFreemailBoundGroup(group))
+                .map(group => Number(group.id))
+                .filter(id => Number.isFinite(id))
+                .sort((a, b) => a - b);
+        }
+
+        function reconcileFreemailBoundGroupsAfterBackgroundLoad(beforeBoundIds) {
+            if (typeof isFreemailBoundGroup !== 'function' || !Array.isArray(groups) || !groups.length) {
+                return;
+            }
+            const afterBoundIds = getFreemailBoundGroupIdsSnapshot(groups);
+            const beforeKey = (Array.isArray(beforeBoundIds) ? beforeBoundIds : []).join(',');
+            const afterKey = afterBoundIds.join(',');
+            if (beforeKey === afterKey) {
+                return;
+            }
+            reconcileGroupListPreserveScroll();
+            if (!isTempEmailGroup && currentGroupId) {
+                const currentId = Number(currentGroupId);
+                const wasCurrentBound = Array.isArray(beforeBoundIds) && beforeBoundIds.includes(currentId);
+                const isNowCurrentBound = afterBoundIds.includes(currentId);
+                if (wasCurrentBound !== isNowCurrentBound) {
+                    updateAccountPanelActions();
+                }
+            }
+        }
+
         async function refreshICloudManagedMailboxes({ reloadList = true } = {}) {
-            await loadICloudManagedMailboxes();
+            await loadICloudManagedMailboxes({ force: true });
             if (Array.isArray(groups) && groups.length) {
-                renderGroupList(groups);
+                reconcileGroupListPreserveScroll();
                 updateAccountPanelActions();
             }
             if (reloadList && !isTempEmailGroup && currentGroupId) {
@@ -363,17 +665,22 @@
             syncGroupDescriptionVisibilityButton();
             container.innerHTML = '<div class="loading loading-small"><div class="loading-spinner"></div></div>';
 
+            const loadSeq = ++groupListLoadSeq;
+            const groupsRequest = fetch('/api/groups');
+            const icloudPrefetch = loadICloudManagedMailboxes();
+            const freemailPrefetch = startBackgroundFreemailInstancesLoad();
+
             try {
-                const [response] = await Promise.all([
-                    fetch('/api/groups'),
-                    loadICloudManagedMailboxes(),
-                    typeof loadFreemailInstancesQuietly === 'function' ? loadFreemailInstancesQuietly() : Promise.resolve(),
-                ]);
+                const response = await groupsRequest;
                 const data = await response.json();
+                if (loadSeq !== groupListLoadSeq) {
+                    return;
+                }
 
                 if (data.success) {
                     groups = data.groups;
                     groupTree = buildGroupTree(groups);
+                    invalidateStaleICloudAccountCaches();
 
                     // 找到临时邮箱分组
                     const tempGroup = groups.find(g => g.name === '临时邮箱');
@@ -398,8 +705,12 @@
                     }
 
                     renderGroupList(data.groups);
+                    const icloudVersionBefore = icloudManagedMailboxesVersion;
+                    const icloudUiSnapshotBefore = buildGroupICloudUiSnapshot(groups);
+                    const freemailBoundIdsBefore = getFreemailBoundGroupIdsSnapshot(groups);
+
                     updateGroupSelects();
-                    if (document.getElementById('addGroupModal').classList.contains('show')) {
+                    if (document.getElementById('addGroupModal')?.classList?.contains('show')) {
                         const currentSortValue = parseInt(document.getElementById('groupSortPosition')?.value || '');
                         const parentId = normalizeGroupParentId(document.getElementById('groupParentSelect')?.value);
                         updateParentGroupSelect(parentId, editingGroupId);
@@ -421,6 +732,17 @@
                     }
 
                     updateMobileContext();
+
+                    icloudPrefetch.then(() => {
+                        if (loadSeq !== groupListLoadSeq) return;
+                        if (icloudManagedMailboxesVersion === icloudVersionBefore) return;
+                        reconcileCurrentGroupICloudView(icloudUiSnapshotBefore);
+                    });
+
+                    freemailPrefetch.then(() => {
+                        if (loadSeq !== groupListLoadSeq) return;
+                        reconcileFreemailBoundGroupsAfterBackgroundLoad(freemailBoundIdsBefore);
+                    });
                 } else {
                     container.innerHTML = renderEmptyStateMarkup('⚠️', data.error || '加载失败', {
                         onAction: 'loadGroups()',
@@ -428,6 +750,9 @@
                     });
                 }
             } catch (error) {
+                if (loadSeq !== groupListLoadSeq) {
+                    return;
+                }
                 container.innerHTML = renderEmptyStateMarkup('⚠️', '加载失败', {
                     onAction: 'loadGroups()',
                     actionTitle: '刷新分组列表'
@@ -468,6 +793,7 @@
                 const groupIdBadgeText = formatGroupIdBadgeText(group.id);
                 const managedCount = isTempGroup ? 0 : getICloudManagedCountForGroupNode(group);
                 const count = (group.descendant_account_count ?? group.account_count ?? 0) + managedCount;
+                const isFreemailBound = !isTempGroup && typeof isFreemailBoundGroup === 'function' && isFreemailBoundGroup(group);
                 const groupDescription = String(group.description || '').trim();
 
                 return `
@@ -475,6 +801,7 @@
                           data-group-id="${group.id}"
                           data-parent-id="${normalizeGroupParentId(group.parent_id) || ''}"
                           data-level="${level}"
+                          ${isFreemailBound ? 'data-freemail-bound="true"' : ''}
                           ${isMovable ? `onpointerdown="handleGroupPointerDown(event, ${group.id})"` : ''}
                           onclick="handleGroupClick(event, ${group.id})">
                         <div class="group-row-1">
@@ -1377,10 +1704,13 @@
         }
 
         function updateAccountPaginationState(mode, key, data, loadedCount, loading = false) {
+            const total = Number.isFinite(Number(data?.total)) ? Number(data.total) : loadedCount;
+            const baseTotal = Number.isFinite(Number(data?.base_total)) ? Number(data.base_total) : total;
             accountPaginationState = {
                 mode,
                 key,
-                total: Number.isFinite(Number(data?.total)) ? Number(data.total) : loadedCount,
+                total,
+                baseTotal,
                 loaded: loadedCount,
                 hasMore: data?.has_more === true,
                 loading
@@ -1473,11 +1803,21 @@
 
             // 如果有缓存且不强制刷新，直接使用缓存
             if (!append && !forceRefresh && cacheAllowed && accountsCache[groupId]) {
+                const cachedList = accountsCache[groupId];
+                const cachedRealCount = cachedList.filter(item => item && !item.is_icloud_managed).length;
+                const cacheSeq = ++accountListRequestSeq;
+                activeAccountListRequest = {
+                    seq: cacheSeq,
+                    mode: 'group',
+                    groupId: Number(groupId),
+                    inFlight: false,
+                };
                 updateAccountPaginationState('group', String(groupId), {
-                    total: accountsCache[groupId].length,
+                    total: cachedList.length,
+                    base_total: cachedRealCount,
                     has_more: false
-                }, accountsCache[groupId].length);
-                renderFilteredAccountList(accountsCache[groupId]);
+                }, cachedList.length);
+                renderFilteredAccountList(cachedList);
                 return;
             }
 
@@ -1491,9 +1831,9 @@
             }
 
             if (forceRefresh && !append) {
-                await loadICloudManagedMailboxes();
+                await loadICloudManagedMailboxes({ force: true });
                 if (Array.isArray(groups) && groups.length) {
-                    renderGroupList(groups);
+                    reconcileGroupListPreserveScroll();
                     updateAccountPanelActions();
                 }
             }
@@ -1506,6 +1846,12 @@
             }
             appendAccountListParams(params);
             const requestId = ++accountListRequestSeq;
+            activeAccountListRequest = {
+                seq: requestId,
+                mode: 'group',
+                groupId: Number(groupId),
+                inFlight: true,
+            };
 
             try {
                 const response = await fetch(`/api/accounts?${params.toString()}`);
@@ -1522,8 +1868,8 @@
                         ? getICloudManagedMailboxesForGroup(groupId)
                         : [];
                     const nextAccounts = mergeICloudManagedAccounts(realAccounts, managedItems);
-                    const totalWithManaged = (Number.isFinite(Number(data?.total)) ? Number(data.total) : realAccounts.length)
-                        + (nextAccounts.length - realAccounts.length);
+                    const serverTotal = Number.isFinite(Number(data?.total)) ? Number(data.total) : realAccounts.length;
+                    const totalWithManaged = serverTotal + (nextAccounts.length - realAccounts.length);
                     if (cacheAllowed && !data.has_more && nextAccounts.length <= getAccountPageSize()) {
                         accountsCache[groupId] = nextAccounts;
                     } else if (!append) {
@@ -1531,7 +1877,7 @@
                     } else if (nextAccounts.length > getAccountPageSize()) {
                         delete accountsCache[groupId];
                     }
-                    updateAccountPaginationState('group', String(groupId), { ...data, total: totalWithManaged }, nextAccounts.length);
+                    updateAccountPaginationState('group', String(groupId), { ...data, total: totalWithManaged, base_total: serverTotal }, nextAccounts.length);
                     renderFilteredAccountList(nextAccounts);
                 } else {
                     container.innerHTML = renderEmptyStateMarkup('⚠️', data.error || '加载失败', {
@@ -1549,6 +1895,9 @@
                     });
                 }
             } finally {
+                if (activeAccountListRequest.seq === requestId) {
+                    activeAccountListRequest.inFlight = false;
+                }
                 if (requestId === accountListRequestSeq) {
                     setAccountPaginationLoading(false);
                 }
@@ -2534,6 +2883,12 @@
                 params.set('group_id', String(currentGroupId));
             }
             const requestId = ++accountListRequestSeq;
+            activeAccountListRequest = {
+                seq: requestId,
+                mode: 'search',
+                groupId: currentGroupId ? Number(currentGroupId) : null,
+                inFlight: true,
+            };
 
             try {
                 const response = await fetch(`/api/accounts/search?${params.toString()}`);
@@ -2560,9 +2915,9 @@
                         ], query));
                     }
                     const nextAccounts = mergeICloudManagedAccounts(realAccounts, matchedManaged);
-                    const totalWithManaged = (Number.isFinite(Number(data?.total)) ? Number(data.total) : realAccounts.length)
-                        + (nextAccounts.length - realAccounts.length);
-                    updateAccountPaginationState('search', `${getAccountSearchScopeKey()}:${query}`, { ...data, total: totalWithManaged }, nextAccounts.length);
+                    const serverTotal = Number.isFinite(Number(data?.total)) ? Number(data.total) : realAccounts.length;
+                    const totalWithManaged = serverTotal + (nextAccounts.length - realAccounts.length);
+                    updateAccountPaginationState('search', `${getAccountSearchScopeKey()}:${query}`, { ...data, total: totalWithManaged, base_total: serverTotal }, nextAccounts.length);
                     renderFilteredAccountList(nextAccounts);
                 } else {
                     const message = data.error || '搜索失败';
@@ -2576,6 +2931,9 @@
                     container.innerHTML = '<div class="empty-state"><div class="empty-state-text">搜索失败，请重试</div></div>';
                 }
             } finally {
+                if (activeAccountListRequest.seq === requestId) {
+                    activeAccountListRequest.inFlight = false;
+                }
                 if (requestId === accountListRequestSeq) {
                     setAccountPaginationLoading(false);
                 }
